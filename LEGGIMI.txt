@@ -1,8 +1,8 @@
-MULTI-TOOL 1.4.3
+MULTI-TOOL 1.4.4
 
 Un solo file, niente installazione: apri Multi-Tool.exe. Se hai una versione vecchia aperta, chiudila
 prima (tasto destro sull'icona vicino all'orologio) e metti questa al suo posto. Le impostazioni restano.
-Dalla 1.4 in poi non serve più: si aggiorna da Impostazioni con un clic.
+Dalla 1.4 in poi non serve più: si aggiorna con un clic, dal pulsante con le due frecce in basso a sinistra.
 La X lo lascia acceso vicino all'orologio. Per chiuderlo: tasto destro sull'icona, "Chiudi Multi-Tool".
 
 SCORCIATOIE (si cambiano in Impostazioni, Scorciatoie)
@@ -14,8 +14,10 @@ Trascina un file, una cartella o un link in un punto qualsiasi della finestra. S
 strumento giusto lo prende lui, altrimenti ti chiede cosa farne.
 
 GLI STRUMENTI COME VUOI TU
-Trascinali nella barra di sinistra o nella Home per cambiare ordine o gruppo. Tasto destro, "Nascondi" per
-togliere quelli che non usi. Per farli tornare: Home, "Personalizza".
+Trascinali nella barra di sinistra, in qualsiasi sezione. Si trascinano anche i titoli: la sezione si sposta intera.
+Tasto destro su un titolo: Rinomina, Nuova sezione, Elimina (i suoi strumenti passano alla sezione accanto).
+Tasto destro su uno strumento, "Nascondi" per togliere quelli che non usi. Per farli tornare: Home, "Personalizza".
+Lì c'è anche "Ripristina", che rimette tutto come all'inizio.
 
 PULIZIA DISCO
 Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi solo quelli fermi da almeno
@@ -23,8 +25,8 @@ una settimana; quelli che non so di chi siano partono senza spunta.
 
 AGGIORNAMENTI
 Quando apri la finestra, al massimo una volta al giorno, chiede a GitHub se è uscita una versione nuova. Se c'è,
-compare un pallino su Impostazioni. Non installa mai niente da solo. Il controllo automatico si spegne da
-Impostazioni: resta il pulsante Controlla. La versione vecchia resta da parte finché
+compare un pallino sul pulsante con le due frecce, in basso a sinistra: premilo per leggere le novità e aggiornare.
+Non installa mai niente da solo. Il controllo automatico si spegne da Impostazioni. La versione vecchia resta da parte finché
 la nuova non è partita: se qualcosa va storto torna quella di prima.
 
 TESTO DA SCHERMO

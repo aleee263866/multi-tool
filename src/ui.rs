@@ -134,6 +134,9 @@ pub struct Ui {
     pub motion: bool,
     /// Spostamento verticale di ciò che sta entrando
     pub dy: f32,
+    /// Il tasto Tab ha appena spostato la scelta: se è fuori da una zona che scorre, la zona la raggiunge
+    follow: bool,
+    chase: Option<R>,
     /// Durante un'entrata le caselle native aspettano: non sanno sfumare
     pub hold: bool,
 }
@@ -186,14 +189,19 @@ pub fn make_font(px: i32, weight: u32, mono: bool) -> HFONT {
 
 impl Ui {
     pub fn new(hwnd: HWND, s: f32, th: &'static Theme) -> Ui {
-        let mut ui = Ui {
+        let mut ui = Ui::bare(hwnd, s, th);
+        ui.set_theme(th);
+        ui
+    }
+
+    /// Senza caselle di testo: per i riquadri che si aprono e si chiudono in fretta.
+    pub fn bare(hwnd: HWND, s: f32, th: &'static Theme) -> Ui {
+        Ui {
             hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
-            anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, hold: false,
-        };
-        ui.set_theme(th);
-        ui
+            anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, hold: false, follow: false, chase: None,
+        }
     }
 
     pub fn set_theme(&mut self, th: &'static Theme) {
@@ -303,6 +311,7 @@ impl Ui {
                 (Some(i), _) => (i + n - 1) % n,
             };
             self.show_focus = true;
+            self.follow = true;
             self.set_focus(self.order[next]);
         }
     }
@@ -335,6 +344,8 @@ impl Ui {
         if (*v - to).abs() <= near { *v = to; } else { *v += (to - *v) * k; self.busy = true; }
         *v
     }
+
+    pub fn value(&self, i: u32) -> Option<f32> { self.anims.get(&i).copied() }
 
     /// Mette il valore `i` già arrivato a `v`.
     pub fn set_anim(&mut self, i: u32, v: f32) { self.anims.insert(i, v); }
@@ -400,6 +411,23 @@ impl Ui {
         let q = self.px_rect(r(x, y, 0.0, 0.0));
         self.paint.icon(ic, q.left, q.top, size * self.s, c);
     }
+
+    /// Icona che gira: `turn` in giri.
+    pub fn icon_turned(&mut self, ic: &'static [P], x: f32, y: f32, size: f32, c: Color, turn: f32) {
+        self.ready();
+        let q = self.px_rect(r(x, y, 0.0, 0.0));
+        self.paint.turned(ic, q.left, q.top, size * self.s, c, turn);
+    }
+
+    /// Tutto trasparente tranne `a`, con la sua ombra: è la finestra di un riquadro sospeso.
+    pub fn cut_out(&mut self, a: R, rad: f32, soft: f32) {
+        self.ready();
+        let (q, dark) = (self.sides(a), if self.th.dark { 0.5 } else { 0.26 });
+        self.paint.cut_out(q, rad * self.s, soft * self.s, dark);
+    }
+
+    /// La memoria del disegno, da passare a Windows.
+    pub fn canvas(&mut self) -> HDC { self.ready(); self.dc }
 
     pub fn font(&mut self, size: f32, weight: u32, mono: bool) -> HFONT {
         let s = self.s;
@@ -499,6 +527,20 @@ impl Ui {
         self.draw_text(a, t, size, 400, false, c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
+    /// Quanto è alto un testo che va a capo in `w`.
+    pub fn para_height(&mut self, w: f32, t: &str, size: f32) -> f32 {
+        let f = self.font(size, 400, false);
+        let mut q = self.px_rect(r(0.0, 0.0, w, 0.0));
+        let mut t: Vec<u16> = t.encode_utf16().collect();
+        if t.is_empty() { return 0.0; }
+        unsafe {
+            let old = SelectObject(self.dc, f.into());
+            DrawTextW(self.dc, &mut t, &mut q, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+            SelectObject(self.dc, old);
+        }
+        (q.bottom - q.top) as f32 / self.s
+    }
+
     pub fn width(&mut self, t: &str, size: f32, weight: u32) -> f32 {
         let f = self.font(size, weight, false);
         let w: Vec<u16> = t.encode_utf16().collect();
@@ -559,6 +601,7 @@ impl Ui {
     /// Stato di un'area cliccabile: (sopra, premuto, cliccato).
     pub fn hit(&mut self, i: u32, a: R) -> (bool, bool, bool) {
         self.order.push(i);
+        if self.follow && self.focus == i { self.follow = false; self.chase = self.clip.map(|_| a); }
         let over = a.has(self.mouse) && self.clip.is_none_or(|c| c.has(self.mouse));
         if over { self.hand = true; }
         if over && self.input.press {
@@ -570,6 +613,9 @@ impl Ui {
         if self.input.key == Key::Activate && self.focus == i { click = true; }
         (over, self.active == i && over, click)
     }
+
+    /// Contorno di ciò che è scelto da tastiera, dentro i suoi bordi.
+    pub fn outline(&mut self, i: u32, a: R, rad: f32) { if self.show_focus && self.focus == i { let c = self.th.text; self.round(a, rad, None, Some((c, 2.0))); } }
 
     fn ring(&mut self, i: u32, a: R, rad: f32) {
         if self.show_focus && self.focus == i {
@@ -644,21 +690,27 @@ impl Ui {
         let at = (*sel).min(items.len() - 1);
         let (px, pw) = (ws[..at].iter().sum::<f32>(), ws[at]);
         let (px, pw) = (self.anim(id(name, 9001), px, 170.0), self.anim(id(name, 9002), pw, 170.0));
-        self.round(r(x + 3.0 + px, y + 3.0, pw, 30.0), 6.0, Some(th.acc_soft), None);
         let mut cx = x + 3.0;
         let mut changed = false;
-        for (n, t) in items.iter().enumerate() {
-            let a = r(cx, y + 3.0, ws[n], 30.0);
+        // Prima gli sfondi del mouse: la pastiglia ci passa sopra, o la scelta appena fatta la coprirebbe
+        let mut places = vec![];
+        for (n, w) in ws.iter().enumerate() {
+            let a = r(cx, y + 3.0, *w, 30.0);
             let i = id(name, n);
             let (over, _, click) = self.hit(i, a);
-            let on = *sel == n;
-            let h = self.hover(i, over && !on);
+            let h = self.hover(i, over && *sel != n);
             if h > 0.01 { self.round(a, 6.0, Some(mix(th.card, th.hover, h)), None); }
+            places.push((a, click));
+            cx += w;
+        }
+        self.round(r(x + 3.0 + px, y + 3.0, pw, 30.0), 6.0, Some(th.acc_soft), None);
+        for (n, (t, (a, click))) in items.iter().zip(places).enumerate() {
+            let i = id(name, n);
+            let on = *sel == n;
             let c = self.anim(i ^ 0x77, on as u32 as f32, 170.0);
             self.text(a, t, 14.0, 400, mix(th.text, th.acc_text, c), Align::Center);
             self.ring(i, a, 6.0);
             if click && !on { *sel = n; changed = true; }
-            cx += ws[n];
         }
         changed
     }
@@ -750,7 +802,14 @@ impl Ui {
             let n = GetWindowTextLengthW(e.hwnd) as usize;
             let mut b = vec![0u16; n + 1];
             GetWindowTextW(e.hwnd, &mut b);
-            from_wide(&b)
+            let t = from_wide(&b);
+            // Mentre la pagina entra la casella vera aspetta: la scritta la disegniamo noi, così non compare di colpo alla fine
+            if hold && !secret {
+                let (show, c) = if t.is_empty() { (hint, if multi { 0x8A858A } else { 0x6D6D6D }) } else { (t.as_str(), th.text) };
+                let q = r(inner.x + if t.is_empty() { 1.0 } else { 0.0 }, inner.y, inner.w, inner.h);
+                if multi { self.draw_text(q, show, 14.0, 400, false, c, DT_LEFT | DT_WORDBREAK); } else { self.draw_text(q, show, 14.0, 400, false, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER); }
+            }
+            t
         }
     }
 
@@ -759,42 +818,63 @@ impl Ui {
 
     /// Elenco a scorrimento: `row` disegna la riga n nel rettangolo dato.
     pub fn list(&mut self, name: &str, a: R, n: usize, rh: f32, mut row: impl FnMut(&mut Ui, usize, R)) {
-        let key = id(name, 0);
         let total = n as f32 * rh;
-        let max = (total - a.h).max(0.0);
-        let mut off = self.scroll.get(&key).copied().unwrap_or(0.0);
-        if a.has(self.mouse) { off -= self.input.wheel * rh * 2.0; }
-        off += self.input.key_scroll * rh;
-        off = off.clamp(0.0, max);
-        // `off` è dove si vuole arrivare; quello che si vede ci scivola sopra
-        let grab = id(name, usize::MAX);
-        let aim = off;
-        let v = self.anims.entry(key ^ 0x5C80).or_insert(aim);
-        if !self.motion || self.active == grab || (*v - aim).abs() < 0.6 { *v = aim; } else { *v += (aim - *v) * (1.0 - (-self.dt * 22.0).exp()); self.busy = true; }
-        let off = v.clamp(0.0, max);
-        self.set_clip(Some(a));
+        let off = self.scroll(name, a, total, rh, true);
         let first = (off / rh) as usize;
         let last = (((off + a.h) / rh).ceil() as usize).min(n);
         for i in first..last {
             let y = a.y + i as f32 * rh - off;
-            row(self, i, r(a.x, y, a.w - if max > 0.0 { 12.0 } else { 0.0 }, rh));
+            row(self, i, r(a.x, y, a.w - if total > a.h { 12.0 } else { 0.0 }, rh));
         }
+        self.scrolled(name, a, total);
+    }
+
+    /// Apre una zona che scorre, alta `total`: ritorna di quanto è scesa. Si chiude con `scrolled`.
+    /// `step`: quanto vale uno scatto. `keys`: risponde anche alle frecce.
+    pub fn scroll(&mut self, name: &str, a: R, total: f32, step: f32, keys: bool) -> f32 {
+        let key = id(name, 0);
+        let max = (total - a.h).max(0.0);
+        let mut aim = self.scroll.get(&key).copied().unwrap_or(0.0);
+        if a.has(self.mouse) { aim -= self.input.wheel * step * 2.0; }
+        if keys { aim += self.input.key_scroll * step; }
+        aim = aim.clamp(0.0, max);
+        self.scroll.insert(key, aim);
+        // `aim` è dove si vuole arrivare; quello che si vede ci scivola sopra
+        let v = self.anims.entry(key ^ 0x5C80).or_insert(aim);
+        if !self.motion || self.active == id(name, usize::MAX) || (*v - aim).abs() < 0.6 { *v = aim; } else { *v += (aim - *v) * (1.0 - (-self.dt * 22.0).exp()); self.busy = true; }
+        let off = (v.clamp(0.0, max) * self.s).round() / self.s;
+        self.chase = None;
+        if max > 0.0 { self.set_clip(Some(a)); }
+        off
+    }
+
+    /// Chiude la zona e disegna la barra a destra, se serve.
+    pub fn scrolled(&mut self, name: &str, a: R, total: f32) {
         self.set_clip(None);
-        let mut to = aim;
-        if max > 0.0 {
-            let track = r(a.right() - 9.0, a.y + 3.0, 6.0, a.h - 6.0);
-            let h = (a.h / total * track.h).max(28.0);
-            let zone = r(track.x - 4.0, a.y, 13.0, a.h);
-            if zone.has(self.mouse) && self.input.press { self.active = grab; }
-            if self.active == grab && self.input.mouse.is_some() {
-                to = ((self.mouse.1 - track.y - h / 2.0) / (track.h - h) * max).clamp(0.0, max);
-            }
-            let off = if self.active == grab { to } else { off };
-            let c = if self.active == grab || zone.has(self.mouse) { self.th.muted } else { self.th.line };
-            self.round(r(track.x, track.y + off / max * (track.h - h), track.w, h), 3.0, Some(c), None);
+        let max = total - a.h;
+        if max <= 0.0 { return; }
+        let (key, grab) = (id(name, 0), id(name, usize::MAX));
+        let off = self.anims.get(&(key ^ 0x5C80)).copied().unwrap_or(0.0).clamp(0.0, max);
+        let mut to = self.scroll.get(&key).copied().unwrap_or(0.0);
+        if let Some(q) = self.chase.take() {
+            if q.y < a.y + 8.0 { to = (off - (a.y + 8.0 - q.y)).max(0.0); } else if q.bottom() > a.bottom() - 8.0 { to = (off + q.bottom() - a.bottom() + 8.0).min(max); }
+            self.busy = true;
         }
+        let track = r(a.right() - 9.0, a.y + 3.0, 6.0, a.h - 6.0);
+        let h = (a.h / total * track.h).max(28.0);
+        let zone = r(track.x - 4.0, a.y, 13.0, a.h);
+        if zone.has(self.mouse) && self.input.press { self.active = grab; }
+        if self.active == grab && self.input.mouse.is_some() {
+            to = ((self.mouse.1 - track.y - h / 2.0) / (track.h - h) * max).clamp(0.0, max);
+        }
+        let off = if self.active == grab { to } else { off };
+        let c = if self.active == grab || zone.has(self.mouse) { self.th.muted } else { self.th.line };
+        self.round(r(track.x, track.y + off / max * (track.h - h), track.w, h), 3.0, Some(c), None);
         self.scroll.insert(key, to);
     }
+
+    /// Sposta una zona di `by`, per esempio mentre si trascina qualcosa verso il suo bordo.
+    pub fn scroll_by(&mut self, name: &str, by: f32) { *self.scroll.entry(id(name, 0)).or_insert(0.0) += by * self.dt * 60.0; self.busy = true; }
 
     pub fn scroll_top(&mut self, name: &str) { let k = id(name, 0); self.scroll.remove(&k); self.anims.remove(&(k ^ 0x5C80)); }
 
@@ -885,6 +965,16 @@ impl Ui {
         unsafe {
             self.gdi = true;
             let _ = DrawIconEx(self.dc, q.left, q.top, ic, q.right - q.left, q.bottom - q.top, 0, None, DI_NORMAL);
+        }
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        self.release();
+        unsafe {
+            for (_, f) in self.fonts.drain() { let _ = DeleteObject(f.into()); }
+            if !self.brush.is_invalid() { let _ = DeleteObject(self.brush.into()); }
         }
     }
 }

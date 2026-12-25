@@ -27,6 +27,53 @@ $p = Start-Process $exe -PassThru
 Start-Sleep 4
 $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
 $i.Save("$PWD\prova\piccola.png")
+
+# Tasto destro su uno strumento: si apre il nostro menu, Esc lo chiude
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public class Mano {
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref System.Drawing.Point p);
+    public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, ref RECT r);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+}
+'@ -ReferencedAssemblies System.Drawing, System.Drawing.Primitives
+$h = [Mano]::FindWindowW('MultiTool', [NullString]::Value)
+if ($h -eq [IntPtr]::Zero) { throw 'Finestra non trovata per i clic' }
+function Clic($x, $y, $giu, $su) {
+    $q = New-Object System.Drawing.Point $x, $y
+    [Mano]::ClientToScreen($h, [ref]$q) | Out-Null
+    [Mano]::SetCursorPos($q.X, $q.Y) | Out-Null
+    Start-Sleep -Milliseconds 200
+    [Mano]::mouse_event($giu, 0, 0, 0, [UIntPtr]::Zero); [Mano]::mouse_event($su, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep 1
+}
+function Foto($nome) { $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $i.Save("$PWD\prova\$nome.png") }
+function Aperto { [Mano]::FindWindowW('MultiToolFloat', [NullString]::Value) -ne [IntPtr]::Zero }
+Clic 90 109 8 16
+Foto 'menu'
+if (-not (Aperto)) { throw 'Il menu del tasto destro non si apre' }
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep 1
+if (Aperto) { throw 'Esc non chiude il menu' }
+# Quello vicino all'orologio, chiuso con un clic altrove
+[Mano]::PostMessageW($h, 0x8002, [IntPtr]::Zero, [IntPtr]0x205) | Out-Null
+Start-Sleep 1
+Foto 'orologio'
+if (-not (Aperto)) { throw "Il menu vicino all'orologio non si apre" }
+Clic 600 40 2 4
+if (Aperto) { throw 'Un clic fuori non chiude il menu' }
+# I pulsanti in basso a sinistra: Impostazioni e aggiornamenti
+$r = New-Object Mano+RECT
+[Mano]::GetClientRect($h, [ref]$r) | Out-Null
+Clic 31 ($r.B - 26) 2 4
+Foto 'impostazioni'
+Clic 122 ($r.B - 26) 2 4
+Foto 'aggiornamenti'
+if (-not (Aperto)) { throw 'Il riquadro degli aggiornamenti non si apre' }
 Stop-Process $p
 Start-Sleep 1
 Remove-Item $cfg
