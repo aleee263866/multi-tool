@@ -19,6 +19,18 @@ Write-Host ("Aperta: {0:N1} MB privati" -f ($p.PrivateMemorySize64 / 1MB))
 Stop-Process $p
 Start-Sleep 1
 
+# La finestra più piccola possibile, sullo scuro: qui la barra è più stretta
+$cfg = "$env:LOCALAPPDATA\Multi-Tool\impostazioni.txt"
+New-Item -ItemType Directory -Force (Split-Path $cfg) | Out-Null
+Set-Content $cfg "tema=2`nfinestra=40,20,940,660,0"
+$p = Start-Process $exe -PassThru
+Start-Sleep 4
+$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+$i.Save("$PWD\prova\piccola.png")
+Stop-Process $p
+Start-Sleep 1
+Remove-Item $cfg
+
 $p = Start-Process $exe -ArgumentList '--tray' -PassThru
 Start-Sleep 8
 $p.Refresh()
