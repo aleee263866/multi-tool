@@ -704,7 +704,6 @@ fn exec(h: HWND, c: Cmd) {
             let Some(Some((f, from, to, v, exact))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.cfg.fast_cut == 0)) }) else { return };
             start(CUT, move |j| cut::cut(j, f, from, to, v, exact));
         }
-        Cmd::ReadyCut(f) => play::prepare(&f),
         Cmd::PlayCut => {
             let Some(Some((f, from, to, video, v, s))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.view, a.ui.s)) }) else { return };
             let px = |v: f32| (v * s).round() as i32;

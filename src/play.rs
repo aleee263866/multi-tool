@@ -80,7 +80,7 @@ fn open_for(file: &Path) {
 }
 
 /// Serve ancora aprire il lettore per questo file?
-pub fn wanted(file: &Path) -> bool { NOW.with(|n| n.borrow().as_ref().is_none_or(|r| r.file != file)) && BAD.with(|b| b.borrow().as_deref() != Some(file)) }
+fn wanted(file: &Path) -> bool { NOW.with(|n| n.borrow().as_ref().is_none_or(|r| r.file != file)) && BAD.with(|b| b.borrow().as_deref() != Some(file)) }
 
 /// Apre il file in anticipo: può volerci qualche secondo, e così al clic il video parte subito.
 pub fn prepare(file: &Path) { if wanted(file) { open_for(file); if NOW.with(|n| n.borrow().is_none()) { BAD.with(|b| *b.borrow_mut() = Some(file.into())); } } }
@@ -117,12 +117,15 @@ static HOME: AtomicIsize = AtomicIsize::new(0);
 fn tell(m: u32, a: usize, b: isize) { unsafe { let _ = PostMessageW(Some(HWND(HOME.load(Relaxed) as *mut _)), m, WPARAM(a), LPARAM(b)); } }
 fn player() -> Option<IMFPMediaPlayer> { PLAYER.with(|p| p.borrow().clone()) }
 
+/// Solo se sta andando: da fermo il lettore risponde con un errore.
+unsafe fn pause(p: &IMFPMediaPlayer) { if p.GetState().is_ok_and(|s| s == MFP_MEDIAPLAYER_STATE_PLAYING) { let _ = p.Pause(); } }
+
 /// Va all'inizio del pezzo; il via vero arriva quando c'è (vedi `Events`).
 fn seek() {
     let (Some(p), Some(o)) = (player(), TODO.with(|t| t.get())) else { return };
     STEP.with(|s| s.set(Step::Seeking));
     unsafe {
-        let _ = p.Pause();
+        pause(&p);
         if p.SetPosition(&GUID::zeroed(), &PROPVARIANT::from((o.from * 1e7) as i64)).is_err() { tell(WM_PLAY_END, 0, 1); }
     }
 }
@@ -133,11 +136,16 @@ struct Events;
 impl IMFPMediaPlayerCallback_Impl for Events_Impl {
     fn OnMediaPlayerEvent(&self, e: *const MFP_EVENT_HEADER) {
         let Some(e) = (unsafe { e.as_ref() }) else { return };
+        // Se non riescono la pausa o il primo fotogramma in anticipo, il video va lo stesso
+        if e.hrEvent.is_err() && matches!(e.eEventType, MFP_EVENT_TYPE_PAUSE | MFP_EVENT_TYPE_FRAME_STEP) { return; }
         if e.hrEvent.is_err() || e.eEventType == MFP_EVENT_TYPE_ERROR { return tell(WM_PLAY_END, 0, 1); }
         match e.eEventType {
             MFP_EVENT_TYPE_MEDIAITEM_SET => {
                 OPEN.with(|o| o.set(true));
-                if TODO.with(|t| t.get()).is_some() { seek(); } else if let Some(p) = player() { unsafe { let _ = p.Pause(); } }
+                if TODO.with(|t| t.get()).is_some() { seek(); } else if let Some(p) = player() {
+                    // Decodifica già il primo fotogramma, senza audio: è la parte lenta
+                    unsafe { let _ = p.FrameStep(); }
+                }
             }
             MFP_EVENT_TYPE_POSITION_SET if STEP.with(|s| s.get()) == Step::Seeking => {
                 STEP.with(|s| s.set(Step::Playing));
@@ -185,7 +193,7 @@ pub fn serve() {
                 let _ = ShowWindow(view, SW_HIDE);
                 if o.is_some() { if OPEN.with(|o| o.get()) { seek(); } } else {
                     STEP.with(|s| s.set(Step::Still));
-                    if let Some(p) = player() { let _ = p.Pause(); }
+                    if let Some(p) = player() { pause(&p); }
                 }
             }
             if m.hwnd.is_invalid() && m.message == WM_TIMER { watch(main, view); }
