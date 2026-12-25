@@ -1177,9 +1177,10 @@ impl App {
             if win::is_url(&t) && self.btn(id("qr-t", 1), x + 10.0, a.bottom() + 12.0, 40.0, "Apri il link", Some(ic::EXTERNAL_LINK)).0 { self.cmds.push(Cmd::OpenUrl(t)); }
             return;
         }
-        let lw = b.w - 270.0;
+        let side = (b.h - 170.0).clamp(246.0, 380.0);
+        let lw = b.w - side - 24.0;
         let text = if self.qr_mode == 0 {
-            self.ui.edit(id("qr-text", 0), r(b.x, b.y + 54.0, lw, 120.0), "Scrivi o incolla qui", true)
+            self.ui.edit(id("qr-text", 0), r(b.x, b.y + 54.0, lw, (side - 126.0).min(200.0)), "Scrivi o incolla qui", true)
         } else {
             self.ui.text(r(b.x, b.y + 54.0, lw, 20.0), "Nome della rete", 14.0, 600, th.text, Align::Left);
             let n = self.ui.edit(id("qr-ssid", 0), r(b.x, b.y + 80.0, lw, 40.0), "Come appare sul telefono", false);
@@ -1188,14 +1189,15 @@ impl App {
             self.ui.para(r(b.x, b.y + 214.0, lw, 40.0), "Chi lo inquadra si collega senza scrivere nulla.", 13.0, th.muted);
             qr::wifi(&n, &p)
         };
-        let q = r(b.right() - 246.0, b.y + 54.0, 246.0, 246.0);
+        let q = r(b.right() - side, b.y + 54.0, side, side);
+        let half = (side - 10.0) / 2.0;
         let code = qr::make(&text);
         let e = self.ui.appear(id("qr-on", 0), code.is_some(), 200.0);
         match code {
             Some(code) => {
                 self.ui.qr(q, code.size() as usize, |x, y| code.get_module(x as i32, y as i32));
-                if self.ui.button(id("qr-cp", 0), r(q.x, q.bottom() + 12.0, 118.0, 40.0), "Copia", Some(ic::COPY)) { self.cmds.push(Cmd::QrCopy(text.clone())); }
-                if self.ui.button(id("qr-sv", 0), r(q.x + 128.0, q.bottom() + 12.0, 118.0, 40.0), "Salva", Some(ic::SAVE)) { self.cmds.push(Cmd::QrSave(text)); }
+                if self.ui.button(id("qr-cp", 0), r(q.x, q.bottom() + 12.0, half, 40.0), "Copia", Some(ic::COPY)) { self.cmds.push(Cmd::QrCopy(text.clone())); }
+                if self.ui.button(id("qr-sv", 0), r(q.x + half + 10.0, q.bottom() + 12.0, half, 40.0), "Salva", Some(ic::SAVE)) { self.cmds.push(Cmd::QrSave(text)); }
                 self.ui.veil(r(q.x - 2.0, q.y - 2.0, q.w + 4.0, q.h + 56.0), th.bg, 1.0 - e);
             }
             None => {
