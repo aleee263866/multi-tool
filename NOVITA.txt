@@ -1,4 +1,4 @@
 Barra laterale: spazi regolari, un separatore sopra Impostazioni e l'evidenziazione che non sparisce più quando cambi strumento.
 Trascinare un file: tutta la pagina diventa un solo riquadro che ti dice cosa succede quando lo rilasci. In Taglia si apre subito, senza "Cosa ci faccio?".
 Finestra grande o a tutto schermo: testi, pulsanti e riquadri crescono insieme e stanno al centro.
-Taglia: "Guarda il pezzo" funziona anche con il video intero e parte molto prima.
+Taglia: l'anteprima funziona anche sul video intero, che prima dava errore, e parte prima perché il video viene aperto appena lo carichi.
