@@ -42,6 +42,14 @@ jobs:
       - name: Si aggiorna, e torna indietro se la nuova non parte
         shell: pwsh
         run: ./prove/aggiornamento.ps1 $env:RUNNER_TEMP/vecchia.exe $env:RUNNER_TEMP/nuova.exe 99.0.0
+      - name: TEMPORANEO foto
+        if: always()
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          foreach ($n in 'installa','installa-lavora','installata','disinstalla','errore') { $f = "$PWD/prova/$n.png"; if (Test-Path $f) {
+            $i = [System.Drawing.Image]::FromFile($f); $i.Save("$PWD/$n.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            Write-Host "FOTO $n"; [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/$n.jpg"), 'InsertLineBreaks') | Write-Host; Write-Host "FINE $n" } }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
