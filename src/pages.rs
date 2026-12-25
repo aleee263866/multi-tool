@@ -69,13 +69,15 @@ pub enum Cmd {
     PickLockFile, PickLockFolder, CloseHolder(lock::Holder), LockAgain,
     PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), RemoveComponents, Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
-    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet,
+    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet,
 }
 
 #[derive(Default)]
 pub struct Config {
     pub theme: usize, pub accent: usize, pub yt_audio: usize, pub yt_quality: usize, pub yt_folder: Option<PathBuf>, pub colors: Vec<Color>,
     pub told_tray: bool, pub join_lines: bool, pub private: bool, pub fast_cut: usize,
+    /// Guarda da solo, una volta al giorno, se è uscita una versione nuova
+    pub auto_check: bool,
     /// Strumenti nella barra laterale: (pagina, visibile)
     pub tools: Vec<(usize, bool)>,
     pub keys: Vec<(String, Combo)>,
@@ -90,7 +92,7 @@ fn config_path() -> PathBuf { win::local_data().join("impostazioni.txt") }
 
 impl Config {
     pub fn load() -> Config {
-        let mut c = Config { yt_quality: 1, private: true, ..Default::default() };
+        let mut c = Config { yt_quality: 1, private: true, auto_check: true, ..Default::default() };
         for l in std::fs::read_to_string(config_path()).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             match k {
@@ -110,6 +112,7 @@ impl Config {
                 "yt_cartella" if !v.is_empty() => c.yt_folder = Some(v.into()),
                 "colori" => c.colors = v.split(',').filter_map(|h| u32::from_str_radix(h, 16).ok()).take(12).collect(),
                 "controllo" => c.checked = v.parse().unwrap_or(0),
+                "controllo_automatico" => c.auto_check = v != "0",
                 "versione_nuova" => c.found = v.to_string(),
                 "avviso_tray" => c.told_tray = v == "1",
                 _ => {}
@@ -131,7 +134,7 @@ impl Config {
         let tools: Vec<String> = self.tools.iter().map(|(n, on)| format!("{}{n}", if *on { "" } else { "x" })).collect();
         t += &format!("riservati={}\ntaglio_veloce={}\nstrumenti={}\n", self.private as u8, self.fast_cut, tools.join(","));
         if let Some(p) = self.place { t += &format!("finestra={}\n", p.map(|x| x.to_string()).join(",")); }
-        t += &format!("controllo={}\nversione_nuova={}\n", self.checked, self.found);
+        t += &format!("controllo={}\ncontrollo_automatico={}\nversione_nuova={}\n", self.checked, self.auto_check as u8, self.found);
         for (k, c) in &self.keys { t += &format!("tasto_{k}={}\n", c.save()); }
         let _ = std::fs::create_dir_all(win::local_data());
         // Prima un file nuovo, poi lo scambio: se salta la corrente le impostazioni restano intere
@@ -1118,8 +1121,9 @@ impl App {
         }
         let secs = d.secs;
         let name = d.file.as_deref().map(win::file_name).unwrap_or_default();
-        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 300.0, 34.0), &format!("{name}, {}", cut::time(secs)), 14.0, th.text);
+        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 334.0, 34.0), &format!("{name}, {}", cut::time(secs)), 14.0, th.text);
         if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 286.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
+        if !running && self.ui.icon_button(id("cut-drop", 0), r(b.right() - 324.0, b.y - 4.0, 34.0, 34.0), ic::X, true) { self.cmds.push(Cmd::DropCut); }
         let playing = play::on();
         if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, b.y - 4.0, 160.0, 34.0), if playing { "Ferma" } else if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" }, Some(if playing { ic::SQUARE } else { ic::PLAY })) { self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         let mut y = b.y + 42.0;
@@ -1440,10 +1444,10 @@ impl App {
         let row = |ui: &mut Ui, y: f32, t: &str| ui.text(r(b.x, y, 165.0, 36.0), t, 14.0, 400, th.text, Align::Left);
         row(&mut self.ui, b.y, "Aspetto");
         if self.ui.choice("theme", x, b.y, &["Come Windows", "Chiaro", "Scuro"], &mut self.cfg.theme) { self.cmds.push(Cmd::Theme); }
-        row(&mut self.ui, b.y + 48.0, "Colore");
+        row(&mut self.ui, b.y + 44.0, "Colore");
         let mut hovered = None;
         for (n, name) in ACCENTS.iter().enumerate() {
-            let a = r(x + n as f32 * 44.0, b.y + 50.0, 32.0, 32.0);
+            let a = r(x + n as f32 * 44.0, b.y + 46.0, 32.0, 32.0);
             let i = id("acc", n);
             let (over, _, click) = self.ui.hit(i, a);
             let on = self.cfg.accent == n;
@@ -1453,31 +1457,35 @@ impl App {
             if over { hovered = Some(*name); }
             if click && !on { self.cfg.accent = n; self.cmds.push(Cmd::Theme); }
         }
-        self.ui.text(r(x + 230.0, b.y + 48.0, 120.0, 36.0), hovered.unwrap_or(ACCENTS[self.cfg.accent]), 13.0, 400, th.muted, Align::Left);
-        row(&mut self.ui, b.y + 96.0, "Parte con Windows");
+        self.ui.text(r(x + 230.0, b.y + 44.0, 120.0, 36.0), hovered.unwrap_or(ACCENTS[self.cfg.accent]), 13.0, 400, th.muted, Align::Left);
+        row(&mut self.ui, b.y + 88.0, "Parte con Windows");
         let on = self.autostart;
-        if self.ui.switch(id("auto", 0), x, b.y + 102.0, on) { self.cmds.push(Cmd::Autostart(!on)); }
-        self.ui.text(r(x + 56.0, b.y + 96.0, b.right() - x - 56.0, 36.0), "Si avvia in silenzio, vicino all'orologio", 13.0, 400, th.muted, Align::Left);
-        row(&mut self.ui, b.y + 144.0, "Menu Invia a");
+        if self.ui.switch(id("auto", 0), x, b.y + 94.0, on) { self.cmds.push(Cmd::Autostart(!on)); }
+        self.ui.text(r(x + 56.0, b.y + 88.0, b.right() - x - 56.0, 36.0), "Si avvia in silenzio, vicino all'orologio", 13.0, 400, th.muted, Align::Left);
+        row(&mut self.ui, b.y + 132.0, "Menu Invia a");
         let on = self.send_to;
-        if self.ui.switch(id("sendto", 0), x, b.y + 150.0, on) { self.cmds.push(Cmd::SendTo(!on)); }
-        self.ui.text(r(x + 56.0, b.y + 144.0, b.right() - x - 56.0, 36.0), "Tasto destro su un file, Invia a, Multi-Tool", 13.0, 400, th.muted, Align::Left);
-        row(&mut self.ui, b.y + 192.0, "Appunti riservati");
+        if self.ui.switch(id("sendto", 0), x, b.y + 138.0, on) { self.cmds.push(Cmd::SendTo(!on)); }
+        self.ui.text(r(x + 56.0, b.y + 132.0, b.right() - x - 56.0, 36.0), "Tasto destro su un file, Invia a, Multi-Tool", 13.0, 400, th.muted, Align::Left);
+        row(&mut self.ui, b.y + 176.0, "Appunti riservati");
         let on = self.cfg.private;
-        if self.ui.switch(id("priv", 0), x, b.y + 198.0, on) { self.cfg.private = !on; self.cmds.push(Cmd::SaveConfig); }
-        self.ui.text(r(x + 56.0, b.y + 192.0, b.right() - x - 56.0, 36.0), "QR e testi copiati non restano in Win+V", 13.0, 400, th.muted, Align::Left);
-        row(&mut self.ui, b.y + 240.0, "Componenti");
+        if self.ui.switch(id("priv", 0), x, b.y + 182.0, on) { self.cfg.private = !on; self.cmds.push(Cmd::SaveConfig); }
+        self.ui.text(r(x + 56.0, b.y + 176.0, b.right() - x - 56.0, 36.0), "QR e testi copiati non restano in Win+V", 13.0, 400, th.muted, Align::Left);
+        row(&mut self.ui, b.y + 220.0, "Componenti");
         let st = self.jobs[SETTINGS].state();
         let t = if st.running || st.error { st.text.clone() } else if self.parts_size == 0 { "Per video, foto e testo. Si scaricano da soli".to_string() } else {
             let l: Vec<&str> = [(job::has_youtube(), "YouTube"), (job::has_ffmpeg(), "video e foto"), (job::has_reader(), "lettore di testo")].iter().filter(|x| x.0).map(|x| x.1).collect();
             format!("{}: {}", l.join(", "), win::size(self.parts_size))
         };
-        self.ui.text(r(x, b.y + 240.0, b.right() - x - 132.0, 36.0), &t, 13.0, 400, th.muted, Align::Left);
+        self.ui.text(r(x, b.y + 220.0, b.right() - x - 132.0, 36.0), &t, 13.0, 400, th.muted, Align::Left);
         let busy = [YOUTUBE, CONVERT, COMPRESS, PDF, CUT, OCR, SETTINGS].iter().any(|&i| self.jobs[i].running());
-        if self.parts_size > 0 && !busy && self.ui.button(id("rmparts", 0), r(b.right() - 92.0, b.y + 240.0, 92.0, 36.0), "Rimuovi", None) { self.cmds.push(Cmd::RemoveComponents); }
-        if self.parts_size == 0 && !busy && self.ui.button(id("getparts", 0), r(b.right() - 116.0, b.y + 240.0, 116.0, 36.0), "Scarica ora", None) { self.cmds.push(Cmd::GetParts); }
-        row(&mut self.ui, b.y + 288.0, "Aggiornamenti");
-        self.updates(r(x, b.y + 288.0, b.right() - x, 90.0));
+        if self.parts_size > 0 && !busy && self.ui.button(id("rmparts", 0), r(b.right() - 92.0, b.y + 220.0, 92.0, 36.0), "Rimuovi", None) { self.cmds.push(Cmd::RemoveComponents); }
+        if self.parts_size == 0 && !busy && self.ui.button(id("getparts", 0), r(b.right() - 116.0, b.y + 220.0, 116.0, 36.0), "Scarica ora", None) { self.cmds.push(Cmd::GetParts); }
+        row(&mut self.ui, b.y + 264.0, "Controllo automatico");
+        let on = self.cfg.auto_check;
+        if self.ui.switch(id("autoupd", 0), x, b.y + 270.0, on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
+        self.ui.text(r(x + 56.0, b.y + 264.0, b.right() - x - 56.0, 36.0), "Guarda ogni giorno se c'è una versione nuova", 13.0, 400, th.muted, Align::Left);
+        row(&mut self.ui, b.y + 308.0, "Aggiornamenti");
+        self.updates(r(x, b.y + 308.0, b.right() - x, 90.0));
         let (c, x) = self.btn(id("quit", 0), b.x, b.bottom() - 40.0, 40.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));
         if c { self.cmds.push(Cmd::Quit); }
         self.ui.text(r(x + 16.0, b.bottom() - 40.0, b.right() - x - 16.0, 40.0), "Icone Lucide, licenza ISC.", 13.0, 400, th.muted, Align::Left);
@@ -1513,7 +1521,8 @@ impl App {
             match n.ok {
                 Some(false) => "GitHub non risponde. Controlla la connessione e riprova".into(),
                 Some(true) => format!("Hai l'ultima versione, la {}", update::MINE),
-                None => format!("Versione {}. Controllo una volta al giorno", update::MINE),
+                None if self.cfg.auto_check => format!("Versione {}. Controllo una volta al giorno", update::MINE),
+                None => format!("Versione {}. Controllo solo se me lo chiedi", update::MINE),
             }
         };
         self.ui.text(line(116.0), &t, 13.0, 400, th.muted, Align::Left);

@@ -10,6 +10,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use windows::core::{implement, w, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -54,6 +55,7 @@ pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>) -> bool {
 
 // ---------- La copia usa e getta ----------
 
+thread_local! { static PLAYER: RefCell<Option<IMFPMediaPlayer>> = const { RefCell::new(None) }; }
 static HOME: AtomicIsize = AtomicIsize::new(0);
 fn tell(m: u32, a: usize, b: isize) { unsafe { let _ = PostMessageW(Some(HWND(HOME.load(Relaxed) as *mut _)), m, WPARAM(a), LPARAM(b)); } }
 
@@ -100,12 +102,31 @@ pub fn serve() {
     }
 }
 
+/// Il riquadro del video. Non disegna mai uno sfondo suo: finché il lettore non ha un'immagine, e mentre si
+/// chiude, sotto resta il fotogramma fermo. (Un controllo STATIC qui si colorava di bianco.)
+unsafe extern "system" fn screen(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(h, &mut ps);
+            let _ = EndPaint(h, &ps);
+            // Copiato fuori: il lettore può mandare altri messaggi mentre ridisegna
+            if let Some(p) = PLAYER.with(|p| p.borrow().clone()) { let _ = p.UpdateVideo(); }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
 unsafe fn open(main: HWND, file: &Path, [x, y, wi, he]: [i32; 4], from: f64, to: f64) -> windows::core::Result<IMFPMediaPlayer> {
     // Caricato a mano: alcune edizioni di Windows non ce l'hanno e il resto deve funzionare lo stesso
     let lib = LoadLibraryExW(w!("mfplay.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
     let f = GetProcAddress(lib, windows::core::s!("MFPCreateMediaPlayer")).ok_or(E_NOTIMPL)?;
     let create: Create = std::mem::transmute(f);
-    let view = CreateWindowExW(WS_EX_NOPARENTNOTIFY, w!("STATIC"), None, WS_CHILD | WS_DISABLED | if wi > 0 { WS_VISIBLE } else { WINDOW_STYLE(0) }, x, y, wi, he, Some(main), None, None, None)?;
+    let wc = WNDCLASSW { lpfnWndProc: Some(screen), lpszClassName: w!("MultiToolVideo"), ..Default::default() };
+    RegisterClassW(&wc);
+    let view = CreateWindowExW(WS_EX_NOPARENTNOTIFY, w!("MultiToolVideo"), None, WS_CHILD | WS_DISABLED | if wi > 0 { WS_VISIBLE } else { WINDOW_STYLE(0) }, x, y, wi, he, Some(main), None, None, None)?;
     let cb: IMFPMediaPlayerCallback = Events.into();
     let mut raw = std::ptr::null_mut();
     create(PCWSTR::null(), false.into(), 0, cb.as_raw(), view, &mut raw).ok()?;
@@ -119,6 +140,7 @@ unsafe fn open(main: HWND, file: &Path, [x, y, wi, he]: [i32; 4], from: f64, to:
     let (a, b) = (PROPVARIANT::from((from * 1e7) as i64), PROPVARIANT::from((to * 1e7) as i64));
     let (u, pa) = if from > 0.0 { (Some(&units as *const GUID), Some(&a as *const PROPVARIANT)) } else { (None, None) };
     if item.SetStartStopPosition(u, pa, Some(&units), Some(&b)).is_err() { item.SetStartStopPosition(u, pa, None, None)?; }
+    PLAYER.with(|p| *p.borrow_mut() = Some(player.clone()));
     player.SetMediaItem(&item)?;
     Ok(player)
 }
