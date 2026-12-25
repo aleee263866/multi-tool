@@ -1,8 +1,15 @@
-MULTI-TOOL 1.4.4
+MULTI-TOOL 1.5
 
-Un solo file, niente installazione: apri Multi-Tool.exe. Se hai una versione vecchia aperta, chiudila
-prima (tasto destro sull'icona vicino all'orologio) e metti questa al suo posto. Le impostazioni restano.
-Dalla 1.4 in poi non serve più: si aggiorna con un clic, dal pulsante con le due frecce in basso a sinistra.
+INSTALLARLO
+Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
+e nel menu Start. Se lo usavi già da un file ritrovi impostazioni e componenti, e quel file puoi buttarlo.
+Per toglierlo: Impostazioni di Windows, App installate, Multi-Tool, Disinstalla. Va via tutto, tranne i file che hai creato.
+
+SENZA INSTALLARLO
+Apri Multi-Tool.exe da dove vuoi, anche da una chiavetta. Le impostazioni restano comunque sul PC.
+Per installarlo dopo: Impostazioni, "Installa su questo PC".
+
+In tutti e due i casi si aggiorna con un clic, dal pulsante con le due frecce in basso a sinistra.
 La X lo lascia acceso vicino all'orologio. Per chiuderlo: tasto destro sull'icona, "Chiudi Multi-Tool".
 
 SCORCIATOIE (si cambiano in Impostazioni, Scorciatoie)
@@ -38,7 +45,7 @@ I due dispositivi devono stare sulla stessa rete. La prima volta Windows chiede 
 accetta. La connessione non è cifrata: va bene a casa, evita le reti pubbliche per le cose delicate.
 Si spegne da sola dopo 10 minuti senza nessuno collegato.
 
-"Parte con Windows" e "Menu Invia a" ricordano la posizione del file: se lo sposti, spegnili e riaccendili.
+Se non lo installi, "Parte con Windows" e "Menu Invia a" ricordano la posizione del file: se lo sposti, spegnili e riaccendili.
 
 COMPONENTI
 Video, audio e immagini: yt-dlp, ffmpeg e Deno, da GitHub (circa 160 MB). Testo: PP-OCRv6 e ONNX Runtime,

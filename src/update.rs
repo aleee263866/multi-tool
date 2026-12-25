@@ -19,6 +19,8 @@ pub const TRIAL: bool = option_env!("MULTITOOL_RELEASES").is_some();
 pub const MINE: &str = env!("CARGO_PKG_VERSION");
 /// Primo argomento della versione nuova appena installata
 pub const ARG: &str = "--aggiornato";
+/// I resti che un aggiornamento può lasciare accanto al programma
+pub const LEFT: [&str; 4] = ["vecchio", "guasto", "nuovo", "part"];
 const STARTED: PCWSTR = w!("Local\\Multi-Tool-partito");
 
 #[derive(Clone, Default, PartialEq)]
@@ -40,7 +42,8 @@ fn number(v: &str) -> Option<[u32; 3]> {
     p.next().is_none().then_some(n)
 }
 
-fn newer(v: &str) -> bool { matches!((number(v), number(MINE)), (Some(a), Some(b)) if a > b) }
+/// `v` è più nuova di questa?
+pub fn newer(v: &str) -> bool { matches!((number(v), number(MINE)), (Some(a), Some(b)) if a > b) }
 
 fn parse(t: &str) -> Option<Release> {
     let mut l = t.trim_start_matches('\u{feff}').lines().map(str::trim);
@@ -86,7 +89,8 @@ pub fn known(version: &str) -> Shared {
     Arc::new(Mutex::new(News { next, ..Default::default() }))
 }
 
-fn beside(exe: &Path, what: &str) -> PathBuf {
+/// Un file accanto al programma: "Multi-Tool.vecchio", "Multi-Tool.nuovo"...
+pub fn beside(exe: &Path, what: &str) -> PathBuf {
     let stem = exe.file_stem().unwrap_or_default().to_string_lossy();
     exe.with_file_name(format!("{stem}.{what}"))
 }
@@ -169,7 +173,7 @@ pub fn started() {
 /// Toglie i resti di un aggiornamento. La versione vecchia può metterci un attimo a chiudersi.
 pub fn tidy(wait: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
-    let left: Vec<PathBuf> = ["vecchio", "guasto", "nuovo", "part"].iter().map(|x| beside(&exe, x)).filter(|p| p.exists()).collect();
+    let left: Vec<PathBuf> = LEFT.iter().map(|x| beside(&exe, x)).filter(|p| p.exists()).collect();
     if left.is_empty() { return; }
     std::thread::spawn(move || {
         for _ in 0..if wait { 40 } else { 1 } {

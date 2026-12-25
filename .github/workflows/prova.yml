@@ -25,6 +25,9 @@ jobs:
       - name: Parte e resta accesa
         shell: pwsh
         run: ./prove/parte.ps1 target/release/multi-tool.exe
+      - name: Si installa sopra la 1.4.4 e si toglie senza lasciare niente
+        shell: pwsh
+        run: ./prove/installa.ps1 target/release/multi-tool.exe
       - name: Due copie per provare l'aggiornamento
         shell: pwsh
         env:

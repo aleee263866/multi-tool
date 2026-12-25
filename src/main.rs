@@ -21,6 +21,7 @@ mod pin;
 mod play;
 mod qr;
 mod reader;
+mod setup;
 mod ui;
 mod update;
 mod win;
@@ -84,12 +85,14 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == play::ARG) { return play::serve(); }
     if std::env::args_os().nth(1).is_some_and(|a| a == ocr::ARG) { std::process::exit(ocr::serve()); }
+    if let Some(j) = setup::asked() { std::process::exit(setup::serve(j)); }
     // File passati da "Invia a" o trascinati sull'icona del programma
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
     // Appena aggiornato: si presenta come si era lasciato, aperto o nascosto
     let fresh = std::env::args_os().nth(1).is_some_and(|a| a == update::ARG);
     let quiet = std::env::args().any(|a| a == "--tray") || (fresh && std::env::args().nth(2).as_deref() == Some("0"));
     let files = if fresh { vec![] } else { files };
+    let settled = std::env::args_os().nth(1).is_some_and(|a| a == setup::DONE);
     // Gli errori imprevisti li raccoglie `Job::start`
     std::panic::set_hook(Box::new(|_| {}));
     unsafe {
@@ -110,7 +113,7 @@ fn main() {
             return;
         }
         adopt_old_components();
-        if !fresh { update::tidy(false); }
+        if !fresh { update::tidy(settled); }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         overlay::register();
         float::register();
@@ -146,7 +149,7 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, bar_off: 0.0, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, bar_off: 0.0, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
             drag: None, invite: pages::Invite::none(), shown: (usize::MAX, std::time::Instant::now()), part: (0, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
@@ -158,9 +161,11 @@ fn main() {
         if !files.is_empty() { with(|a| a.route(Load::Files(files), true)); }
         if quiet { SetTimer(Some(hwnd), T_TRIM, 3000, None); } else {
             show(hwnd);
-            if let Some(k) = busy { overlay::toast(&format!("{k} è già usata: cambiala in Impostazioni"), None); }
+            if settled { overlay::toast("Installato. Il file scaricato ora puoi buttarlo", None); }
+            else if let Some(k) = busy { overlay::toast(&format!("{k} è già usata: cambiala in Impostazioni"), None); }
         }
 
+        setup::keep_entry();
         if fresh { SetTimer(Some(hwnd), T_BORN, 700, None); }
         if update::TRIAL && std::env::var_os("MT_AGGIORNA").is_some() && !fresh { exec(hwnd, Cmd::Update); }
         run(hwnd);
@@ -808,7 +813,7 @@ fn exec(h: HWND, c: Cmd) {
             with(|a| a.disk_sub = 0);
             go(h, DISK);
         }
-        Cmd::SendTo(on) => { win::set_send_to(on); with(|a| a.send_to = win::send_to()); }
+        Cmd::SendTo(on) => { win::set_send_to(std::env::current_exe().ok().filter(|_| on).as_deref()); with(|a| a.send_to = win::send_to()); }
         Cmd::Record(n) => {
             // Mentre si registra le nostre scorciatoie tacciono, così si possono premere
             with(|a| { a.recording = Some(n); a.key_note.clear(); keys::unregister(h, a.hotkeys.len()); });
@@ -820,8 +825,15 @@ fn exec(h: HWND, c: Cmd) {
             stop_recording(h, String::new());
             save_keys();
         }
+        // Lo fa un'altra copia di questo file, che chiude questa e apre quella installata
+        Cmd::Install => {
+            if working() { return overlay::toast("Aspetto che finisca il lavoro in corso, poi riprova", None); }
+            let ok = std::env::current_exe().and_then(|e| std::process::Command::new(e).args([setup::INSTALL, setup::NOW]).spawn()).is_ok();
+            if !ok { overlay::toast("Windows non mi fa avviare l'installazione", None); }
+        }
+        Cmd::NoInstall => { with(|a| { a.cfg.stay_portable = true; a.cfg.save(); }); overlay::toast("Va bene. Se cambi idea è in Impostazioni", None); }
         Cmd::Theme => { with(|a| a.cfg.save()); retheme(h); }
-        Cmd::Autostart(on) => { win::set_autostart(on); with(|a| a.autostart = win::autostart()); }
+        Cmd::Autostart(on) => { win::set_autostart(std::env::current_exe().ok().filter(|_| on).as_deref()); with(|a| a.autostart = win::autostart()); }
         Cmd::RemoveComponents => { let _ = std::fs::remove_dir_all(job::tools_dir()); go(h, SETTINGS); }
         Cmd::Quit => {
             float::close(0);
@@ -841,6 +853,9 @@ fn exec(h: HWND, c: Cmd) {
         }
     }
 }
+
+/// C'è un lavoro a metà, o il telefono è collegato?
+fn working() -> bool { with(|a| a.srv.is_some() || a.jobs.iter().any(|j| j.running())).unwrap_or(true) }
 
 fn secret() -> bool { with(|a| a.cfg.private).unwrap_or(true) }
 
@@ -1231,6 +1246,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             _ => {}
         },
         WM_SHOW_ME => show(h),
+        // Chi installa o disinstalla chiede il posto. Si risponde subito, e si esce dopo
+        setup::WM_LEAVE => {
+            if wp.0 == 1 { exec(h, Cmd::Quit); return LRESULT(0); }
+            if working() { return LRESULT(setup::BUSY); }
+            let _ = PostMessageW(Some(h), setup::WM_LEAVE, WPARAM(1), LPARAM(0));
+            return LRESULT(setup::LEAVING);
+        }
         // Windows si sta spegnendo: salva e lascia fare
         WM_ENDSESSION if wp.0 != 0 => remember(h),
         WM_CLOSE => hide(h),

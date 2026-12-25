@@ -1,5 +1,4 @@
-Barra come vuoi tu: sposti gli strumenti in qualsiasi sezione e trascini anche i titoli. Tasto destro su un titolo per rinominarlo, creare una sezione o eliminarla.
-Menu del tasto destro nello stile dell'app, anche sull'icona vicino all'orologio.
-Impostazioni divise in riquadri, con i comandi tutti in fila.
-In basso a sinistra tre pulsanti: Impostazioni, tema chiaro o scuro e aggiornamenti, con le novità in un riquadro.
-Cambiare scheda o pagina non fa più lampeggiare tutto, e la fascia colorata scivola senza sparire.
+Ora si installa: un pulsante solo, senza permessi, e lo trovi nel menu Start.
+Se lo usavi già, premi Installa nella Home: impostazioni, sezioni e componenti restano.
+Si toglie da App installate di Windows, componenti scaricati compresi.
+Chi preferisce il file da solo può continuare a usarlo così.
