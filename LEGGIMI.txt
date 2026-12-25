@@ -10,8 +10,8 @@ SCORCIATOIE (si cambiano in Impostazioni, Scorciatoie)
   Ctrl+Alt+T  testo da schermo       Ctrl+Alt+P  finestra in primo piano
 
 IL MODO PIÙ VELOCE
-Trascina un file, una cartella o un link nella finestra. Se sei già nello strumento giusto lo prende lui,
-altrimenti ti chiede cosa farne.
+Trascina un file, una cartella o un link in un punto qualsiasi della finestra. Se sei già nello
+strumento giusto lo prende lui, altrimenti ti chiede cosa farne.
 
 GLI STRUMENTI COME VUOI TU
 Trascinali nella barra di sinistra o nella Home per cambiare ordine o gruppo. Tasto destro, "Nascondi" per

@@ -144,7 +144,7 @@ fn main() {
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
             recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], news: known, ready: None,
-            drag: None, invite: Default::default(), shown: (u64::MAX, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            drag: None, invite: pages::Invite::none(), shown: (u64::MAX, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));

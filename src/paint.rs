@@ -105,8 +105,8 @@ impl Paint {
         }
     }
 
-    /// Cornice tonda tratteggiata, spessa `w` pixel.
-    pub fn dashed(&mut self, [l, t, r, b]: [i32; 4], rad: f32, c: Color, w: f32) {
+    /// Cornice tonda tratteggiata, spessa `w` pixel. `go`: di quanti trattini è avanzata lungo il giro.
+    pub fn dashed(&mut self, [l, t, r, b]: [i32; 4], rad: f32, c: Color, w: f32, go: f32) {
         let (wi, he) = ((r - l) as f32, (b - t) as f32);
         let rad = rad.min(wi / 2.0).min(he / 2.0);
         let m = rad - w / 2.0;
@@ -119,8 +119,9 @@ impl Paint {
         let band = w.ceil() as i32;
         for y in t..b {
             let near = y - t < z || b - 1 - y < z;
-            for x in l..r {
-                if !near && x - l >= band && r - 1 - x >= band { continue; }
+            // Lontano dagli angoli contano solo i due bordi
+            let (a, b1) = if near { (r, r) } else { (l + band, r - band) };
+            for x in (l..a).chain(b1..r) {
                 if near && x - l >= z && r - 1 - x >= z && y - t >= band && b - 1 - y >= band { continue; }
                 let (px, py) = (x as f32 + 0.5 - l as f32, y as f32 + 0.5 - t as f32);
                 let (cx, cy) = (px.clamp(rad, wi - rad), py.clamp(rad, he - rad));
@@ -138,7 +139,7 @@ impl Paint {
                     else if dy > 0.0 { 2.0 * sx + 2.0 * arc + sy + turn(-dx, dy) }
                     else if dy == 0.0 { 2.0 * sx + 3.0 * arc + sy + (he - rad - cy) }
                     else { 2.0 * (sx + sy) + 3.0 * arc + turn(-dy, -dx) };
-                let p = s.rem_euclid(step);
+                let p = (s - go * step).rem_euclid(step);
                 let on = step * 0.62;
                 let dash = (p + 0.5).min(on - p + 0.5).max(p - step + 0.5).clamp(0.0, 1.0);
                 self.dot(x, y, c, parts(cov * dash));

@@ -340,6 +340,13 @@ impl Ui {
     pub fn set_anim(&mut self, i: u32, v: f32) { self.anims.insert(i, v); }
 
     /// Da 0 a 1 da quando è iniziato `from`, dopo un'attesa.
+    /// Secondi passati da `from`, per ciò che si muove di continuo. Fermo se Windows ha le animazioni spente.
+    pub fn clock(&mut self, from: std::time::Instant) -> f32 {
+        if !self.motion { return 0.0; }
+        self.busy = true;
+        (self.now - from).as_secs_f32()
+    }
+
     /// Qualcosa che c'è o non c'è: sale da 0 a 1 quando compare, torna subito a 0 quando sparisce.
     pub fn appear(&mut self, i: u32, on: bool, ms: f32) -> f32 {
         if !on { self.anims.insert(i, 0.0); return 0.0; }
@@ -520,10 +527,10 @@ impl Ui {
     // ---------- Controlli ----------
 
     /// Cornice tratteggiata, per le zone dove si lasciano i file.
-    pub fn dashed(&mut self, a: R, rad: f32, c: Color, w: f32) {
+    pub fn dashed(&mut self, a: R, rad: f32, c: Color, w: f32, go: f32) {
         self.ready();
         let q = self.sides(a);
-        self.paint.dashed(q, rad * self.s, c, (w * self.s).round().max(1.0));
+        self.paint.dashed(q, rad * self.s, c, (w * self.s).round().max(1.0), go);
     }
 
     /// Riquadro cliccabile con icona, titolo e spiegazione. `enter` va da 0 (invisibile) a 1.

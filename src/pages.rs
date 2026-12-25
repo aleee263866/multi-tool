@@ -59,7 +59,7 @@ fn tools() -> [Tool; PAGES] {
         t("Pulizia disco", ic::HARD_DRIVE, "Pulizia disco", "Vedi cosa occupa spazio e decidi tu cosa buttare."),
         t("Impostazioni", ic::SETTINGS, "Impostazioni", ""),
         t("Taglia", ic::SCISSORS, "Taglia", "Tieni solo il pezzo che ti serve. L'originale resta com'è."),
-        t("Home", ic::HOUSE, "Cosa facciamo?", "Trascina un file dove vuoi in questa finestra, oppure scegli uno strumento."),
+        t("Home", ic::HOUSE, "Cosa facciamo?", "Parti da un file oppure scegli uno strumento."),
         t("Telefono", ic::SMARTPHONE, "PC e telefono", "File e testi da una parte all'altra, sulla stessa rete Wi-Fi."),
     ]
 }
@@ -208,6 +208,12 @@ impl Config {
 #[derive(Default)]
 pub struct Files { pub v: Vec<PathBuf>, pub note: String }
 
+/// L'invito a lasciare quello che si trascina: frase, nomi con la loro icona, icona dello strumento, da quando.
+#[derive(Clone)]
+pub struct Invite { say: String, what: String, mark: &'static [P], tool: &'static [P], from: Instant }
+
+impl Invite { pub fn none() -> Invite { Invite { say: String::new(), what: String::new(), mark: ic::FILE, tool: ic::DOWNLOAD, from: Instant::now() } } }
+
 pub struct App {
     pub ui: Ui,
     pub cfg: Config,
@@ -221,8 +227,8 @@ pub struct App {
     pub ask: Option<Load>,
     /// Quello che si sta trascinando sopra la finestra in questo momento
     pub drag: Option<Load>,
-    /// Cosa dire mentre lo si trascina: l'invito e i nomi. Resta anche dopo, finché sfuma
-    pub invite: (String, String),
+    /// Cosa dire mentre lo si trascina. Resta anche dopo, finché sfuma
+    pub invite: Invite,
     /// Da quando si vede la schermata attuale, per farla entrare morbida
     pub shown: (u64, Instant),
     pub undo: Option<(usize, Vec<PathBuf>)>,
@@ -403,31 +409,53 @@ impl App {
 
     /// Qualcosa è arrivato sopra la finestra: la pagina resta dov'è e un invito dice cosa succede a lasciarlo.
     pub fn greet(&mut self, l: Load) {
-        let what = match &l { Load::Link(u) => u.clone(), Load::Files(v) => names(v) };
-        let t = if !self.takes(&l) { "Lascia qui, poi scegli cosa farne".to_string() } else { match self.page {
-            YOUTUBE => "Lascia qui per scaricarlo".into(),
-            LOCK => "Lascia qui per vedere chi lo blocca".into(),
-            CUT => "Lascia qui per tagliarlo".into(),
-            OCR => "Lascia qui per leggere il testo".into(),
-            DISK => "Lascia qui per vedere cosa occupa spazio".into(),
-            PHONE => "Lascia qui per mandarlo al telefono".into(),
-            p => format!("Lascia qui per aggiungere a {}", tools()[p].name),
+        let (what, mark) = match &l { Load::Link(u) => (u.clone(), ic::LINK), Load::Files(v) => (names(v), if v.iter().all(|p| p.is_dir()) { ic::FOLDER } else { ic::FILE }) };
+        let mine = self.takes(&l);
+        let say = if !mine { "Rilascia, poi scegli cosa farne".to_string() } else { match self.page {
+            YOUTUBE => "Rilascia per scaricare".into(),
+            LOCK => "Rilascia per vedere chi lo blocca".into(),
+            CUT => "Rilascia per tagliare".into(),
+            OCR => "Rilascia per leggere il testo".into(),
+            DISK => "Rilascia per vedere cosa occupa spazio".into(),
+            PHONE => "Rilascia per mandare al telefono".into(),
+            p => format!("Rilascia per aggiungere a {}", tools()[p].name),
         } };
-        self.invite = (t, what);
+        self.invite = Invite { say, what, mark, tool: if mine { tools()[self.page].icon } else { ic::DOWNLOAD }, from: Instant::now() };
         self.drag = Some(l);
     }
 
-    /// L'invito, al centro di `a`. `k`: quanto è comparso, `bg`: il colore che ha sotto.
-    fn invitation(&mut self, a: R, k: f32, bg: Color) {
+    /// Mentre si trascina, tutta la pagina `a` diventa un solo riquadro: si lascia dove si vuole.
+    /// Quella sotto sparisce del tutto, perché il suo "Trascina qui" indicherebbe un altro posto.
+    fn invitation(&mut self, a: R, k: f32) {
         let th = self.ui.th;
-        let (t, what) = self.invite.clone();
-        let m = a.y + a.h / 2.0;
-        // La freccia scende mentre compare: è il gesto da fare
+        let Invite { say, what, mark, tool, from } = self.invite.clone();
+        let time = self.ui.clock(from);
+        self.ui.veil(a, th.bg, k);
         self.ui.fade(k);
-        self.ui.icon(ic::DOWNLOAD, a.x + a.w / 2.0 - 14.0, m - 50.0 - (1.0 - k) * 14.0, 28.0, th.acc_text);
+        let out = 14.0 + (1.0 - k) * 10.0;
+        let z = a.inset(out, out);
+        let bg = mix(th.bg, th.acc_soft, 0.4);
+        self.ui.round(z, 16.0, Some(bg), None);
+        self.ui.dashed(z, 16.0, th.acc_text, 2.0, time * 1.6);
+        // Lo strumento che lo aspetta, con due onde che si allargano piano
+        let (cx, cy) = (a.x + a.w / 2.0, a.y + a.h / 2.0 - 50.0 + (1.0 - k) * 14.0);
+        let disc = |q: f32| r(cx - q, cy - q, 2.0 * q, 2.0 * q);
+        for n in [0.0, 0.5] {
+            let w = (time / 2.4 + n).fract();
+            self.ui.fade(k * 0.22 * (1.0 - w));
+            self.ui.round(disc(40.0 + 38.0 * w), 80.0, Some(th.acc), None);
+        }
+        self.ui.fade(k);
+        self.ui.round(disc(40.0), 40.0, Some(th.acc), None);
+        self.ui.icon(tool, cx - 17.0, cy - 17.0, 34.0, 0xFFFFFF);
+        self.ui.text(r(z.x + 20.0, cy + 74.0, z.w - 40.0, 32.0), &say, 21.0, 600, mix(bg, th.text, k), Align::Center);
+        // Cosa si ha in mano
+        let w = (self.ui.width(&what, 14.0, 400).ceil() + 58.0).min(z.w - 60.0);
+        let p = r(cx - w / 2.0, cy + 118.0, w, 36.0);
+        self.ui.round(p, 18.0, Some(th.card), Some((th.line, 1.0)));
+        self.ui.icon(mark, p.x + 15.0, p.y + 10.0, 16.0, th.muted);
+        self.ui.text(r(p.x + 39.0, p.y, p.w - 54.0, p.h), &what, 14.0, 400, mix(th.card, th.text, k), Align::Left);
         self.ui.fade(1.0);
-        self.ui.text(r(a.x + 16.0, m - 8.0, a.w - 32.0, 26.0), &t, 17.0, 600, mix(bg, th.text, k), Align::Center);
-        self.ui.text(r(a.x + 24.0, m + 20.0, a.w - 48.0, 20.0), &what, 13.0, 400, mix(bg, th.muted, k), Align::Center);
     }
 
     pub fn share(&mut self, f: Vec<PathBuf>) {
@@ -543,8 +571,7 @@ impl App {
         if key != self.shown.0 { self.shown = (key, self.ui.now); }
         let t = self.ui.since(self.shown.1, 0.0, 190.0);
         let k = self.ui.anim(id("invito", 0), self.drag.is_some() as u32 as f32, 170.0);
-        // La Home ha già il suo riquadro: risponde quello
-        let cover = k > 0.01 && (sheet || self.page != HOME);
+        let cover = k > 0.01;
         self.ui.hold = t < 1.0 || cover;
         self.ui.dy = (1.0 - t) * 10.0;
         if sheet { self.sheet(c); } else {
@@ -572,15 +599,7 @@ impl App {
         self.ui.dy = 0.0;
         self.ui.veil(r(SIDE, 0.0, fw - SIDE, fh), th.bg, 1.0 - t);
         if cover {
-            // La pagina resta al suo posto, appena velata, con l'invito sopra
-            let a = r(SIDE, 0.0, fw - SIDE, fh);
-            self.ui.veil(a, th.bg, 0.72 * k);
-            self.ui.fade(k);
-            self.ui.dashed(a.inset(14.0 + (1.0 - k) * 8.0, 14.0 + (1.0 - k) * 8.0), 14.0, th.acc_text, 2.0);
-            let w = 420.0f32.min(a.w - 60.0);
-            let z = r(a.x + (a.w - w) / 2.0, (fh - 136.0) / 2.0 + (1.0 - k) * 12.0, w, 136.0);
-            self.ui.round(z, 14.0, Some(th.acc_soft), Some((th.acc_text, 1.0)));
-            self.invitation(z, k, th.acc_soft);
+            self.invitation(r(SIDE, 0.0, fw - SIDE, fh), k);
         }
         self.ui.end();
     }
@@ -594,21 +613,13 @@ impl App {
         let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
-        self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0);
+        self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0, 0.0);
         let m = z.y + z.h / 2.0;
         self.ui.text(r(z.x, m - 50.0, z.w, 28.0), "Trascina qui un file, una cartella o un link", 17.0, 600, th.text, Align::Center);
         self.ui.text(r(z.x, m - 22.0, z.w, 22.0), "Ti mostro subito cosa ci puoi fare", 14.0, 400, th.muted, Align::Center);
         let cx = z.x + z.w / 2.0;
         if self.ui.primary(id("home", 0), r(cx - 146.0, m + 12.0, 146.0, 40.0), "Scegli file", Some(ic::FOLDER_OPEN), true) { self.cmds.push(Cmd::PickAny); }
         if self.ui.button(id("home", 1), r(cx + 10.0, m + 12.0, 136.0, 40.0), "Incolla", Some(ic::CLIPBOARD_PASTE)) { self.cmds.push(Cmd::PasteAny); }
-        // Mentre si trascina qualcosa è il riquadro a rispondere, il resto non si muove
-        let k = self.ui.anim(id("invito", 1), self.drag.is_some() as u32 as f32, 170.0);
-        if k > 0.01 {
-            self.ui.fade(k);
-            self.ui.round(z, 14.0, Some(th.acc_soft), None);
-            self.ui.dashed(z, 14.0, th.acc_text, 2.0);
-            self.invitation(z, k, th.acc_soft);
-        }
         let mut y = z.bottom() + 12.0;
         if self.clip_link.is_some() {
             let a = r(b.x, y, b.w, 56.0);
