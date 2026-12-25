@@ -1,6 +1,6 @@
 # Multi-Tool
 
-Un coltellino svizzero per Windows: un solo file, niente installazione, circa 8 MB di memoria quando sta in disparte.
+Un coltellino svizzero per Windows: un solo file, niente installazione, circa 2 MB di memoria quando sta in disparte.
 
 **[Scarica l'ultima versione](https://github.com/aleee263866/multi-tool/releases/latest/download/Multi-Tool.zip)**
 
