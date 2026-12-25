@@ -1,8 +1,6 @@
-# Quando arriva un'etichetta come v1.4.0: compila, controlla e pubblica la versione per tutti.
+# Si avvia a mano: Actions > Release > Run workflow. Compila, controlla e pubblica per tutti la versione scritta in Cargo.toml.
 name: Release
-on:
-  push:
-    tags: ['v*']
+on: workflow_dispatch
 permissions:
   contents: write
 env:
@@ -13,11 +11,17 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Etichetta e versione devono coincidere
+      - name: La versione deve essere nuova
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if ("$env:GITHUB_REF_NAME" -ne "main") { throw "Si pubblica solo da main" }
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$v" -ne "$env:GITHUB_REF_NAME") { throw "Cargo.toml dice $v, l'etichetta $env:GITHUB_REF_NAME" }
+          $gia = @(gh release list --limit 200 --json tagName --jq '.[].tagName')
+          if ($LASTEXITCODE -ne 0) { throw "Non riesco a leggere le versioni pubblicate" }
+          if ($gia -contains "v$v") { throw "La v$v è già pubblicata" }
+          "V=$v" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - name: Parte e resta accesa
@@ -28,7 +32,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force esce | Out-Null
           Copy-Item target/release/multi-tool.exe esce/Multi-Tool.exe
-          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $v = $env:V
           $h = (Get-FileHash esce/Multi-Tool.exe -Algorithm SHA256).Hash.ToLower()
           $n = (Get-Item esce/Multi-Tool.exe).Length
           $note = if (Test-Path NOVITA.txt) { Get-Content NOVITA.txt -Encoding utf8 } else { @() }
@@ -40,4 +44,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME esce/Multi-Tool.exe esce/versione.txt esce/Multi-Tool.zip --title "Multi-Tool $env:GITHUB_REF_NAME" --notes-file NOVITA.txt
+        run: gh release create "v$env:V" esce/Multi-Tool.exe esce/versione.txt esce/Multi-Tool.zip --target $env:GITHUB_SHA --title "Multi-Tool $env:V" --notes-file NOVITA.txt
