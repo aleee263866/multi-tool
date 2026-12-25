@@ -25,11 +25,6 @@ jobs:
       - name: Parte e resta accesa
         shell: pwsh
         run: ./prove/parte.ps1 target/release/multi-tool.exe
-      - name: TEMPORANEO foto nel registro
-        if: always()
-        shell: pwsh
-        run: |
-          foreach ($n in 'menu','orologio','impostazioni','aggiornamenti') { if (Test-Path prova/$n.png) { "FOTO $n"; [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/prova/$n.png")) -replace '(.{4000})', "`$1`n"; "FINE $n" } }
       - name: Due copie per provare l'aggiornamento
         shell: pwsh
         env:
