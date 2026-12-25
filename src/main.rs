@@ -200,7 +200,7 @@ fn install(h: HWND) {
     unsafe {
         let seen = IsWindowVisible(h).as_bool();
         remember(h);
-        play::stop();
+        play::close();
         drag::close(h);
         let _ = ShowWindow(h, SW_HIDE);
         tray(h, NIM_DELETE);
@@ -394,7 +394,7 @@ fn offer_link(h: HWND) {
 fn hide(h: HWND) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
     remember(h);
-    play::stop();
+    play::close();
     unsafe { let _ = ShowWindow(h, SW_HIDE); }
     drag::close(h);
     AWAY.with(|t| t.set(Some(std::time::Instant::now())));
@@ -432,7 +432,7 @@ fn forget() {
 
 fn go(h: HWND, page: usize) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
-    if page != CUT { play::stop(); }
+    if page != CUT { play::close(); }
     media::forget_sizes();
     with(|a| {
         if page == DISK && a.page != DISK { a.disk_sub = 0; }
@@ -697,13 +697,14 @@ fn exec(h: HWND, c: Cmd) {
         },
         // Lo toglie solo dalla schermata: il file resta dov'è
         Cmd::DropCut => {
-            play::stop();
+            play::close();
             with(|a| if !a.jobs[CUT].running() { *a.cut.lock().unwrap() = Default::default(); a.jobs[CUT].clear(); });
         }
         Cmd::Cut => {
             let Some(Some((f, from, to, v, exact))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.cfg.fast_cut == 0)) }) else { return };
             start(CUT, move |j| cut::cut(j, f, from, to, v, exact));
         }
+        Cmd::ReadyCut(f) => play::prepare(&f),
         Cmd::PlayCut => {
             let Some(Some((f, from, to, video, v, s))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.view, a.ui.s)) }) else { return };
             let px = |v: f32| (v * s).round() as i32;
@@ -780,7 +781,7 @@ fn exec(h: HWND, c: Cmd) {
             unsafe { let _ = ShowWindow(h, SW_HIDE); }
             exec(h, Cmd::PhoneOff);
             if let Some(Some(p)) = with(|a| a.ready.take()) { let _ = std::fs::remove_file(p); }
-            play::stop();
+            play::close();
             // I lavori a metà si fermano e puliscono i loro file prima di uscire
             let jobs: Vec<job::Job> = with(|a| a.jobs.iter().filter(|j| j.running()).cloned().collect()).unwrap_or_default();
             for j in &jobs { j.cancel(); }
@@ -828,7 +829,7 @@ fn act(h: HWND, page: usize, mode: usize) {
 
 fn open_cut(p: PathBuf) {
     let Some((d, false)) = with(|a| (a.cut.clone(), a.jobs[CUT].running())) else { return };
-    play::stop();
+    play::close();
     *d.lock().unwrap() = Default::default();
     start(CUT, move |j| { let r = cut::open(j, p, d.clone()); if r.is_err() { *d.lock().unwrap() = Default::default(); } r });
 }
@@ -1085,10 +1086,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
-        play::WM_PLAY_AT => play::moved(lp.0),
-        // Un avviso rimasto in coda da una riproduzione già fermata non conta
-        play::WM_PLAY_END if !play::on() => {}
-        play::WM_PLAY_END => { play::stop(); if wp.0 == 1 { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } refresh(h); }
+        play::WM_PLAY_AT => play::moved(wp.0, lp.0),
+        play::WM_PLAY_END => {
+            if lp.0 == 1 { if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { play::stop(); }
+            refresh(h);
+        }
         WM_ACTIVATE => {
             if wp.0 & 0xFFFF == 0 && with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
             if wp.0 & 0xFFFF != 0 && with(|a| a.page) == Some(PIN) { with(|a| a.wins = pin::list(h)); refresh(h); }

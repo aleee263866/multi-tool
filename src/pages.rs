@@ -71,7 +71,7 @@ pub enum Cmd {
     PickLockFile, PickLockFolder, CloseHolder(lock::Holder), LockAgain,
     PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), RemoveComponents, Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
-    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet,
+    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, ReadyCut(PathBuf), StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet,
 }
 
 /// Uno strumento al suo posto: pagina, visibile, gruppo.
@@ -1359,6 +1359,7 @@ impl App {
         if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 286.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
         if !running && self.ui.icon_button(id("cut-drop", 0), r(b.right() - 324.0, b.y - 4.0, 34.0, 34.0), ic::X, true) { self.cmds.push(Cmd::DropCut); }
         let playing = play::on();
+        if !running { if let Some(f) = d.file.as_ref().filter(|f| play::wanted(f)) { self.cmds.push(Cmd::ReadyCut(f.clone())); } }
         if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, b.y - 4.0, 160.0, 34.0), if playing { "Ferma" } else if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" }, Some(if playing { ic::SQUARE } else { ic::PLAY })) { self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         let mut y = b.y + 42.0;
         if d.video {
