@@ -104,10 +104,8 @@ const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/y
 const FFMPEG: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl-shared.zip";
 const DENO: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 
-/// Quanto occupano tutti i componenti scaricati.
-pub fn parts_size() -> u64 {
-    [tools_dir(), reader_dir()].iter().filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|d| d.flatten()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
-}
+/// Gli appunti che yt-dlp e Deno prendono per andare più svelti: qui, e non sparsi per il PC
+pub fn cache_dir() -> PathBuf { tools_dir().join("appunti") }
 
 pub fn has_ffmpeg() -> bool {
     let d = tools_dir();
@@ -335,7 +333,7 @@ pub fn tool(name: &str) -> Command {
     let mut path = d.as_os_str().to_owned();
     path.push(";");
     path.push(std::env::var_os("PATH").unwrap_or_default());
-    c.env("PATH", path);
+    c.env("PATH", path).env("XDG_CACHE_HOME", cache_dir()).env("DENO_DIR", cache_dir().join("deno"));
     c
 }
 

@@ -360,8 +360,8 @@ pub fn empty_bin(owner: HWND) { unsafe { let _ = SHEmptyRecycleBinW(Some(owner),
 
 // ---------- Collegamenti: menu "Invia a" e menu Start ----------
 
-fn send_to_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_SendTo)?.join("Multi-Tool.lnk")) }
-fn start_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_Programs)?.join("Multi-Tool.lnk")) }
+pub fn send_to_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_SendTo)?.join("Multi-Tool.lnk")) }
+pub fn start_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_Programs)?.join("Multi-Tool.lnk")) }
 
 pub fn send_to() -> bool { send_to_link().is_some_and(|p| p.exists()) }
 

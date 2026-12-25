@@ -1,6 +1,5 @@
 //! Schermata "congelata" per scegliere un colore o un'area, e avviso a comparsa.
-use crate::ui::{colorref, make_font, Color};
-use crate::win::wide;
+use crate::ui::{colorref, ease, fade_away, lay, make_font, motion, r, theme, veil_window, Align, Color, Ui};
 use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -27,9 +26,15 @@ struct Shot {
     at: POINT,
     from: Option<POINT>,
     done: fn(Picked),
+    /// Da quando si vede, finché non è tutta scura
+    born: Option<std::time::Instant>,
 }
 
-thread_local!(static SHOT: RefCell<Option<Shot>> = const { RefCell::new(None) });
+thread_local! {
+    static SHOT: RefCell<Option<Shot>> = const { RefCell::new(None) };
+    /// L'ultima chiusa, che forse sta ancora svanendo
+    static GONE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
 
 pub fn register() {
     unsafe {
@@ -61,6 +66,9 @@ unsafe fn drop_canvas(dc: HDC) {
 pub fn open(mode: Mode, done: fn(Picked)) {
     if SHOT.with(|s| s.borrow().is_some()) { return; }
     unsafe {
+        // Una scelta appena finita non deve entrare nella foto di quella nuova
+        let gone = HWND(GONE.with(|g| g.replace(0)) as *mut _);
+        if !gone.is_invalid() && IsWindow(Some(gone)).as_bool() { let _ = DestroyWindow(gone); let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
         let m = |i| GetSystemMetrics(i);
         let (x, y, w, h) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN), m(SM_CYVIRTUALSCREEN));
         let screen = GetDC(None);
@@ -86,24 +94,27 @@ pub fn open(mode: Mode, done: fn(Picked)) {
         ReleaseDC(None, screen);
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
-        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("MultiToolOverlay"), w!("Multi-Tool: scegli"), WS_POPUP, x, y, w, h, None, None, None, None).unwrap_or_default();
+        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("MultiToolOverlay"), w!("Multi-Tool: scegli"), WS_POPUP, x, y, w, h, None, None, None, None).unwrap_or_default();
         if hwnd.is_invalid() {
             for d in [shot, buf, dim] { drop_canvas(d); }
             return done(Picked::Nothing);
         }
         let s = crate::ui::scale_of(hwnd);
-        SHOT.with(|o| *o.borrow_mut() = Some(Shot { mode, hwnd, shot, dim, buf, bits, w, h, s, at: POINT { x: c.x - x, y: c.y - y }, from: None, done }));
+        SHOT.with(|o| *o.borrow_mut() = Some(Shot { mode, hwnd, shot, dim, buf, bits, w, h, s, at: POINT { x: c.x - x, y: c.y - y }, from: None, done, born: motion().then(std::time::Instant::now) }));
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if motion() { 0 } else { 255 }, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
-        SetTimer(Some(hwnd), 1, 40, None);
+        SetTimer(Some(hwnd), 1, if motion() { 15 } else { 40 }, None);
     }
 }
 
 fn finish(p: Picked) {
     let Some(s) = SHOT.with(|s| s.borrow_mut().take()) else { return };
     unsafe {
-        let _ = DestroyWindow(s.hwnd);
+        let _ = ReleaseCapture();
+        GONE.with(|g| g.set(s.hwnd.0 as isize));
+        fade_away(s.hwnd, true);
         for d in [s.shot, s.dim, s.buf] { drop_canvas(d); }
     }
     (s.done)(p);
@@ -244,6 +255,18 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_RBUTTONUP => finish(Picked::Nothing),
         // Esc deve funzionare sempre, anche se la tastiera è rimasta a un altro programma
         WM_TIMER if GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 => finish(Picked::Nothing),
+        WM_TIMER => {
+            // Lo schermo si scurisce in un attimo, poi il timer guarda solo Esc
+            let v = SHOT.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().and_then(|s| {
+                let v = (s.born?.elapsed().as_secs_f32() / 0.13).min(1.0);
+                if v >= 1.0 { s.born = None; }
+                Some(v)
+            })));
+            if let Some(v) = v {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), (255.0 * ease(v)) as u8, LWA_ALPHA);
+                if v >= 1.0 { SetTimer(Some(h), 1, 40, None); }
+            }
+        }
         WM_KEYDOWN => {
             let k = VIRTUAL_KEY(wp.0 as u16);
             let (dx, dy) = match k { VK_LEFT => (-1, 0), VK_RIGHT => (1, 0), VK_UP => (0, -1), VK_DOWN => (0, 1), _ => (0, 0) };
@@ -257,7 +280,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         // Se si passa a un'altra finestra la scelta si annulla
-        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => { let _ = PostMessageW(Some(h), WM_APP, WPARAM(0), LPARAM(0)); }
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 && SHOT.with(|s| s.try_borrow().is_ok_and(|s| s.as_ref().is_some_and(|s| s.hwnd == h))) => { let _ = PostMessageW(Some(h), WM_APP, WPARAM(0), LPARAM(0)); }
         WM_APP => finish(Picked::Nothing),
         _ => return DefWindowProcW(h, m, wp, lp),
     }
@@ -266,12 +289,28 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 
 // ---------- Avviso ----------
 
-struct Toast { hwnd: HWND, text: String, swatch: Option<Color>, s: f32, born: std::time::Instant, stay: f32, y: i32, x: i32, moving: bool }
+/// Spazio intorno per l'ombra
+const M: f32 = 18.0;
+const IN: f32 = 200.0;
+const OUT: f32 = 200.0;
+
+/// Si disegna una volta sola: poi cambiano solo opacità e posto.
+struct Toast { hwnd: HWND, s: f32, born: std::time::Instant, stay: f32, x: i32, y: i32, moving: bool }
 thread_local!(static TOAST: RefCell<Option<Toast>> = const { RefCell::new(None) });
+
+impl Toast {
+    /// Quanto si vede: entra, resta, esce.
+    fn seen(&self) -> f32 {
+        let ms = self.born.elapsed().as_secs_f32() * 1000.0;
+        if self.moving { ease((ms / IN).min((self.stay + OUT - ms) / OUT)) } else { 1.0 }
+    }
+}
 
 pub fn toast(text: &str, swatch: Option<Color>) {
     let old = TOAST.with(|t| t.borrow_mut().take());
     unsafe {
+        // Uno nuovo prende il posto di quello che c'è già senza rientrare da capo
+        let was = old.as_ref().map_or(0.0, |o| o.seen());
         if let Some(o) = old { let _ = DestroyWindow(o.hwnd); }
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
@@ -281,89 +320,54 @@ pub fn toast(text: &str, swatch: Option<Color>) {
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let s = dx as f32 / 96.0;
-        // Misura il testo
-        let dc = GetDC(None);
-        let f = make_font((14.0 * s) as i32, 600, false);
-        let o = SelectObject(dc, f.into());
-        let t: Vec<u16> = text.encode_utf16().collect();
-        let mut z = SIZE::default();
-        let _ = GetTextExtentPoint32W(dc, &t, &mut z);
-        SelectObject(dc, o);
-        let _ = DeleteObject(f.into());
-        ReleaseDC(None, dc);
-        let r = mi.rcWork;
-        let extra = if swatch.is_some() { 66.0 } else { 36.0 };
-        let w = (z.cx + (extra * s) as i32).min(r.right - r.left - 40);
-        let h = (44.0 * s) as i32;
-        let (x, y) = ((r.left + r.right - w) / 2, r.bottom - h - (44.0 * s) as i32);
-        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, w!("MultiToolToast"), None, WS_POPUP, x, y, w, h, None, None, None, None).unwrap_or_default();
+        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, w!("MultiToolToast"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap_or_default();
         if hwnd.is_invalid() { return; }
-        let soft = crate::ui::motion();
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if soft { 0 } else { 246 }, LWA_ALPHA);
-        let rg = CreateRoundRectRgn(0, 0, w + 1, h + 1, (20.0 * s) as i32, (20.0 * s) as i32);
-        SetWindowRgn(hwnd, Some(rg), false);
-        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, text: text.into(), swatch, s, born: std::time::Instant::now(), stay: 1900.0 + text.len() as f32 * 25.0, x, y, moving: soft }));
+        // Scuro anche col tema chiaro: sta sopra a qualsiasi cosa
+        let th = theme(true, 0);
+        let mut ui = Ui::bare(hwnd, s, th);
+        let q = mi.rcWork;
+        ui.begin(8, 8, Default::default());
+        let left = if swatch.is_some() { 46.0 } else { 18.0 };
+        let w = (ui.width(text, 14.0, 600).ceil() + left + 18.0).min((q.right - q.left) as f32 / s - 40.0);
+        const H: f32 = 44.0;
+        let px = |v: f32| (v * s).round() as i32;
+        let (pw, ph) = (px(w + 2.0 * M), px(H + 2.0 * M));
+        ui.begin(pw, ph, Default::default());
+        let a = r(M, M, w, H);
+        ui.fill(r(0.0, 0.0, w + 2.0 * M, H + 2.0 * M), th.line);
+        ui.round(a, 12.0, Some(0x2B292E), Some((th.line, 1.0)));
+        if let Some(c) = swatch { ui.round(r(a.x + 13.0, a.y + 11.0, 22.0, 22.0), 6.0, Some(c), Some((0xFFFFFF, 1.0))); }
+        ui.text(r(a.x + left, a.y, w - left - 10.0, H), text, 14.0, 600, th.text, Align::Left);
+        ui.end();
+        ui.cut_out(a, 12.0, M);
+        let (x, y) = ((q.left + q.right - pw) / 2, q.bottom - ph - px(44.0 - M));
+        let moving = motion();
+        let from = std::time::Duration::from_secs_f32(IN / 1000.0 * (1.0 - (1.0 - was).cbrt()).clamp(0.0, 1.0));
+        let t = Toast { hwnd, s, born: std::time::Instant::now().checked_sub(from).unwrap_or_else(std::time::Instant::now), stay: 1900.0 + text.len() as f32 * 25.0, x, y, moving };
+        lay(hwnd, &mut ui, Some(t.at()), t.seen() * 0.97);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, if soft { 15 } else { 1900 + text.len() as u32 * 25 }, None);
+        SetTimer(Some(hwnd), 1, if moving { 15 } else { t.stay as u32 }, None);
+        TOAST.with(|x| *x.borrow_mut() = Some(t));
     }
 }
 
+impl Toast { fn at(&self) -> POINT { POINT { x: self.x, y: self.y + ((1.0 - self.seen()) * 14.0 * self.s) as i32 } } }
+
 unsafe extern "system" fn toast_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match m {
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(h, &mut ps);
-            let mut r = RECT::default();
-            let _ = GetClientRect(h, &mut r);
-            TOAST.with(|t| if let Some(t) = t.borrow().as_ref() {
-                let b = CreateSolidBrush(colorref(0x2B292E));
-                FillRect(dc, &r, b);
-                let _ = DeleteObject(b.into());
-                let px = |v: f32| (v * t.s) as i32;
-                let mut left = px(18.0);
-                if let Some(c) = t.swatch {
-                    let q = RECT { left: px(14.0), top: px(11.0), right: px(36.0), bottom: px(33.0) };
-                    for (q, c) in [(q, 0xFFFFFF), (RECT { left: q.left + 1, top: q.top + 1, right: q.right - 1, bottom: q.bottom - 1 }, c)] {
-                        let b = CreateSolidBrush(colorref(c));
-                        FillRect(dc, &q, b);
-                        let _ = DeleteObject(b.into());
-                    }
-                    left = px(48.0);
-                }
-                let f = make_font(px(14.0), 600, false);
-                let o = SelectObject(dc, f.into());
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, colorref(0xF3F1F4));
-                let mut w = wide(&t.text);
-                w.pop();
-                let mut q = RECT { left, right: r.right - px(12.0), ..r };
-                DrawTextW(dc, &mut w, &mut q, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                SelectObject(dc, o);
-                let _ = DeleteObject(f.into());
-            });
-            let _ = EndPaint(h, &ps);
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            // Entra in 180 ms, resta, esce in 220 ms. Mentre è fermo il timer dorme
-            let end = TOAST.with(|t| {
-                let mut t = t.borrow_mut();
-                let Some(t) = t.as_mut().filter(|t| t.hwnd == h) else { return true };
-                if !t.moving { return true; }
-                let ms = t.born.elapsed().as_secs_f32() * 1000.0;
-                if ms >= t.stay + 220.0 { return true; }
-                let v = crate::ui::ease((ms / 180.0).min((t.stay + 220.0 - ms) / 220.0));
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), (246.0 * v) as u8, LWA_ALPHA);
-                let _ = SetWindowPos(h, None, t.x, t.y + ((1.0 - v) * 14.0 * t.s) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                SetTimer(Some(h), 1, if ms > 200.0 && ms < t.stay { (t.stay - ms) as u32 + 1 } else { 15 }, None);
-                false
-            });
-            if end {
-                TOAST.with(|t| { let mut t = t.borrow_mut(); if t.as_ref().is_some_and(|t| t.hwnd == h) { *t = None; } });
-                let _ = DestroyWindow(h);
-            }
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(h, m, wp, lp),
+    if m != WM_TIMER { return DefWindowProcW(h, m, wp, lp); }
+    // Mentre è fermo il timer dorme
+    let end = TOAST.with(|t| {
+        let t = t.borrow();
+        let Some(t) = t.as_ref().filter(|t| t.hwnd == h) else { return true };
+        let ms = t.born.elapsed().as_secs_f32() * 1000.0;
+        if !t.moving || ms >= t.stay + OUT { return true; }
+        veil_window(h, Some(t.at()), t.seen() * 0.97);
+        SetTimer(Some(h), 1, if ms > IN && ms < t.stay { (t.stay - ms) as u32 + 1 } else { 15 }, None);
+        false
+    });
+    if end {
+        TOAST.with(|t| { let mut t = t.borrow_mut(); if t.as_ref().is_some_and(|t| t.hwnd == h) { *t = None; } });
+        let _ = DestroyWindow(h);
     }
+    LRESULT(0)
 }

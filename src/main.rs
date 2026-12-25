@@ -18,6 +18,7 @@ mod pdf;
 mod peek;
 mod phone;
 mod pin;
+mod places;
 mod play;
 mod qr;
 mod reader;
@@ -149,8 +150,8 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, bar_off: 0.0, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
-            drag: None, invite: pages::Invite::none(), shown: (usize::MAX, std::time::Instant::now()), part: (0, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, bar_off: 0.0, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -458,7 +459,7 @@ fn go(h: HWND, page: usize) {
         a.sure = false;
         if page == DISK && a.scan.lock().unwrap().is_none() { a.drives = disk::drives(); disk::quick(a.quick.clone(), DISK); }
         if page == PIN { a.wins = pin::list(h); }
-        if page == SETTINGS { a.parts_size = job::parts_size(); }
+        if page == SETTINGS { let d = [a.cfg.folder(), win::downloads()]; a.places = places::all(&d); }
     });
     refresh(h);
 }
@@ -774,7 +775,7 @@ fn exec(h: HWND, c: Cmd) {
             else if win::is_url(&t) { with(|a| { a.clip_link = None; a.route(Load::Link(t), true) }); }
             else { overlay::toast("Copia prima un file o un link, poi premi Incolla", None); }
         }
-        Cmd::GetParts => start(SETTINGS, |j| { job::need_youtube(j)?; Ok(("Pronti".into(), vec![])) }),
+        Cmd::GetParts => start(SETTINGS, |j| { job::need_youtube(j)?; job::need_reader(j)?; Ok((String::new(), vec![])) }),
         Cmd::CheckUpdate => { with(|a| a.jobs[UPDATE].clear()); ask_news(); }
         Cmd::ShowNews => show_news(h),
         Cmd::Update => start(UPDATE, update::fetch),
@@ -834,7 +835,13 @@ fn exec(h: HWND, c: Cmd) {
         Cmd::NoInstall => { with(|a| { a.cfg.stay_portable = true; a.cfg.save(); }); overlay::toast("Va bene. Se cambi idea è in Impostazioni", None); }
         Cmd::Theme => { with(|a| a.cfg.save()); retheme(h); }
         Cmd::Autostart(on) => { win::set_autostart(std::env::current_exe().ok().filter(|_| on).as_deref()); with(|a| a.autostart = win::autostart()); }
-        Cmd::RemoveComponents => { let _ = std::fs::remove_dir_all(job::tools_dir()); go(h, SETTINGS); }
+        Cmd::Place(p) => if p.is_dir() { win::open_folder(&p) } else { win::reveal(&p) },
+        Cmd::DropPlaces(f) => {
+            if working() { return overlay::toast("Aspetta che finisca il lavoro in corso, poi riprova", None); }
+            let (z, left) = places::drop(&f);
+            overlay::toast(&if left == 0 { format!("Liberati {}", win::size(z)) } else { format!("Liberati {}. Il resto è in uso: riprova tra poco", win::size(z)) }, None);
+            go(h, SETTINGS);
+        }
         Cmd::Quit => {
             float::close(0);
             remember(h);
@@ -933,7 +940,7 @@ fn phone_news(h: HWND) {
 }
 
 fn retheme(h: HWND) {
-    if let Some(t) = with(|a| { let t = theme(&a.cfg); a.ui.set_theme(t); t }) { paint_frame(h, t); }
+    if let Some(t) = with(|a| { let t = theme(&a.cfg); if !std::ptr::eq(t, a.ui.th) { a.ui.snap(); } a.ui.set_theme(t); t }) { paint_frame(h, t); }
     refresh(h);
 }
 
