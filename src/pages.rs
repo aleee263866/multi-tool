@@ -36,8 +36,10 @@ pub const PHONE: usize = 13;
 pub const PAGES: usize = 14;
 /// Non è una pagina: è il lavoro che aggiorna il programma
 pub const UPDATE: usize = 14;
-/// Ordine iniziale della barra laterale
-const ORDER: [usize; 12] = [YOUTUBE, CONVERT, COMPRESS, CUT, PDF, PHONE, COLOR, OCR, PIN, QR, LOCK, DISK];
+/// I gruppi della barra laterale. Ogni strumento può stare in qualsiasi gruppo: decide l'utente.
+const GROUPS: [&str; 3] = ["File e video", "Schermo", "Computer"];
+/// Ordine iniziale degli strumenti, col loro gruppo
+const ORDER: [(usize, usize); 12] = [(YOUTUBE, 0), (CONVERT, 0), (COMPRESS, 0), (CUT, 0), (PDF, 0), (COLOR, 1), (OCR, 1), (PIN, 1), (QR, 1), (PHONE, 2), (LOCK, 2), (DISK, 2)];
 /// Le immagini da mettere in un PDF hanno un elenco loro
 pub const PICS: usize = 4;
 
@@ -72,12 +74,73 @@ pub enum Cmd {
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet,
 }
 
+/// Uno strumento al suo posto: pagina, visibile, gruppo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slot { pub page: usize, pub on: bool, pub group: usize }
+
+/// "0,1,x2|4,5|8": la x nasconde, la barretta passa al gruppo dopo.
+fn read_tools(v: &str) -> Vec<Slot> {
+    let mut out: Vec<Slot> = vec![];
+    let natural = |n: usize| ORDER.iter().find(|o| o.0 == n).map(|o| o.1);
+    // Fino alla 1.4.1 i gruppi non c'erano: ognuno va nel suo, nell'ordine in cui stava
+    let old = !v.contains('|');
+    for (g, part) in v.split('|').enumerate() {
+        for x in part.split(',') {
+            let (n, on) = match x.strip_prefix('x') { Some(n) => (n, false), None => (x, true) };
+            let Some((page, own)) = n.parse().ok().and_then(|n| Some((n, natural(n)?))) else { continue };
+            if out.iter().all(|t| t.page != page) { out.push(Slot { page, on, group: if old { own } else { g.min(GROUPS.len() - 1) } }); }
+        }
+    }
+    out.sort_by_key(|t| t.group);
+    // Strumenti mai visti prima (prima volta o versione nuova): al loro posto naturale
+    for (k, &(page, group)) in ORDER.iter().enumerate() {
+        if out.iter().any(|t| t.page == page) { continue; }
+        let at = ORDER[..k].iter().rev().find_map(|p| out.iter().position(|t| t.page == p.0 && t.group == group)).map_or_else(|| out.partition_point(|t| t.group < group), |i| i + 1);
+        out.insert(at, Slot { page, on: true, group });
+    }
+    out
+}
+
+fn write_tools(t: &[Slot]) -> String {
+    let part = |g| t.iter().filter(|t| t.group == g).map(|t| format!("{}{}", if t.on { "" } else { "x" }, t.page)).collect::<Vec<_>>().join(",");
+    (0..GROUPS.len()).map(part).collect::<Vec<_>>().join("|")
+}
+
+/// Lo strumento `n` prende il posto di `to`, anche in un altro gruppo.
+fn move_tool(t: &mut Vec<Slot>, n: usize, to: usize) {
+    let (Some(i), Some(k)) = (t.iter().position(|t| t.page == n), t.iter().position(|t| t.page == to)) else { return };
+    let group = t[k].group;
+    let one = t.remove(i);
+    t.insert(k, Slot { group, ..one });
+}
+
+/// Un posto più su o più giù; dal bordo di un gruppo si passa a quello accanto.
+fn step_tool(t: &mut [Slot], i: usize, down: bool) {
+    let j = if down { i + 1 } else { i.wrapping_sub(1) };
+    if t.get(j).is_some_and(|o| o.group == t[i].group) { t.swap(i, j); }
+    else if down { t[i].group = (t[i].group + 1).min(GROUPS.len() - 1); }
+    else { t[i].group = t[i].group.saturating_sub(1); }
+}
+
+/// Uno strumento preso col mouse, nella barra o nella Home.
+pub struct Carry {
+    page: usize,
+    from: (f32, f32),
+    /// Dove è stato preso, rispetto al suo angolo
+    grip: (f32, f32),
+    bar: bool,
+    /// Si è mosso abbastanza: non è un clic
+    pub on: bool,
+    /// Com'era prima, se si cambia idea con Esc
+    before: Vec<Slot>,
+}
+
 #[derive(Default)]
 pub struct Config {
     pub theme: usize, pub accent: usize, pub yt_audio: usize, pub yt_quality: usize, pub yt_folder: Option<PathBuf>, pub colors: Vec<Color>,
     pub told_tray: bool, pub join_lines: bool, pub private: bool, pub fast_cut: usize,
-    /// Strumenti nella barra laterale: (pagina, visibile)
-    pub tools: Vec<(usize, bool)>,
+    /// Strumenti nella barra laterale e nella Home, sempre in ordine di gruppo
+    pub tools: Vec<Slot>,
     pub keys: Vec<(String, Combo)>,
     /// Posizione della finestra: x, y, larghezza, altezza, ingrandita
     pub place: Option<[i32; 5]>,
@@ -98,10 +161,7 @@ impl Config {
                 "colore" => c.accent = v.parse().unwrap_or(0).min(4),
                 "riservati" => c.private = v == "1",
                 "taglio_veloce" => c.fast_cut = v.parse().unwrap_or(0).min(1),
-                "strumenti" => for x in v.split(',') {
-                    let (n, on) = match x.strip_prefix('x') { Some(n) => (n, false), None => (x, true) };
-                    if let Some(n) = n.parse().ok().filter(|n| ORDER.contains(n) && !c.tools.iter().any(|t| t.0 == *n)) { c.tools.push((n, on)); }
-                },
+                "strumenti" => c.tools = read_tools(v),
                 "unisci_righe" => c.join_lines = v == "1",
                 "finestra" => c.place = v.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<i32>>().try_into().ok(),
                 _ if k.starts_with("tasto_") => if let Some(x) = Combo::load(v) { c.keys.push((k[6..].to_string(), x)) },
@@ -115,21 +175,22 @@ impl Config {
                 _ => {}
             }
         }
-        // Strumenti mai visti prima (prima volta o versione nuova): al loro posto naturale
-        for (k, &n) in ORDER.iter().enumerate() {
-            if c.tools.iter().any(|t| t.0 == n) { continue; }
-            let at = ORDER[..k].iter().rev().find_map(|p| c.tools.iter().position(|t| t.0 == *p)).map_or(0, |i| i + 1);
-            c.tools.insert(at, (n, true));
-        }
+        if c.tools.is_empty() { c.reset_tools(); }
         c
     }
-    pub fn reset_tools(&mut self) { self.tools = ORDER.iter().map(|&n| (n, true)).collect(); }
+    pub fn reset_tools(&mut self) { self.tools = read_tools(""); }
+    /// Nasconde o mostra uno strumento. Almeno uno resta sempre.
+    pub fn flip_tool(&mut self, page: usize) -> bool {
+        let last = self.tools.iter().filter(|t| t.on).count() == 1;
+        let Some(t) = self.tools.iter_mut().find(|t| t.page == page && !(t.on && last)) else { return false };
+        t.on ^= true;
+        true
+    }
     pub fn save(&self) {
         let cols: Vec<String> = self.colors.iter().map(|c| format!("{c:06X}")).collect();
         let f = self.yt_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let mut t = format!("tema={}\ncolore={}\nunisci_righe={}\nyt_audio={}\nyt_qualita={}\nyt_cartella={f}\ncolori={}\navviso_tray={}\n", self.theme, self.accent, self.join_lines as u8, self.yt_audio, self.yt_quality, cols.join(","), self.told_tray as u8);
-        let tools: Vec<String> = self.tools.iter().map(|(n, on)| format!("{}{n}", if *on { "" } else { "x" })).collect();
-        t += &format!("riservati={}\ntaglio_veloce={}\nstrumenti={}\n", self.private as u8, self.fast_cut, tools.join(","));
+        t += &format!("riservati={}\ntaglio_veloce={}\nstrumenti={}\n", self.private as u8, self.fast_cut, write_tools(&self.tools));
         if let Some(p) = self.place { t += &format!("finestra={}\n", p.map(|x| x.to_string()).join(",")); }
         t += &format!("controllo={}\nversione_nuova={}\n", self.checked, self.found);
         for (k, c) in &self.keys { t += &format!("tasto_{k}={}\n", c.save()); }
@@ -209,7 +270,13 @@ pub struct App {
     pub send_to: bool,
     pub parts_size: u64,
     pub born: Instant,
-    pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    /// Strumento che si sta spostando, e quando se n'è posato uno l'ultima volta
+    pub carry: Option<Carry>,
+    pub landed: Instant,
+    /// La Home fa scegliere quali strumenti vedere
+    pub tidy: bool,
+    /// Dove sono disegnati gli strumenti, per il menu del tasto destro
+    pub spots: Vec<(usize, R)>,
 }
 
 pub const SIDE: f32 = 212.0;
@@ -439,6 +506,7 @@ impl App {
     pub fn frame(&mut self, w: i32, h: i32, input: Input) {
         self.ui.begin(w, h, input);
         self.spin = false;
+        self.spots.clear();
         let (fw, fh) = (w as f32 / self.ui.s, h as f32 / self.ui.s);
         self.sidebar(fh);
         let cw = (fw - SIDE - 64.0).min(820.0);
@@ -483,7 +551,7 @@ impl App {
     fn home(&mut self, b: R) {
         let th = self.ui.th;
         let start = self.shown.1;
-        let shown: Vec<usize> = self.cfg.tools.iter().filter(|t| t.1).map(|t| t.0).collect();
+        let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on || self.tidy).copied().collect();
         let rows = shown.len().div_ceil(4).max(1) as f32;
         let link = if self.clip_link.is_some() { 68.0 } else { 0.0 };
         let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0);
@@ -507,50 +575,146 @@ impl App {
             y += link;
         }
         self.head(b.x, y + 4.0, "Strumenti");
-        y += 34.0;
+        let hidden = self.cfg.tools.iter().filter(|t| !t.on).count();
+        let label = match (self.tidy, hidden) { (true, _) => "Fatto".to_string(), (_, 0) => "Personalizza".into(), (_, 1) => "Personalizza (1 nascosto)".into(), (_, n) => format!("Personalizza ({n} nascosti)") };
+        let bw = self.ui.width(&label, 14.0, if self.tidy { 600 } else { 400 }).ceil() + 28.0;
+        let at = r(b.right() - bw, y - 1.0, bw, 30.0);
+        if self.tidy {
+            self.ui.text(r(b.x + 84.0, y + 4.0, at.x - b.x - 96.0, 20.0), "Trascina per spostare, clicca per nascondere o mostrare", 13.0, 400, th.muted, Align::Left);
+            if self.ui.primary(id("tidy", 0), at, &label, None, true) { self.tidy = false; }
+        } else if self.ui.button(id("tidy", 0), at, &label, None) { self.tidy = true; }
+        y += 38.0;
         let w = (b.w - 36.0) / 4.0;
         let h = ((b.bottom() - y) / rows - 10.0).clamp(56.0, 84.0);
         let all = tools();
-        for (k, &n) in shown.iter().enumerate() {
-            let a = r(b.x + (k % 4) as f32 * (w + 12.0), y + (k / 4) as f32 * (h + 10.0), w, h);
-            let e = self.ui.since(start, 30.0 + k as f32 * 14.0, 180.0);
-            if self.ui.tile(id("home-t", n), a, all[n].icon, all[n].name, "", e, false) { self.cmds.push(Cmd::GoTo(n)); }
+        let slots: Vec<(usize, R)> = shown.iter().enumerate().map(|(k, t)| (t.page, r(b.x + (k % 4) as f32 * (w + 12.0), y + (k / 4) as f32 * (h + 10.0), w, h))).collect();
+        let held = self.carry(&slots, false);
+        let mut flip = None;
+        // Quello in mano si disegna per ultimo, sopra gli altri
+        for top in [false, true] {
+            for (k, &(n, a)) in slots.iter().enumerate().filter(|(_, s)| (held == Some(s.0)) == top) {
+                let a = self.glide(n, a, false);
+                let e = self.ui.since(start, 30.0 + k as f32 * 14.0, 180.0);
+                let click = self.ui.tile(id("home-t", n), a, all[n].icon, all[n].name, "", e, top);
+                if self.tidy {
+                    let on = shown[k].on;
+                    if !on { self.ui.veil(a, th.bg, 0.6); }
+                    self.ui.icon(if on { ic::EYE } else { ic::EYE_OFF }, a.right() - 24.0, a.y + 8.0, 16.0, if on { th.muted } else { th.text });
+                }
+                if click && held.is_none() { if self.tidy { flip = Some(n); } else { self.cmds.push(Cmd::GoTo(n)); } }
+            }
         }
+        if flip.is_some_and(|n| self.cfg.flip_tool(n)) { self.cmds.push(Cmd::SaveConfig); }
+    }
+
+    /// Prendere uno strumento e portarlo altrove: gli altri si spostano per fargli posto. Ritorna quello in mano.
+    fn carry(&mut self, slots: &[(usize, R)], bar: bool) -> Option<usize> {
+        self.spots.extend(slots);
+        let m = self.ui.mouse();
+        if self.ui.input.press {
+            if let Some((n, a)) = slots.iter().find(|s| s.1.has(m)) {
+                self.carry = Some(Carry { page: *n, from: m, grip: (m.0 - a.x, m.1 - a.y), bar, on: false, before: vec![] });
+            }
+        }
+        let c = self.carry.as_mut().filter(|c| c.bar == bar)?;
+        if !c.on && (m.0 - c.from.0).hypot(m.1 - c.from.1) > 6.0 && m.0 >= 0.0 {
+            c.on = true;
+            c.before = self.cfg.tools.clone();
+        }
+        let held = c.on.then_some(c.page);
+        if let Some(n) = held {
+            // Nella barra conta solo l'altezza
+            let p = if bar { (slots[0].1.x + 1.0, m.1) } else { m };
+            if let Some((to, _)) = slots.iter().find(|s| s.0 != n && s.1.has(p)) { move_tool(&mut self.cfg.tools, n, *to); }
+        }
+        if self.ui.input.release {
+            if held.is_some() { self.cmds.push(Cmd::SaveConfig); self.landed = self.ui.now; }
+            self.carry = None;
+        }
+        held
+    }
+
+    /// Esc mentre si sposta: torna tutto com'era. false se non si stava spostando niente.
+    pub fn put_back(&mut self) -> bool {
+        let Some(c) = self.carry.take_if(|c| c.on) else { return false };
+        self.cfg.tools = c.before;
+        self.landed = Instant::now();
+        self.ui.let_go();
+        true
+    }
+
+    /// Dove disegnare uno strumento: in mano segue il mouse, gli altri scivolano al loro posto.
+    fn glide(&mut self, n: usize, a: R, bar: bool) -> R {
+        let (ix, iy) = (id("glide-x", n * 2 + bar as usize), id("glide-y", n * 2 + bar as usize));
+        let m = self.ui.mouse();
+        if let Some(c) = self.carry.as_ref().filter(|c| c.on && c.page == n && c.bar == bar) {
+            let at = r(if bar { a.x } else { m.0 - c.grip.0 }, m.1 - c.grip.1, a.w, a.h);
+            self.ui.set_anim(ix, at.x);
+            self.ui.set_anim(iy, at.y);
+            return at;
+        }
+        // Fuori dagli spostamenti il posto è quello e basta: la finestra ridimensionata non deve ondeggiare
+        if !self.carry.as_ref().is_some_and(|c| c.on) && (self.ui.now - self.landed).as_millis() > 400 {
+            self.ui.set_anim(ix, a.x);
+            self.ui.set_anim(iy, a.y);
+            return a;
+        }
+        r(self.ui.anim(ix, a.x, 130.0), self.ui.anim(iy, a.y, 130.0), a.w, a.h)
     }
 
     fn sidebar(&mut self, h: f32) {
+        const TOP: f32 = 12.0;
+        const HEAD: f32 = 32.0;
+        const FOOT: f32 = 62.0;
         let th = self.ui.th;
         self.ui.fill(r(0.0, 0.0, SIDE, h), th.side);
-        self.ui.app_icon(18.0, 20.0, 28.0, self.icon);
-        self.ui.text(r(54.0, 20.0, 150.0, 28.0), "Multi-Tool", 16.0, 600, th.text, Align::Left);
         let all = tools();
-        let shown: Vec<usize> = self.cfg.tools.iter().filter(|t| t.1).map(|t| t.0).collect();
+        let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on).copied().collect();
+        let groups = (0..GROUPS.len()).filter(|&g| shown.iter().any(|t| t.group == g)).count();
         // Con la finestra bassa le righe si stringono, così ci stanno sempre tutte
-        let step = ((h - 66.0 - 62.0) / (shown.len() + 1) as f32).clamp(28.0, 38.0);
-        let places: Vec<(usize, f32)> = [HOME].iter().chain(&shown).enumerate().map(|(k, &n)| (n, 66.0 + k as f32 * step)).chain([(SETTINGS, h - 50.0)]).collect();
-        let ih = step.min(36.0) - if step < 36.0 { 1.0 } else { 0.0 };
+        let step = ((h - TOP - FOOT - HEAD * groups as f32) / (shown.len() + 1) as f32).clamp(26.0, 36.0);
+        let row = |y: f32| r(10.0, y, SIDE - 20.0, step - 1.0);
+        let mut y = TOP + step;
+        let mut slots = vec![];
+        for (k, t) in shown.iter().enumerate() {
+            if k == 0 || shown[k - 1].group != t.group {
+                self.ui.text(r(22.0, y + 11.0, SIDE - 32.0, 18.0), GROUPS[t.group], 12.0, 600, th.muted, Align::Left);
+                y += HEAD;
+            }
+            slots.push((t.page, row(y)));
+            y += step;
+        }
+        let held = self.carry(&slots, true);
+        let mut places: Vec<(usize, R)> = vec![(HOME, row(TOP))];
+        for (n, a) in slots { places.push((n, self.glide(n, a, true))); }
+        self.ui.fill(r(22.0, h - 56.0, SIDE - 44.0, 1.0), th.line);
+        places.push((SETTINGS, r(10.0, h - 46.0, SIDE - 20.0, 35.0)));
         // L'evidenziatore scorre fino alla voce scelta
         let sheet = self.ask.is_some() || self.drag.is_some();
-        if let Some((_, y)) = places.iter().find(|p| p.0 == self.page) {
-            let y = self.ui.anim(id("nav-qui", 0), *y, 190.0);
+        if let Some(&(_, a)) = places.iter().find(|p| p.0 == self.page) {
+            if held.is_some() { self.ui.set_anim(id("nav-qui", 0), a.y); }
+            let y = self.ui.anim(id("nav-qui", 0), a.y, 190.0);
             let v = self.ui.anim(id("nav-qui", 1), !sheet as u32 as f32, 150.0);
-            if v > 0.01 { self.ui.round(r(10.0, y, SIDE - 20.0, ih), 8.0, Some(mix(th.side, th.acc_soft, v)), None); }
+            if v > 0.01 { self.ui.round(r(a.x, y, a.w, a.h), 8.0, Some(mix(th.side, th.acc_soft, v)), None); }
         }
         let fresh = self.news.lock().unwrap().next.is_some();
-        for (n, y) in places {
+        // Quello in mano si disegna per ultimo, sopra gli altri
+        places.sort_by_key(|p| held == Some(p.0));
+        for (n, a) in places {
             let t = &all[n];
-            let a = r(10.0, y, SIDE - 20.0, ih);
             let i = id("nav", n);
-            let (over, _, click) = self.ui.hit(i, r(a.x, a.y, a.w, step));
+            let (over, _, click) = self.ui.hit(i, a);
             let on = self.page == n && !sheet;
-            let hv = self.ui.hover(i, over && !on);
-            if hv > 0.01 { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
+            let mine = held == Some(n);
+            let hv = self.ui.hover(i, over && !on && held.is_none());
+            if mine { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
+            else if hv > 0.01 { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
             let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
             self.ui.icon(t.icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.muted, th.acc_text, v));
-            self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), t.name, 14.0, 400, th.text, Align::Left);
+            self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), t.name, 14.0, 400, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), Align::Left);
             if self.jobs[n].running() || (n == PHONE && self.srv.is_some()) || (n == SETTINGS && fresh) { self.ui.round(r(a.right() - 18.0, a.y + a.h / 2.0 - 4.0, 8.0, 8.0), 4.0, Some(th.acc_text), None); }
             if self.ui.show_focus && self.ui.focus == i { self.ui.round(a, 8.0, None, Some((th.text, 2.0))); }
-            if click { self.cmds.push(Cmd::GoTo(n)); }
+            if click && held.is_none() { self.cmds.push(Cmd::GoTo(n)); }
         }
     }
 
@@ -1524,23 +1688,28 @@ impl App {
     /// Ordine e visibilità degli strumenti nella barra laterale.
     fn arrange(&mut self, b: R) {
         let th = self.ui.th;
-        self.ui.text(r(b.x, b.y - 14.0, b.w, 24.0), "Metti in alto quelli che usi di più e spegni gli altri. Con le scorciatoie si aprono comunque.", 13.0, 400, th.muted, Align::Left);
+        self.ui.text(r(b.x, b.y - 14.0, b.w, 24.0), "Si spostano anche trascinandoli dalla barra o dalla Home. Quelli spenti si aprono con le scorciatoie.", 13.0, 400, th.muted, Align::Left);
         let a = r(b.x, b.y + 18.0, b.w, b.h - 18.0 - 54.0);
         self.ui.card(a);
         let all = tools();
         let t = self.cfg.tools.clone();
-        let last_on = t.iter().filter(|t| t.1).count() == 1;
-        let (mut swap, mut flip) = (None, None);
-        self.ui.list("tools", a.inset(6.0, 6.0), t.len(), 44.0, |ui, i, q| {
-            let (n, on) = t[i];
+        // Righe: il titolo di ogni gruppo, poi i suoi strumenti
+        let rows: Vec<Result<usize, usize>> = (0..GROUPS.len()).flat_map(|g| std::iter::once(Err(g)).chain((0..t.len()).filter(|&i| t[i].group == g).map(Ok)).collect::<Vec<_>>()).collect();
+        let (mut step, mut flip) = (None, None);
+        self.ui.list("tools", a.inset(6.0, 6.0), rows.len(), 44.0, |ui, k, q| {
+            let i = match rows[k] {
+                Ok(i) => i,
+                Err(g) => return ui.text(r(q.x + 12.0, q.y + 14.0, q.w - 24.0, 24.0), GROUPS[g], 13.0, 600, ui.th.muted, Align::Left),
+            };
+            let Slot { page: n, on, group } = t[i];
             ui.icon(all[n].icon, q.x + 12.0, q.y + 13.0, 18.0, ui.th.muted);
             ui.text(r(q.x + 42.0, q.y, q.w - 210.0, q.h), all[n].name, 14.0, 400, if on { ui.th.text } else { ui.th.muted }, Align::Left);
-            if ui.icon_button(id("t-up", i), r(q.right() - 136.0, q.y + 6.0, 32.0, 32.0), ic::ARROW_UP, i > 0) { swap = Some((i, i - 1)); }
-            if ui.icon_button(id("t-dn", i), r(q.right() - 102.0, q.y + 6.0, 32.0, 32.0), ic::ARROW_DOWN, i + 1 < t.len()) { swap = Some((i, i + 1)); }
-            if ui.switch(id("t-on", i), q.right() - 54.0, q.y + 10.0, on) && !(on && last_on) { flip = Some(i); }
+            if ui.icon_button(id("t-up", i), r(q.right() - 136.0, q.y + 6.0, 32.0, 32.0), ic::ARROW_UP, i > 0 || group > 0) { step = Some((i, false)); }
+            if ui.icon_button(id("t-dn", i), r(q.right() - 102.0, q.y + 6.0, 32.0, 32.0), ic::ARROW_DOWN, i + 1 < t.len() || group + 1 < GROUPS.len()) { step = Some((i, true)); }
+            if ui.switch(id("t-on", i), q.right() - 54.0, q.y + 10.0, on) { flip = Some(n); }
         });
-        if let Some((i, j)) = swap { self.cfg.tools.swap(i, j); self.cmds.push(Cmd::SaveConfig); }
-        if let Some(i) = flip { self.cfg.tools[i].1 ^= true; self.cmds.push(Cmd::SaveConfig); }
+        if let Some((i, down)) = step { step_tool(&mut self.cfg.tools, i, down); self.cmds.push(Cmd::SaveConfig); }
+        if flip.is_some_and(|n| self.cfg.flip_tool(n)) { self.cmds.push(Cmd::SaveConfig); }
         if self.btn(id("t-reset", 0), b.x, b.bottom() - 40.0, 40.0, "Ripristina l'ordine iniziale", Some(ic::ROTATE_CCW)).0 { self.cfg.reset_tools(); self.cmds.push(Cmd::SaveConfig); }
     }
 
@@ -1611,4 +1780,43 @@ fn hsl(c: Color) -> (u32, u32, u32) {
     let s = d / (1.0 - (2.0 * l - 1.0).abs());
     let h = if mx == r { ((g - b) / d).rem_euclid(6.0) } else if mx == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
     ((h * 60.0).round() as u32 % 360, (s * 100.0).round() as u32, (l * 100.0).round() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strumenti_salvati() {
+        let new = read_tools("");
+        assert_eq!(write_tools(&new), "0,1,2,11,3|4,5,6,7|13,8,9");
+        // Dalla 1.4.1: ordine e strumenti nascosti restano, ognuno nel suo gruppo
+        assert_eq!(write_tools(&read_tools("9,x1,0,2,11,3,13,4,5,x6,7,8")), "x1,0,2,11,3|4,5,x6,7|9,13,8");
+        // Gruppi scelti a mano, anche vuoti, e roba che non esiste
+        for t in ["9,0,1,2,11,3|x4,5,6,7|13,8", "0,1,2,11,3,4,5,6,7||13,8,9"] { assert_eq!(write_tools(&read_tools(t)), t); }
+        assert_eq!(write_tools(&read_tools("99,x,0,0|4||")), "0,1,2,11,3|4,5,6,7|13,8,9");
+    }
+
+    #[test]
+    fn strumenti_spostati() {
+        let mut t = read_tools("");
+        move_tool(&mut t, YOUTUBE, COLOR);
+        assert_eq!(write_tools(&t), "1,2,11,3|4,0,5,6,7|13,8,9");
+        move_tool(&mut t, DISK, CONVERT);
+        assert_eq!(write_tools(&t), "9,1,2,11,3|4,0,5,6,7|13,8");
+        let mut t = read_tools("0|4,5,6,7,1,2,11,3|13,8,9");
+        step_tool(&mut t, 0, true);
+        assert_eq!(write_tools(&t), "|0,4,5,6,7,1,2,11,3|13,8,9");
+        step_tool(&mut t, 0, false);
+        step_tool(&mut t, 0, false);
+        assert_eq!(write_tools(&t), "0|4,5,6,7,1,2,11,3|13,8,9");
+    }
+
+    #[test]
+    fn almeno_uno_resta() {
+        let mut c = Config::default();
+        c.reset_tools();
+        for t in ORDER { c.flip_tool(t.0); }
+        assert_eq!(c.tools.iter().filter(|t| t.on).count(), 1);
+    }
 }

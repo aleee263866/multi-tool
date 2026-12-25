@@ -143,7 +143,7 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: big, news: known, ready: None,
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], news: known, ready: None,
             drag: None, shown: (u64::MAX, std::time::Instant::now()), area: ui::r(0.0, 0.0, 0.0, 0.0), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
@@ -418,6 +418,8 @@ fn forget() {
         a.qr_read = None;
         a.ask = None;
         a.drag = None;
+        a.carry = None;
+        a.tidy = false;
         a.clip_link = None;
         a.pw_show = false;
         if !a.jobs[OCR].running() { a.ocr_ready = false; a.jobs[OCR].clear(); }
@@ -435,6 +437,7 @@ fn go(h: HWND, page: usize) {
     with(|a| {
         if page == DISK && a.page != DISK { a.disk_sub = 0; }
         a.page = page;
+        a.tidy = false;
         a.key_note.clear();
         a.sure = false;
         if page == DISK && a.scan.lock().unwrap().is_none() { a.drives = disk::drives(); disk::quick(a.quick.clone(), DISK); }
@@ -497,7 +500,7 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
     let mut i = Input::default();
     match k {
         VK_TAB if !ctrl => i.key = if shift { Key::BackTab } else { Key::Tab },
-        VK_ESCAPE => { if with(|a| a.ask.take().is_some()) == Some(true) { refresh(h); } else { hide(h); } return true; }
+        VK_ESCAPE => { if with(|a| a.put_back() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
         // Tasto tenuto premuto: vale una volta sola
         VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
         VK_SPACE | VK_RETURN if !in_edit => i.key = Key::Activate,
@@ -973,6 +976,30 @@ unsafe fn tray_menu(h: HWND) {
     match c { 1 => show(h), 2 => pick(h, Want::Color), 3 => pick(h, Want::Text), 4 => pick(h, Want::Qr), 9 => exec(h, Cmd::Quit), _ => {} }
 }
 
+/// Tasto destro su uno strumento, o su un punto vuoto della barra.
+unsafe fn tool_menu(h: HWND) {
+    let Some((tool, bar, last)) = with(|a| {
+        let m = a.ui.mouse();
+        (a.spots.iter().find(|s| s.1.has(m)).map(|s| (s.0, a.cfg.tools.iter().any(|t| t.page == s.0 && t.on))), m.0 < SIDE, a.cfg.tools.iter().filter(|t| t.on).count() == 1)
+    }) else { return };
+    if tool.is_none() && !bar { return; }
+    let Ok(m) = CreatePopupMenu() else { return };
+    if let Some((_, on)) = tool { let _ = AppendMenuW(m, MF_STRING | if on && last { MF_GRAYED } else { MENU_ITEM_FLAGS(0) }, 1, if on { w!("Nascondi") } else { w!("Mostra") }); }
+    let _ = AppendMenuW(m, MF_STRING, 2, w!("Personalizza gli strumenti"));
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
+    let _ = DestroyMenu(m);
+    match (c, tool) {
+        (1, Some((n, on))) => {
+            if with(|a| { let ok = a.cfg.flip_tool(n); if ok { a.cfg.save(); } ok && !a.tidy }) == Some(true) && on { overlay::toast("Nascosto. Per rivederlo: Home, Personalizza", None); }
+            refresh(h);
+        }
+        (2, _) => { exec(h, Cmd::GoTo(HOME)); with(|a| a.tidy = true); refresh(h); }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let xy = || {
         let s = with(|a| a.ui.s).unwrap_or(1.0);
@@ -1005,6 +1032,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         0x02A3 => { TRACKING.with(|t| t.set(false)); with(|a| a.ui.move_mouse((-1.0, -1.0))); MOVED.with(|c| c.set(true)); }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => { SetCapture(h); input(h, Input { mouse: xy(), press: true, ..Default::default() }); }
         WM_LBUTTONUP => { let _ = ReleaseCapture(); input(h, Input { mouse: xy(), release: true, ..Default::default() }); }
+        WM_RBUTTONUP => tool_menu(h),
         WM_MOUSEWHEEL => input(h, Input { wheel: (wp.0 >> 16) as i16 as f32 / 120.0, ..Default::default() }),
         WM_SETCURSOR if lp.0 as u32 & 0xFFFF == HTCLIENT && HWND(wp.0 as *mut _) == h => {
             let hand = with(|a| a.ui.hand).unwrap_or(false);

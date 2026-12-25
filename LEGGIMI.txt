@@ -1,4 +1,4 @@
-MULTI-TOOL 1.4.1
+MULTI-TOOL 1.4.2
 
 Un solo file, niente installazione: apri Multi-Tool.exe. Se hai una versione vecchia aperta, chiudila
 prima (tasto destro sull'icona vicino all'orologio) e metti questa al suo posto. Le impostazioni restano.
@@ -12,6 +12,10 @@ SCORCIATOIE (si cambiano in Impostazioni, Scorciatoie)
 IL MODO PIÙ VELOCE
 Trascina un file, una cartella o un link sopra la finestra: vedi subito cosa ci puoi fare e lo lasci
 direttamente sull'azione che vuoi.
+
+GLI STRUMENTI COME VUOI TU
+Trascinali nella barra di sinistra o nella Home per cambiare ordine o gruppo. Tasto destro, "Nascondi" per
+togliere quelli che non usi. Per farli tornare: Home, "Personalizza".
 
 PULIZIA DISCO
 Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi solo quelli fermi da almeno

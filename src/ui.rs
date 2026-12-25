@@ -336,6 +336,9 @@ impl Ui {
         *v
     }
 
+    /// Mette il valore `i` già arrivato a `v`.
+    pub fn set_anim(&mut self, i: u32, v: f32) { self.anims.insert(i, v); }
+
     /// Da 0 a 1 da quando è iniziato `from`, dopo un'attesa.
     /// Qualcosa che c'è o non c'è: sale da 0 a 1 quando compare, torna subito a 0 quando sparisce.
     pub fn appear(&mut self, i: u32, on: bool, ms: f32) -> f32 {
@@ -863,6 +866,9 @@ impl Ui {
         self.paint.rect(q, c, alpha + (alpha >> 7));
     }
 
+    pub fn mouse(&self) -> (f32, f32) { self.mouse }
+    /// Dimentica cosa era premuto: il rilascio non conterà come clic
+    pub fn let_go(&mut self) { self.active = 0; }
     pub fn dragging(&self) -> bool { self.active != 0 }
 
     pub fn app_icon(&mut self, x: f32, y: f32, z: f32, ic: HICON) {
