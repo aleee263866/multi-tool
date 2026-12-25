@@ -175,9 +175,9 @@ unsafe fn alone() -> bool {
 
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
-/// Una volta al giorno, e solo quando apri la finestra, guarda se è uscita una versione nuova.
+/// Una volta al giorno, e solo quando apri la finestra, guarda se è uscita una versione nuova. Si spegne da Impostazioni.
 fn daily_check() {
-    let due = with(|a| { let t = now(); a.cfg.checked > t || t - a.cfg.checked >= 86_400 });
+    let due = with(|a| { let t = now(); a.cfg.auto_check && (a.cfg.checked > t || t - a.cfg.checked >= 86_400) });
     if due == Some(true) { ask_news(); }
 }
 fn ask_news() { if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
@@ -697,6 +697,11 @@ fn exec(h: HWND, c: Cmd) {
         Cmd::PickCut => if let Some(p) = win::pick_files(h, "Video e audio", &media::pattern(&[media::VIDEOS, media::AUDIOS]), false).pop() {
             if matches!(media::kind(&p), Some(media::Kind::Video | media::Kind::Audio)) { open_cut(p); } else { with(|a| a.jobs[CUT].fail("Qui vanno solo video e audio.")); }
         },
+        // Lo toglie solo dalla schermata: il file resta dov'è
+        Cmd::DropCut => {
+            play::stop();
+            with(|a| if !a.jobs[CUT].running() { *a.cut.lock().unwrap() = Default::default(); a.jobs[CUT].clear(); });
+        }
         Cmd::Cut => {
             let Some(Some((f, from, to, v, exact))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.cfg.fast_cut == 0)) }) else { return };
             start(CUT, move |j| cut::cut(j, f, from, to, v, exact));

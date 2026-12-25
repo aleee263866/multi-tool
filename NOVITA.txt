@@ -1,3 +1,5 @@
 Barra laterale più ordinata, con gli strumenti divisi in gruppi.
 Gli strumenti si spostano trascinandoli, dalla barra o dalla Home.
 Si nascondono col tasto destro e si ritrovano con "Personalizza" nella Home.
+Taglia: via il lampo bianco nell'anteprima, e una X toglie il file dalla schermata senza cancellarlo dal PC.
+Impostazioni: puoi spegnere il controllo automatico degli aggiornamenti.

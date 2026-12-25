@@ -23,7 +23,8 @@ una settimana; quelli che non so di chi siano partono senza spunta.
 
 AGGIORNAMENTI
 Quando apri la finestra, al massimo una volta al giorno, chiede a GitHub se è uscita una versione nuova. Se c'è,
-compare un pallino su Impostazioni. Non installa mai niente da solo. La versione vecchia resta da parte finché
+compare un pallino su Impostazioni. Non installa mai niente da solo. Il controllo automatico si spegne da
+Impostazioni: resta il pulsante Controlla. La versione vecchia resta da parte finché
 la nuova non è partita: se qualcosa va storto torna quella di prima.
 
 TESTO DA SCHERMO
