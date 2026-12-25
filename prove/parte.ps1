@@ -41,7 +41,8 @@ public class Mano {
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
 }
 '@ -ReferencedAssemblies System.Drawing, System.Drawing.Primitives
-$h = [Mano]::FindWindowW('MultiTool', $null)
+$h = [Mano]::FindWindowW('MultiTool', [NullString]::Value)
+if ($h -eq [IntPtr]::Zero) { throw 'Finestra non trovata per i clic' }
 function Clic($x, $y, $giu, $su) {
     $q = New-Object System.Drawing.Point $x, $y
     [Mano]::ClientToScreen($h, [ref]$q) | Out-Null
@@ -51,7 +52,7 @@ function Clic($x, $y, $giu, $su) {
     Start-Sleep 1
 }
 function Foto($nome) { $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $i.Save("$PWD\prova\$nome.png") }
-function Aperto { [Mano]::FindWindowW('MultiToolFloat', $null) -ne [IntPtr]::Zero }
+function Aperto { [Mano]::FindWindowW('MultiToolFloat', [NullString]::Value) -ne [IntPtr]::Zero }
 Clic 90 109 8 16
 Foto 'menu'
 if (-not (Aperto)) { throw 'Il menu del tasto destro non si apre' }
