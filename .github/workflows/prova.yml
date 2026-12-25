@@ -1,0 +1,46 @@
+# A ogni modifica: compila su un Windows vero e fa partire il programma.
+name: Prova
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -C target-feature=+crt-static
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Parte e resta accesa
+        shell: pwsh
+        run: ./prove/parte.ps1 target/release/multi-tool.exe
+      - name: Due copie per provare l'aggiornamento
+        shell: pwsh
+        env:
+          MULTITOOL_RELEASES: https://localhost/rel
+        run: |
+          cargo build --release
+          Copy-Item target/release/multi-tool.exe $env:RUNNER_TEMP/vecchia.exe
+          (Get-Content Cargo.toml) -replace '^version = ".+"', 'version = "99.0.0"' | Set-Content Cargo.toml
+          cargo build --release
+          Copy-Item target/release/multi-tool.exe $env:RUNNER_TEMP/nuova.exe
+          git checkout Cargo.toml Cargo.lock
+      - name: Si aggiorna, e torna indietro se la nuova non parte
+        shell: pwsh
+        run: ./prove/aggiornamento.ps1 $env:RUNNER_TEMP/vecchia.exe $env:RUNNER_TEMP/nuova.exe 99.0.0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prova
+          path: prova/

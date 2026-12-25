@@ -1,0 +1,824 @@
+//! Interfaccia disegnata a mano: a ogni evento si ridisegna la pagina e i controlli rispondono subito.
+//! Forme disegnate da noi (`paint`), testo con GDI, caselle di testo native di Windows.
+use crate::icons::P;
+use crate::win::{from_wide, wide};
+use std::cell::Cell;
+use std::collections::HashMap;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub use crate::paint::Color;
+use crate::paint::Paint;
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub dark: bool,
+    pub bg: Color,
+    pub side: Color,
+    pub card: Color,
+    pub hover: Color,
+    pub line: Color,
+    pub text: Color,
+    pub muted: Color,
+    /// Colore scelto dall'utente: pieno, al passaggio del mouse, per scritte e icone, tenue
+    pub acc: Color,
+    pub acc_hover: Color,
+    pub acc_text: Color,
+    pub acc_soft: Color,
+    pub err: Color,
+    pub ok: Color,
+}
+
+pub const ACCENTS: [&str; 5] = ["Rosso", "Blu", "Verde", "Viola", "Arancio"];
+// pieno, [passaggio, scritte, tenue] sullo scuro, poi sul chiaro
+const TINTS: [(Color, [Color; 3], [Color; 3]); 5] = [
+    (0xCF2C31, [0xDC3B40, 0xFF8583, 0x43232A], [0xB31D23, 0xB31D23, 0xFBE3E3]),
+    (0x2563C9, [0x3574DB, 0x8AB8FF, 0x22304A], [0x1D52AB, 0x1D52AB, 0xE2ECFB]),
+    (0x1F7A4A, [0x268F58, 0x6FD39B, 0x1E3A2C], [0x186239, 0x186239, 0xDFF3E7]),
+    (0x7A3FC2, [0x8A50D2, 0xC4A1F7, 0x35264B], [0x6531A6, 0x6531A6, 0xEFE5FA]),
+    (0xB4530A, [0xC25C0C, 0xFFB27A, 0x45301F], [0x96440A, 0x96440A, 0xFBE9DB]),
+];
+
+pub fn theme(dark: bool, accent: usize) -> &'static Theme {
+    static ALL: std::sync::OnceLock<Vec<Theme>> = std::sync::OnceLock::new();
+    let all = ALL.get_or_init(|| TINTS.iter().flat_map(|&(acc, d, l)| [
+        Theme { dark: true, bg: 0x1C1B1E, side: 0x151417, card: 0x272529, hover: 0x333036, line: 0x3B383F, text: 0xF3F1F4, muted: 0xABA6B0,
+            acc, acc_hover: d[0], acc_text: d[1], acc_soft: d[2], err: 0xFF8583, ok: 0x6CCB94 },
+        Theme { dark: false, bg: 0xFCFBFB, side: 0xF2F0F1, card: 0xFFFFFF, hover: 0xEAE7E9, line: 0xDAD6D9, text: 0x1E1C20, muted: 0x67626B,
+            acc, acc_hover: l[0], acc_text: l[1], acc_soft: l[2], err: 0xB31D23, ok: 0x1B7A45 },
+    ]).collect());
+    &all[accent.min(4) * 2 + !dark as usize]
+}
+
+pub fn accent_sample(n: usize) -> Color { TINTS[n].0 }
+
+pub fn colorref(c: Color) -> COLORREF {
+    COLORREF((c & 0xFF) << 16 | (c & 0xFF00) | c >> 16)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn r(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }
+
+impl R {
+    pub fn has(&self, p: (f32, f32)) -> bool {
+        p.0 >= self.x && p.1 >= self.y && p.0 < self.x + self.w && p.1 < self.y + self.h
+    }
+    pub fn inset(&self, dx: f32, dy: f32) -> R { r(self.x + dx, self.y + dy, self.w - 2.0 * dx, self.h - 2.0 * dy) }
+    pub fn right(&self) -> f32 { self.x + self.w }
+    pub fn bottom(&self) -> f32 { self.y + self.h }
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Key { #[default] None, Tab, BackTab, Activate }
+
+#[derive(Clone, Copy, Default)]
+pub struct Input {
+    pub mouse: Option<(f32, f32)>,
+    pub press: bool,
+    pub release: bool,
+    pub wheel: f32,
+    pub key_scroll: f32,
+    pub key: Key,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Align { Left, Center, Right }
+
+struct Edit { hwnd: HWND, seen: bool, placed: RECT }
+
+// Usati da WM_CTLCOLOREDIT, che può arrivare mentre stiamo disegnando
+thread_local! {
+    pub static EDIT_COLORS: Cell<(isize, u32, u32)> = const { Cell::new((0, 0, 0)) };
+}
+
+pub struct Ui {
+    pub hwnd: HWND,
+    pub th: &'static Theme,
+    pub s: f32,
+    pub input: Input,
+    mouse: (f32, f32),
+    active: u32,
+    pub focus: u32,
+    pub show_focus: bool,
+    order: Vec<u32>,
+    pub hand: bool,
+    dc: HDC,
+    bmp: HBITMAP,
+    pub px: (i32, i32),
+    paint: Paint,
+    /// GDI ha scritto da poco: prima di toccare i pixel va aspettato
+    gdi: bool,
+    clip: Option<R>,
+    fonts: HashMap<(u32, u32, bool), HFONT>,
+    edits: HashMap<u32, Edit>,
+    scroll: HashMap<u32, f32>,
+    brush: HBRUSH,
+    // Animazioni: valore attuale di ogni cosa che si muove
+    anims: HashMap<u32, f32>,
+    last: std::time::Instant,
+    dt: f32,
+    pub now: std::time::Instant,
+    /// Qualcosa si sta ancora muovendo: serve un altro disegno
+    pub busy: bool,
+    /// L'utente vuole le animazioni (impostazione di Windows)
+    pub motion: bool,
+    /// Spostamento verticale di ciò che sta entrando
+    pub dy: f32,
+    /// Durante un'entrata le caselle native aspettano: non sanno sfumare
+    pub hold: bool,
+}
+
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
+    let m = |s: u32| (((a >> s & 255) * (256 - t) + (b >> s & 255) * t) >> 8) << s;
+    m(16) | m(8) | m(0)
+}
+
+/// Parte svelta e arriva dolce.
+pub fn ease(t: f32) -> f32 { let u = 1.0 - t.clamp(0.0, 1.0); 1.0 - u * u * u }
+
+pub fn id(name: &str, n: usize) -> u32 {
+    let mut h = 0x811C_9DC5u32;
+    for b in name.bytes().chain((n as u32).to_le_bytes()) {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h | 1
+}
+
+pub fn motion() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+    on.as_bool()
+}
+
+pub fn make_font(px: i32, weight: u32, mono: bool) -> HFONT {
+    let mut lf = LOGFONTW { lfHeight: -px, lfWeight: if weight == 600 { 0 } else { weight as i32 }, lfQuality: FONT_QUALITY(6), // ClearType con spaziatura naturale
+         lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+    // "Segoe UI" a peso 600 diventerebbe grassetto pieno: il semi-grassetto è una famiglia a parte
+    let face = wide(if mono { "Consolas" } else if weight == 600 { "Segoe UI Semibold" } else { "Segoe UI" });
+    lf.lfFaceName[..face.len()].copy_from_slice(&face);
+    unsafe { CreateFontIndirectW(&lf) }
+}
+
+impl Ui {
+    pub fn new(hwnd: HWND, s: f32, th: &'static Theme) -> Ui {
+        let mut ui = Ui {
+            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
+            dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), gdi: false, clip: None, fonts: HashMap::new(),
+            edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
+            anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, hold: false,
+        };
+        ui.set_theme(th);
+        ui
+    }
+
+    pub fn set_theme(&mut self, th: &'static Theme) {
+        self.th = th;
+        unsafe {
+            let old = self.brush;
+            self.brush = CreateSolidBrush(colorref(th.card));
+            EDIT_COLORS.with(|c| c.set((self.brush.0 as isize, colorref(th.card).0, colorref(th.text).0)));
+            if !old.is_invalid() { let _ = DeleteObject(old.into()); }
+            for e in self.edits.values() {
+                scrollbars(e.hwnd, th.dark);
+                let _ = InvalidateRect(Some(e.hwnd), None, true);
+            }
+        }
+    }
+
+    pub fn set_scale(&mut self, s: f32) {
+        self.s = s;
+        for (_, f) in self.fonts.drain() { unsafe { let _ = DeleteObject(f.into()); } }
+        let f = self.font(14.0, 400, false);
+        for e in self.edits.values_mut() {
+            e.placed = RECT::default();
+            unsafe { SendMessageW(e.hwnd, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(0))) };
+        }
+    }
+
+    /// Libera la memoria del disegno quando la finestra è nascosta.
+    pub fn release(&mut self) {
+        unsafe {
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
+                let _ = DeleteObject(self.bmp.into());
+            }
+        }
+        self.dc = HDC::default();
+        self.px = (0, 0);
+        self.paint.forget();
+        self.gdi = false;
+        self.anims.clear();
+        // Il carattere delle caselle di testo è in uso: quello resta
+        self.fonts.retain(|k, f| {
+            let keep = *k == (1400, 400, false);
+            if !keep { unsafe { let _ = DeleteObject((*f).into()); } }
+            keep
+        });
+    }
+
+    pub fn begin(&mut self, w: i32, h: i32, input: Input) {
+        unsafe {
+            if self.px != (w, h) || self.dc.is_invalid() {
+                if !self.dc.is_invalid() {
+                    let _ = DeleteDC(self.dc);
+                    let _ = DeleteObject(self.bmp.into());
+                }
+                let bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w.max(1), biHeight: -h.max(1), biPlanes: 1, biBitCount: 32, ..Default::default() },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                self.dc = CreateCompatibleDC(None);
+                self.bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+                if self.bmp.is_invalid() { bits = std::ptr::null_mut(); }
+                SelectObject(self.dc, self.bmp.into());
+                SetBkMode(self.dc, TRANSPARENT);
+                self.px = (w, h);
+                self.paint.target(bits as *mut u32, w.max(1), h.max(1));
+            }
+        }
+        self.now = std::time::Instant::now();
+        // Dopo una pausa si riparte con un passo normale, senza salti
+        self.dt = (self.now - self.last).as_secs_f32().min(0.034);
+        self.last = self.now;
+        self.busy = false;
+        self.dy = 0.0;
+        self.hold = false;
+        self.input = input;
+        if let Some(m) = input.mouse { self.mouse = m; }
+        self.hand = false;
+        self.order.clear();
+        self.clip = None;
+        for e in self.edits.values_mut() { e.seen = false; }
+        self.fill(r(0.0, 0.0, w as f32 / self.s, h as f32 / self.s), self.th.bg);
+    }
+
+    pub fn end(&mut self) {
+        self.ready();
+        if self.input.release { self.active = 0; }
+        for e in self.edits.values_mut() {
+            if !e.seen && e.placed != RECT::default() {
+                e.placed = RECT::default();
+                unsafe {
+                    if GetFocus() == e.hwnd { let _ = SetFocus(Some(self.hwnd)); }
+                    let _ = ShowWindow(e.hwnd, SW_HIDE);
+                }
+            }
+        }
+        if matches!(self.input.key, Key::Tab | Key::BackTab) && !self.order.is_empty() {
+            let n = self.order.len();
+            let at = self.order.iter().position(|&i| i == self.focus);
+            let next = match (at, self.input.key) {
+                (None, Key::Tab) => 0,
+                (None, _) => n - 1,
+                (Some(i), Key::Tab) => (i + 1) % n,
+                (Some(i), _) => (i + n - 1) % n,
+            };
+            self.show_focus = true;
+            self.set_focus(self.order[next]);
+        }
+    }
+
+    pub fn set_focus(&mut self, i: u32) {
+        self.focus = i;
+        unsafe {
+            if let Some(e) = self.edits.get(&i) {
+                let _ = SetFocus(Some(e.hwnd));
+                SendMessageW(e.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            } else {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+    }
+
+    pub fn edit_got_focus(&mut self, h: HWND) {
+        if let Some((k, _)) = self.edits.iter().find(|(_, e)| e.hwnd == h) { self.focus = *k; }
+    }
+
+    pub fn blit(&self, to: HDC) {
+        unsafe { let _ = BitBlt(to, 0, 0, self.px.0, self.px.1, Some(self.dc), 0, 0, SRCCOPY); }
+    }
+
+    /// Avvicina il valore `i` a `to`, in circa `ms` millesimi. La prima volta è già arrivato.
+    pub fn anim(&mut self, i: u32, to: f32, ms: f32) -> f32 {
+        let k = if self.motion { 1.0 - (-self.dt * 4000.0 / ms).exp() } else { 1.0 };
+        let v = self.anims.entry(i).or_insert(to);
+        let near = 0.004 * to.abs().max(1.0);
+        if (*v - to).abs() <= near { *v = to; } else { *v += (to - *v) * k; self.busy = true; }
+        *v
+    }
+
+    /// Da 0 a 1 da quando è iniziato `from`, dopo un'attesa.
+    pub fn since(&mut self, from: std::time::Instant, wait: f32, ms: f32) -> f32 {
+        if !self.motion { return 1.0; }
+        let t = (((self.now - from).as_secs_f32() * 1000.0 - wait) / ms).clamp(0.0, 1.0);
+        if t < 1.0 { self.busy = true; }
+        ease(t)
+    }
+
+    /// Si accende subito e si spegne con calma: così sembra attaccato al mouse.
+    pub fn hover(&mut self, i: u32, over: bool) -> f32 { self.anim(i ^ 0x5A5A_0000, over as u32 as f32, if over { 60.0 } else { 160.0 }) }
+
+    /// Copre un'area con un colore: è così che le cose sfumano.
+    pub fn veil(&mut self, a: R, c: Color, alpha: f32) { if alpha > 0.004 { self.shade(a, c, (alpha.min(1.0) * 255.0) as u32); } }
+
+    // ---------- Disegno ----------
+
+    fn px_rect(&self, a: R) -> RECT {
+        let f = |v: f32| (v * self.s).round() as i32;
+        let d = f(self.dy);
+        RECT { left: f(a.x), top: f(a.y) + d, right: f(a.right()), bottom: f(a.bottom()) + d }
+    }
+
+    /// I pixel sono nostri: GDI ha finito di scriverci.
+    fn ready(&mut self) { if std::mem::take(&mut self.gdi) { unsafe { let _ = GdiFlush(); } } }
+
+    fn sides(&self, a: R) -> [i32; 4] { let q = self.px_rect(a); [q.left, q.top, q.right, q.bottom] }
+
+    pub fn fill(&mut self, a: R, c: Color) {
+        self.ready();
+        let q = self.sides(a);
+        self.paint.rect(q, c, 256);
+    }
+
+    pub fn round(&mut self, a: R, rad: f32, fill: Option<Color>, stroke: Option<(Color, f32)>) {
+        self.ready();
+        let q = self.sides(a);
+        let s = self.s;
+        self.paint.round(q, rad * s, fill, stroke.map(|(c, w)| (c, (w * s).round().max(1.0) as i32)));
+    }
+
+    pub fn icon(&mut self, ic: &'static [P], x: f32, y: f32, size: f32, c: Color) {
+        self.ready();
+        let q = self.px_rect(r(x, y, 0.0, 0.0));
+        self.paint.icon(ic, q.left, q.top, size * self.s, c);
+    }
+
+    pub fn font(&mut self, size: f32, weight: u32, mono: bool) -> HFONT {
+        let s = self.s;
+        *self.fonts.entry(((size * 100.0) as u32, weight, mono)).or_insert_with(|| make_font((size * s).round() as i32, weight, mono))
+    }
+
+    fn draw_text(&mut self, a: R, t: &str, size: f32, weight: u32, mono: bool, c: Color, flags: DRAW_TEXT_FORMAT) {
+        let f = self.font(size, weight, mono);
+        let mut q = self.px_rect(a);
+        let mut w: Vec<u16> = t.encode_utf16().collect();
+        if w.is_empty() { return; }
+        unsafe {
+            self.gdi = true;
+            let old = SelectObject(self.dc, f.into());
+            SetTextColor(self.dc, colorref(c));
+            DrawTextW(self.dc, &mut w, &mut q, flags | DT_NOPREFIX);
+            SelectObject(self.dc, old);
+        }
+    }
+
+    /// Una riga, centrata in verticale, con i puntini se non ci sta.
+    pub fn text(&mut self, a: R, t: &str, size: f32, weight: u32, c: Color, al: Align) {
+        let f = match al { Align::Left => DT_LEFT, Align::Center => DT_CENTER, Align::Right => DT_RIGHT };
+        self.draw_text(a, t, size, weight, false, c, f | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    pub fn mono(&mut self, a: R, t: &str, size: f32, c: Color) {
+        self.draw_text(a, t, size, 400, true, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    pub fn path_text(&mut self, a: R, t: &str, size: f32, c: Color) {
+        self.draw_text(a, t, size, 400, false, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
+    }
+
+    pub fn para(&mut self, a: R, t: &str, size: f32, c: Color) {
+        self.draw_text(a, t, size, 400, false, c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    pub fn width(&mut self, t: &str, size: f32, weight: u32) -> f32 {
+        let f = self.font(size, weight, false);
+        let w: Vec<u16> = t.encode_utf16().collect();
+        let mut z = SIZE::default();
+        unsafe {
+            let old = SelectObject(self.dc, f.into());
+            let _ = GetTextExtentPoint32W(self.dc, &w, &mut z);
+            SelectObject(self.dc, old);
+        }
+        z.cx as f32 / self.s
+    }
+
+    fn set_clip(&mut self, a: Option<R>) {
+        self.clip = a;
+        unsafe {
+            self.paint.clip(None);
+            SelectClipRgn(self.dc, None);
+            if let Some(a) = a {
+                let q = self.px_rect(a);
+                self.paint.clip(Some([q.left, q.top, q.right, q.bottom]));
+                IntersectClipRect(self.dc, q.left, q.top, q.right, q.bottom);
+            }
+        }
+    }
+
+    // ---------- Controlli ----------
+
+    /// Cornice tratteggiata, per le zone dove si lasciano i file.
+    pub fn dashed(&mut self, a: R, rad: f32, c: Color, w: f32) {
+        self.ready();
+        let q = self.sides(a);
+        self.paint.dashed(q, rad * self.s, c, (w * self.s).round().max(1.0));
+    }
+
+    /// Riquadro cliccabile con icona, titolo e spiegazione. `enter` va da 0 (invisibile) a 1.
+    pub fn tile(&mut self, i: u32, a: R, icon: &'static [P], t: &str, sub: &str, enter: f32, target: bool) -> bool {
+        let th = self.th;
+        let (over, down, click) = self.hit(i, a);
+        let lit = over || target || (self.show_focus && self.focus == i);
+        let h = self.hover(i, lit);
+        let old = self.dy;
+        self.dy += (1.0 - enter) * 12.0 + if down { 1.0 } else { 0.0 };
+        let (bg, line) = if target { (th.acc_soft, th.acc_text) } else { (mix(th.card, th.hover, h), mix(th.line, th.acc_text, h * 0.6)) };
+        self.round(a, 10.0, Some(bg), Some((line, if target { 2.0 } else { 1.0 })));
+        if sub.is_empty() {
+            self.icon(icon, a.x + (a.w - 22.0) / 2.0, a.y + a.h / 2.0 - 25.0, 22.0, th.acc_text);
+            self.text(r(a.x + 6.0, a.y + a.h / 2.0 + 5.0, a.w - 12.0, 22.0), t, 14.0, 400, th.text, Align::Center);
+        } else {
+            self.icon(icon, a.x + 20.0, a.y + (a.h - 24.0) / 2.0, 24.0, th.acc_text);
+            self.text(r(a.x + 62.0, a.y + a.h / 2.0 - 24.0, a.w - 72.0, 24.0), t, 15.0, 600, th.text, Align::Left);
+            self.text(r(a.x + 62.0, a.y + a.h / 2.0, a.w - 72.0, 20.0), sub, 13.0, 400, th.muted, Align::Left);
+        }
+        if enter < 1.0 { let bg = th.bg; self.veil(a.inset(-3.0, -3.0), bg, 1.0 - enter); }
+        self.dy = old;
+        click
+    }
+
+    /// Stato di un'area cliccabile: (sopra, premuto, cliccato).
+    pub fn hit(&mut self, i: u32, a: R) -> (bool, bool, bool) {
+        self.order.push(i);
+        let over = a.has(self.mouse) && self.clip.is_none_or(|c| c.has(self.mouse));
+        if over { self.hand = true; }
+        if over && self.input.press {
+            self.active = i;
+            self.show_focus = false;
+            self.set_focus(i);
+        }
+        let mut click = over && self.input.release && self.active == i;
+        if self.input.key == Key::Activate && self.focus == i { click = true; }
+        (over, self.active == i && over, click)
+    }
+
+    fn ring(&mut self, i: u32, a: R, rad: f32) {
+        if self.show_focus && self.focus == i {
+            let c = self.th.text;
+            self.round(a.inset(-3.0, -3.0), rad + 3.0, None, Some((c, 2.0)));
+        }
+    }
+
+    pub fn primary(&mut self, i: u32, a: R, t: &str, ic: Option<&'static [P]>, enabled: bool) -> bool {
+        let th = self.th;
+        if !enabled {
+            self.round(a, 8.0, Some(th.hover), None);
+            self.label(a, t, ic, th.muted, 600);
+            return false;
+        }
+        let (over, down, click) = self.hit(i, a);
+        let h = self.hover(i, over);
+        let a = if down { a.inset(1.0, 1.0) } else { a };
+        self.round(a, 8.0, Some(mix(th.acc, th.acc_hover, h)), None);
+        self.label(a, t, ic, 0xFFFFFF, 600);
+        self.ring(i, a, 8.0);
+        click
+    }
+
+    fn label(&mut self, a: R, t: &str, ic: Option<&'static [P]>, c: Color, wt: u32) {
+        let w = self.width(t, 14.0, wt);
+        let extra = if ic.is_some() { 25.0 } else { 0.0 };
+        let mut x = a.x + (a.w - w - extra) / 2.0;
+        if let Some(ic) = ic {
+            self.icon(ic, x, a.y + (a.h - 17.0) / 2.0, 17.0, c);
+            x += extra;
+        }
+        self.text(r(x, a.y, a.right() - x, a.h), t, 14.0, wt, c, Align::Left);
+    }
+
+    pub fn button(&mut self, i: u32, a: R, t: &str, ic: Option<&'static [P]>) -> bool {
+        let th = self.th;
+        let (over, down, click) = self.hit(i, a);
+        let h = self.hover(i, over);
+        let a = if down { a.inset(1.0, 1.0) } else { a };
+        // Al buio un po' più chiaro dello sfondo, o sopra una scheda non si vedrebbe
+        let base = if th.dark { mix(th.card, th.hover, 0.6) } else { th.card };
+        self.round(a, 8.0, Some(mix(base, if th.dark { mix(th.hover, 0xFFFFFF, 0.07) } else { th.hover }, h)), Some((th.line, 1.0)));
+        self.label(a, t, ic, th.text, 400);
+        self.ring(i, a, 8.0);
+        click
+    }
+
+    pub fn icon_button(&mut self, i: u32, a: R, ic: &'static [P], enabled: bool) -> bool {
+        let th = self.th;
+        let z = 17.0;
+        let (x, y) = (a.x + (a.w - z) / 2.0, a.y + (a.h - z) / 2.0);
+        if !enabled {
+            self.icon(ic, x, y, z, th.line);
+            return false;
+        }
+        let (over, _, click) = self.hit(i, a);
+        let h = self.hover(i, over);
+        if h > 0.01 { let c = mix(th.card, th.hover, h); self.round(a, 6.0, Some(c), None); }
+        self.icon(ic, x, y, z, mix(th.muted, th.text, h));
+        self.ring(i, a, 6.0);
+        click
+    }
+
+    /// Scelta tra poche opzioni, in un'unica striscia. Il testo non cambia mai peso né posto.
+    pub fn choice(&mut self, name: &str, x: f32, y: f32, items: &[&str], sel: &mut usize) -> bool {
+        let th = self.th;
+        let ws: Vec<f32> = items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0).collect();
+        let total: f32 = ws.iter().sum::<f32>() + 6.0;
+        self.round(r(x, y, total, 36.0), 9.0, Some(th.card), Some((th.line, 1.0)));
+        // La pastiglia scivola da una scelta all'altra
+        let at = (*sel).min(items.len() - 1);
+        let (px, pw) = (ws[..at].iter().sum::<f32>(), ws[at]);
+        let (px, pw) = (self.anim(id(name, 9001), px, 170.0), self.anim(id(name, 9002), pw, 170.0));
+        self.round(r(x + 3.0 + px, y + 3.0, pw, 30.0), 6.0, Some(th.acc_soft), None);
+        let mut cx = x + 3.0;
+        let mut changed = false;
+        for (n, t) in items.iter().enumerate() {
+            let a = r(cx, y + 3.0, ws[n], 30.0);
+            let i = id(name, n);
+            let (over, _, click) = self.hit(i, a);
+            let on = *sel == n;
+            let h = self.hover(i, over && !on);
+            if h > 0.01 { self.round(a, 6.0, Some(mix(th.card, th.hover, h)), None); }
+            let c = self.anim(i ^ 0x77, on as u32 as f32, 170.0);
+            self.text(a, t, 14.0, 400, mix(th.text, th.acc_text, c), Align::Center);
+            self.ring(i, a, 6.0);
+            if click && !on { *sel = n; changed = true; }
+            cx += ws[n];
+        }
+        changed
+    }
+
+    pub fn choice_width(&mut self, items: &[&str]) -> f32 { items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0).sum::<f32>() + 6.0 }
+
+    pub fn check(&mut self, i: u32, a: R, on: bool) -> bool {
+        let th = self.th;
+        let (over, _, click) = self.hit(i, a);
+        let b = r(a.x + (a.w - 18.0) / 2.0, a.y + (a.h - 18.0) / 2.0, 18.0, 18.0);
+        if on {
+            self.round(b, 5.0, Some(th.acc), None);
+            self.icon(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, 0xFFFFFF);
+        } else {
+            self.round(b, 5.0, Some(th.card), Some((if over { th.text } else { th.muted }, 1.0)));
+        }
+        self.ring(i, b, 5.0);
+        click
+    }
+
+    pub fn switch(&mut self, i: u32, x: f32, y: f32, on: bool) -> bool {
+        let th = self.th;
+        let a = r(x, y, 42.0, 24.0);
+        let (_, _, click) = self.hit(i, a);
+        let v = self.anim(i ^ 0x33, on as u32 as f32, 170.0);
+        self.round(a, 12.0, Some(mix(th.card, th.acc, v)), Some((mix(th.muted, th.acc, v), 1.0)));
+        let z = 14.0 + 4.0 * v;
+        self.round(r(x + 5.0 + 16.0 * v, y + 12.0 - z / 2.0, z, z), 9.0, Some(mix(th.muted, 0xFFFFFF, v)), None);
+        self.ring(i, a, 12.0);
+        click
+    }
+
+    pub fn progress(&mut self, a: R, v: f32) {
+        let th = self.th;
+        self.round(a, a.h / 2.0, Some(th.line), None);
+        let i = id("avanzamento", (a.x * 7.0 + a.y * 131.0) as usize);
+        // Avanza liscio; se torna indietro è un lavoro nuovo e riparte da capo
+        if self.anims.get(&i).is_some_and(|o| v < *o - 0.02) { self.anims.insert(i, v); }
+        let v = self.anim(i, v.clamp(0.0, 1.0), 260.0);
+        let w = a.w * v;
+        if w > 1.0 { self.round(r(a.x, a.y, w.max(a.h), a.h), a.h / 2.0, Some(th.acc), None); }
+    }
+
+    pub fn card(&mut self, a: R) {
+        let th = self.th;
+        self.round(a, 10.0, Some(th.card), Some((th.line, 1.0)));
+    }
+
+    /// Casella di testo nativa dentro una cornice disegnata. Ritorna il testo.
+    pub fn edit(&mut self, i: u32, a: R, hint: &str, multi: bool) -> String { self.edit_as(i, a, hint, multi, false) }
+
+    pub fn secret(&mut self, i: u32, a: R, hint: &str) -> String { self.edit_as(i, a, hint, false, true) }
+
+    fn edit_as(&mut self, i: u32, a: R, hint: &str, multi: bool, secret: bool) -> String {
+        let th = self.th;
+        self.order.push(i);
+        let on = self.focus == i;
+        self.round(a, 8.0, Some(th.card), Some(if on { (th.acc_text, 1.5) } else { (th.line, 1.0) }));
+        let inner = if multi { a.inset(10.0, 8.0) } else { r(a.x + 11.0, a.y + (a.h - 20.0) / 2.0, a.w - 22.0, 20.0) };
+        let q = self.px_rect(inner);
+        let f = self.font(14.0, 400, false);
+        let parent = self.hwnd;
+        let dark = th.dark;
+        let e = self.edits.entry(i).or_insert_with(|| unsafe {
+            let mut st = WS_CHILD | WINDOW_STYLE(if multi { ES_MULTILINE | ES_AUTOVSCROLL } else { ES_AUTOHSCROLL } as u32);
+            // Nelle caselle basse la barra di scorrimento ruberebbe solo spazio
+            if secret { st |= WINDOW_STYLE(ES_PASSWORD as u32); }
+            if multi && a.h > 130.0 { st |= WS_VSCROLL; }
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), None, st, 0, 0, 10, 10, Some(parent), None, None, None).unwrap_or_default();
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(0)));
+            SendMessageW(h, EM_SETLIMITTEXT, Some(WPARAM(100_000)), Some(LPARAM(0)));
+            scrollbars(h, dark);
+            let hw = wide(hint);
+            SendMessageW(h, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hw.as_ptr() as isize)));
+            // Le caselle a più righe non hanno il suggerimento: lo scriviamo noi
+            if multi && !hint.is_empty() { let old = SetWindowLongPtrW(h, GWLP_WNDPROC, hinted as *const () as isize); SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(Box::new((old, hw))) as isize); }
+            Edit { hwnd: h, seen: false, placed: RECT::default() }
+        });
+        let hold = self.hold;
+        e.seen = !hold;
+        unsafe {
+            if !hold && e.placed != q {
+                e.placed = q;
+                let _ = SetWindowPos(e.hwnd, None, q.left, q.top, q.right - q.left, q.bottom - q.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            let n = GetWindowTextLengthW(e.hwnd) as usize;
+            let mut b = vec![0u16; n + 1];
+            GetWindowTextW(e.hwnd, &mut b);
+            from_wide(&b)
+        }
+    }
+
+    /// La casella esiste solo dopo essere stata disegnata almeno una volta.
+    pub fn edit_handle(&self, i: u32) -> Option<HWND> { self.edits.get(&i).map(|e| e.hwnd) }
+
+    /// Elenco a scorrimento: `row` disegna la riga n nel rettangolo dato.
+    pub fn list(&mut self, name: &str, a: R, n: usize, rh: f32, mut row: impl FnMut(&mut Ui, usize, R)) {
+        let key = id(name, 0);
+        let total = n as f32 * rh;
+        let max = (total - a.h).max(0.0);
+        let mut off = self.scroll.get(&key).copied().unwrap_or(0.0);
+        if a.has(self.mouse) { off -= self.input.wheel * rh * 2.0; }
+        off += self.input.key_scroll * rh;
+        off = off.clamp(0.0, max);
+        // `off` è dove si vuole arrivare; quello che si vede ci scivola sopra
+        let grab = id(name, usize::MAX);
+        let aim = off;
+        let v = self.anims.entry(key ^ 0x5C80).or_insert(aim);
+        if !self.motion || self.active == grab || (*v - aim).abs() < 0.6 { *v = aim; } else { *v += (aim - *v) * (1.0 - (-self.dt * 22.0).exp()); self.busy = true; }
+        let off = v.clamp(0.0, max);
+        self.set_clip(Some(a));
+        let first = (off / rh) as usize;
+        let last = (((off + a.h) / rh).ceil() as usize).min(n);
+        for i in first..last {
+            let y = a.y + i as f32 * rh - off;
+            row(self, i, r(a.x, y, a.w - if max > 0.0 { 12.0 } else { 0.0 }, rh));
+        }
+        self.set_clip(None);
+        let mut to = aim;
+        if max > 0.0 {
+            let track = r(a.right() - 9.0, a.y + 3.0, 6.0, a.h - 6.0);
+            let h = (a.h / total * track.h).max(28.0);
+            let zone = r(track.x - 4.0, a.y, 13.0, a.h);
+            if zone.has(self.mouse) && self.input.press { self.active = grab; }
+            if self.active == grab && self.input.mouse.is_some() {
+                to = ((self.mouse.1 - track.y - h / 2.0) / (track.h - h) * max).clamp(0.0, max);
+            }
+            let off = if self.active == grab { to } else { off };
+            let c = if self.active == grab || zone.has(self.mouse) { self.th.muted } else { self.th.line };
+            self.round(r(track.x, track.y + off / max * (track.h - h), track.w, h), 3.0, Some(c), None);
+        }
+        self.scroll.insert(key, to);
+    }
+
+    pub fn scroll_top(&mut self, name: &str) { let k = id(name, 0); self.scroll.remove(&k); self.anims.remove(&(k ^ 0x5C80)); }
+
+    /// Quadrettatura del QR, a pixel interi.
+    pub fn qr(&mut self, a: R, n: usize, dark: impl Fn(usize, usize) -> bool) {
+        self.round(a, 10.0, Some(0xFFFFFF), Some((self.th.line, 1.0)));
+        let q = self.px_rect(a);
+        let cell = (q.right - q.left) / (n as i32 + 8);
+        let off = (q.right - q.left - cell * n as i32) / 2;
+        unsafe {
+            self.gdi = true;
+            let b = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+            for y in 0..n {
+                for x in 0..n {
+                    if dark(x, y) {
+                        let (l, t) = (q.left + off + x as i32 * cell, q.top + off + y as i32 * cell);
+                        FillRect(self.dc, &RECT { left: l, top: t, right: l + cell, bottom: t + cell }, b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Immagine BGRA stirata nel rettangolo.
+    pub fn image(&mut self, a: R, w: i32, h: i32, px: &[u8]) {
+        if w < 1 || h < 1 || px.len() < (w * h * 4) as usize { return; }
+        let q = self.px_rect(a);
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        unsafe {
+            self.gdi = true;
+            SetStretchBltMode(self.dc, HALFTONE);
+            StretchDIBits(self.dc, q.left, q.top, q.right - q.left, q.bottom - q.top, 0, 0, w, h, Some(px.as_ptr() as *const _), &bi, DIB_RGB_COLORS, SRCCOPY);
+        }
+    }
+
+    /// Due maniglie su una striscia, valori da 0 a 1. Ritorna i nuovi valori mentre si trascina.
+    pub fn range(&mut self, name: &str, a: R, from: f32, to: f32, min: f32) -> Option<(f32, f32)> {
+        let th = self.th;
+        let mut out = None;
+        let at = |v: f32| a.x + v * a.w;
+        // Fuori dal pezzo scelto si vede spento
+        for (x, w) in [(a.x, at(from) - a.x), (at(to), a.right() - at(to))] {
+            if w > 0.5 { self.shade(r(x, a.y, w, a.h), if th.dark { 0x000000 } else { 0xFFFFFF }, 175); }
+        }
+        let (l, rr) = (at(from), at(to));
+        self.fill(r(l, a.y, rr - l, 3.0), th.acc);
+        self.fill(r(l, a.bottom() - 3.0, rr - l, 3.0), th.acc);
+        for (n, x) in [(0usize, l - 12.0), (1, rr)] {
+            let h = r(x, a.y, 12.0, a.h);
+            let i = id(name, n);
+            self.order.push(i);
+            let zone = h.inset(-7.0, 0.0);
+            let over = zone.has(self.mouse);
+            if over || self.active == i { self.hand = true; }
+            if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); }
+            self.round(h, 4.0, Some(if over || self.active == i { th.acc_hover } else { th.acc }), None);
+            self.fill(r(h.x + 5.0, h.y + h.h / 2.0 - 8.0, 2.0, 16.0), 0xFFFFFF);
+            self.ring(i, h, 4.0);
+            let drag = self.active == i && self.input.mouse.is_some();
+            // Da tastiera: frecce su e giù
+            let keys = if self.focus == i && self.input.key_scroll != 0.0 { self.input.key_scroll * min } else { 0.0 };
+            if drag || keys != 0.0 {
+                let v = if drag { (self.mouse.0 - a.x + if n == 0 { 6.0 } else { -6.0 }) / a.w } else if n == 0 { from + keys } else { to + keys };
+                out = Some(if n == 0 { (v.clamp(0.0, (to - min).max(0.0)), to) } else { (from, v.clamp((from + min).min(1.0), 1.0)) });
+            }
+        }
+        out
+    }
+
+    pub fn mouse_at(&self) -> (f32, f32) { self.mouse }
+    pub fn move_mouse(&mut self, m: (f32, f32)) { self.mouse = m; }
+
+    fn shade(&mut self, a: R, c: Color, alpha: u32) {
+        self.ready();
+        let q = self.sides(a);
+        self.paint.rect(q, c, alpha + (alpha >> 7));
+    }
+
+    pub fn dragging(&self) -> bool { self.active != 0 }
+
+    pub fn app_icon(&mut self, x: f32, y: f32, z: f32, ic: HICON) {
+        let q = self.px_rect(r(x, y, z, z));
+        unsafe {
+            self.gdi = true;
+            let _ = DrawIconEx(self.dc, q.left, q.top, ic, q.right - q.left, q.bottom - q.top, 0, None, DI_NORMAL);
+        }
+    }
+}
+
+unsafe extern "system" fn hinted(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some((old, hint)) = (GetWindowLongPtrW(h, GWLP_USERDATA) as *const (isize, Vec<u16>)).as_ref() else { return DefWindowProcW(h, m, wp, lp) };
+    let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(*old), h, m, wp, lp);
+    if m == WM_PAINT && GetWindowTextLengthW(h) == 0 {
+        let dc = GetDC(Some(h));
+        let f = SendMessageW(h, WM_GETFONT, None, None);
+        let old = SelectObject(dc, HGDIOBJ(f.0 as *mut _));
+        let mut q = RECT::default();
+        SendMessageW(h, EM_GETRECT, None, Some(LPARAM(&mut q as *mut _ as isize)));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x8A858A));
+        let mut t = hint[..hint.len() - 1].to_vec();
+        q.left += 1;
+        DrawTextW(dc, &mut t, &mut q, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        ReleaseDC(Some(h), dc);
+    }
+    r
+}
+
+fn scrollbars(h: HWND, dark: bool) {
+    unsafe { let _ = SetWindowTheme(h, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None); }
+}
+
+pub fn show_password(h: HWND, on: bool) {
+    unsafe {
+        let want = if on { 0 } else { 0x25CF };
+        if SendMessageW(h, EM_GETPASSWORDCHAR, None, None).0 != want {
+            SendMessageW(h, EM_SETPASSWORDCHAR, Some(WPARAM(want as usize)), None);
+            let _ = InvalidateRect(Some(h), None, true);
+        }
+    }
+}
+
+pub fn set_edit_text(h: HWND, t: &str) {
+    let w = wide(t);
+    unsafe {
+        let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+        // Ctrl+Z non deve riportare indietro quello che c'era prima
+        SendMessageW(h, EM_EMPTYUNDOBUFFER, None, None);
+    }
+}

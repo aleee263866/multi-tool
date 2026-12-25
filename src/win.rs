@@ -1,0 +1,482 @@
+//! Piccoli aiuti sopra le API di Windows.
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub fn from_wide(b: &[u16]) -> String {
+    String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
+}
+
+pub fn local_data() -> PathBuf {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    base.join("Multi-Tool")
+}
+
+pub fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+}
+
+pub fn downloads() -> PathBuf { known(&FOLDERID_Downloads, "Downloads") }
+
+fn known(id: &windows::core::GUID, name: &str) -> PathBuf {
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
+            let path = PathBuf::from(OsString::from_wide(p.as_wide()));
+            CoTaskMemFree(Some(p.0 as *const c_void));
+            return path;
+        }
+    }
+    home().join(name)
+}
+
+// ---------- Crittografia (quella di Windows) ----------
+
+pub fn random(b: &mut [u8]) {
+    use windows::Win32::Security::Cryptography::*;
+    let ok = unsafe { BCryptGenRandom(None, b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok() };
+    assert!(ok, "generatore casuale non disponibile");
+}
+
+/// Codice casuale di lettere e cifre, buono per un indirizzo web.
+pub fn random_code(n: usize) -> String {
+    const A: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let mut b = vec![0u8; n];
+    random(&mut b);
+    b.iter().map(|x| A[(x & 31) as usize] as char).collect()
+}
+
+pub fn sha256(file: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use windows::Win32::Security::Cryptography::*;
+    let bad = || std::io::Error::other("sha256");
+    unsafe {
+        let mut h = BCRYPT_HASH_HANDLE::default();
+        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0).ok().map_err(|_| bad())?;
+        let run = || -> std::io::Result<String> {
+            let mut f = std::fs::File::open(file)?;
+            let mut b = vec![0u8; 1 << 20];
+            loop {
+                let n = f.read(&mut b)?;
+                if n == 0 { break; }
+                BCryptHashData(h, &b[..n], 0).ok().map_err(|_| bad())?;
+            }
+            let mut o = [0u8; 32];
+            BCryptFinishHash(h, &mut o, 0).ok().map_err(|_| bad())?;
+            Ok(o.iter().map(|x| format!("{x:02x}")).collect())
+        };
+        let r = run();
+        let _ = BCryptDestroyHash(h);
+        r
+    }
+}
+
+/// "3,2 GB"
+pub fn size(b: u64) -> String {
+    let (v, u) = match b {
+        0..=1023 => return format!("{b} B"),
+        1024..=1048575 => (b as f64 / 1024.0, "KB"),
+        1048576..=1073741823 => (b as f64 / 1048576.0, "MB"),
+        _ => (b as f64 / 1073741824.0, "GB"),
+    };
+    if v < 10.0 { format!("{v:.1} {u}").replace('.', ",") } else { format!("{v:.0} {u}") }
+}
+
+/// Un nome libero nella stessa cartella: "foto.jpg", "foto (2).jpg"...
+pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut p = dir.join(format!("{stem}.{ext}"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem} ({n}).{ext}"));
+        n += 1;
+    }
+    p
+}
+
+pub fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+pub fn stem(p: &Path) -> String {
+    p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+pub fn ext(p: &Path) -> String {
+    p.extension().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+// ---------- Appunti ----------
+
+unsafe fn global(bytes: &[u8]) -> Option<HGLOBAL> {
+    let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).ok()?;
+    let p = GlobalLock(mem) as *mut u8;
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    let _ = GlobalUnlock(mem);
+    Some(mem)
+}
+
+/// Con `private` il contenuto si incolla come sempre, ma non resta nella cronologia di Win+V
+/// e non viene sincronizzato con altri dispositivi.
+fn set_clipboard(owner: HWND, format: u32, bytes: &[u8], private: bool) -> bool {
+    unsafe {
+        let Some(mem) = global(bytes) else { return false };
+        // Gli appunti possono essere occupati un attimo da un altro programma
+        for _ in 0..10 {
+            if OpenClipboard(Some(owner)).is_ok() {
+                let _ = EmptyClipboard();
+                if private {
+                    for n in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
+                        if let Some(m) = global(&0u32.to_le_bytes()) { let _ = SetClipboardData(RegisterClipboardFormatW(n), Some(HANDLE(m.0))); }
+                    }
+                }
+                let ok = SetClipboardData(format, Some(HANDLE(mem.0))).is_ok();
+                let _ = CloseClipboard();
+                return ok;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = GlobalFree(Some(mem));
+        false
+    }
+}
+
+pub fn copy_text(owner: HWND, s: &str, private: bool) -> bool {
+    let w = wide(s);
+    let bytes: Vec<u8> = w.iter().flat_map(|c| c.to_le_bytes()).collect();
+    set_clipboard(owner, 13, &bytes, private)
+}
+
+/// `gray`: un byte per pixel, righe dall'alto in basso.
+pub fn copy_image(owner: HWND, w: usize, h: usize, gray: &[u8], private: bool) -> bool {
+    let stride = (w * 3 + 3) & !3;
+    let mut b = Vec::with_capacity(40 + stride * h);
+    for v in [40u32, w as u32, h as u32, 1 | 24 << 16, 0, (stride * h) as u32, 0, 0, 0, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    for y in (0..h).rev() {
+        let start = b.len();
+        for &g in &gray[y * w..(y + 1) * w] {
+            b.extend([g, g, g]);
+        }
+        b.resize(start + stride, 0);
+    }
+    set_clipboard(owner, 8, &b, private)
+}
+
+/// Copia i file veri e propri: si incollano in una chat o in una cartella.
+pub fn copy_files(owner: HWND, files: &[PathBuf]) -> bool {
+    let mut b: Vec<u8> = vec![];
+    for v in [20u32, 0, 0, 0, 1] { b.extend(v.to_le_bytes()); } // DROPFILES, con nomi Unicode
+    for f in files { b.extend(wide(f).iter().flat_map(|c| c.to_le_bytes())); }
+    b.extend([0, 0]);
+    set_clipboard(owner, 15, &b, false)
+}
+
+pub fn paste_files(owner: HWND) -> Vec<PathBuf> {
+    unsafe {
+        if IsClipboardFormatAvailable(15).is_err() || OpenClipboard(Some(owner)).is_err() { return vec![]; }
+        let v = GetClipboardData(15).map(|h| dropped(HDROP(h.0))).unwrap_or_default();
+        let _ = CloseClipboard();
+        v
+    }
+}
+
+pub fn dropped(d: HDROP) -> Vec<PathBuf> {
+    unsafe {
+        (0..DragQueryFileW(d, u32::MAX, None)).map(|i| {
+            let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
+            DragQueryFileW(d, i, Some(&mut b));
+            PathBuf::from(OsString::from_wide(&b[..b.len() - 1]))
+        }).collect()
+    }
+}
+
+pub fn global_text(mem: HGLOBAL) -> Option<String> {
+    unsafe {
+        let p = GlobalLock(mem) as *const u16;
+        if p.is_null() { return None; }
+        let s = from_wide(std::slice::from_raw_parts(p, GlobalSize(mem) / 2));
+        let _ = GlobalUnlock(mem);
+        Some(s)
+    }
+}
+
+pub fn paste_text(owner: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let r = GetClipboardData(13).ok().and_then(|h| {
+            let mem = HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let max = GlobalSize(mem) / 2;
+            let s = from_wide(std::slice::from_raw_parts(p, max));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        r
+    }
+}
+
+// ---------- Finestre di scelta ----------
+
+unsafe fn item_path(item: &IShellItem) -> Option<PathBuf> {
+    let p: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = PathBuf::from(OsString::from_wide(p.as_wide()));
+    CoTaskMemFree(Some(p.0 as *const c_void));
+    Some(path)
+}
+
+pub fn pick_files(owner: HWND, label: &str, pattern: &str, multi: bool) -> Vec<PathBuf> {
+    let (l, p) = (wide(label), wide(pattern));
+    unsafe {
+        let run = || -> windows::core::Result<Vec<PathBuf>> {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let filters = [
+                COMDLG_FILTERSPEC { pszName: PCWSTR(l.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) },
+                COMDLG_FILTERSPEC { pszName: w!("Tutti i file"), pszSpec: w!("*.*") },
+            ];
+            d.SetFileTypes(&filters)?;
+            let mut o = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+            if multi {
+                o |= FOS_ALLOWMULTISELECT;
+            }
+            d.SetOptions(o)?;
+            d.Show(Some(owner))?;
+            let list = d.GetResults()?;
+            let n = list.GetCount()?;
+            Ok((0..n).filter_map(|i| list.GetItemAt(i).ok().and_then(|x| item_path(&x))).collect())
+        };
+        run().unwrap_or_default()
+    }
+}
+
+pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.Show(Some(owner)).ok()?;
+        item_path(&d.GetResult().ok()?)
+    }
+}
+
+pub fn pick_save(owner: HWND, name: &str, label: &str, ext: &str) -> Option<PathBuf> {
+    let (n, l, p, e) = (wide(name), wide(label), wide(format!("*.{ext}")), wide(ext));
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(l.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) }]).ok()?;
+        d.SetDefaultExtension(PCWSTR(e.as_ptr())).ok()?;
+        d.SetFileName(PCWSTR(n.as_ptr())).ok()?;
+        d.Show(Some(owner)).ok()?;
+        let r: IFileDialog = d.cast().ok()?;
+        item_path(&r.GetResult().ok()?)
+    }
+}
+
+/// Apre il file con il suo programma.
+pub fn open_file(p: &Path) {
+    let w = wide(p);
+    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
+}
+
+pub fn open_bin() { unsafe { ShellExecuteW(None, w!("open"), w!("shell:RecycleBinFolder"), None, None, SW_SHOWNORMAL) }; }
+
+/// Apre Esplora file con il file già selezionato.
+pub fn reveal(p: &Path) {
+    unsafe {
+        let w = wide(p);
+        let pidl = ILCreateFromPathW(PCWSTR(w.as_ptr()));
+        if !pidl.is_null() {
+            let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+            ILFree(Some(pidl));
+        }
+    }
+}
+
+pub fn open_folder(p: &Path) {
+    let w = wide(p);
+    unsafe { ShellExecuteW(None, w!("explore"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
+}
+
+/// Sposta nel Cestino. Se un file è troppo grande per il Cestino, Windows chiede prima.
+pub fn recycle(owner: HWND, files: &[PathBuf]) -> bool {
+    let mut from: Vec<u16> = Vec::new();
+    for f in files {
+        from.extend(wide(f));
+    }
+    from.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: owner,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0) as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
+}
+
+/// Apre un indirizzo web nel browser. Solo http e https.
+pub fn open_url(u: &str) {
+    if !is_url(u) { return; }
+    let w = wide(u);
+    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
+}
+
+pub fn is_url(u: &str) -> bool {
+    let l = u.to_lowercase();
+    (l.starts_with("https://") || l.starts_with("http://")) && u.len() > 10 && !u.contains(char::is_whitespace)
+}
+
+// ---------- Cestino ----------
+
+pub fn bin_size() -> (u64, u64) {
+    let mut i = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { let _ = SHQueryRecycleBinW(None, &mut i); }
+    (i.i64Size.max(0) as u64, i.i64NumItems.max(0) as u64)
+}
+
+/// La conferma la chiede Windows.
+pub fn empty_bin(owner: HWND) { unsafe { let _ = SHEmptyRecycleBinW(Some(owner), None, SHERB_NOSOUND); } }
+
+// ---------- Menu "Invia a" ----------
+
+fn send_to_link() -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_SendTo, KF_FLAG_DEFAULT, None).ok()?;
+        let path = PathBuf::from(OsString::from_wide(p.as_wide()));
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        Some(path.join("Multi-Tool.lnk"))
+    }
+}
+
+pub fn send_to() -> bool { send_to_link().is_some_and(|p| p.exists()) }
+
+pub fn set_send_to(on: bool) {
+    let Some(link) = send_to_link() else { return };
+    if !on { let _ = std::fs::remove_file(link); return; }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let (e, l) = (wide(&exe), wide(&link));
+    unsafe {
+        let run = || -> windows::core::Result<()> {
+            let s: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            s.SetPath(PCWSTR(e.as_ptr()))?;
+            s.SetDescription(w!("Converti, comprimi o unisci con Multi-Tool"))?;
+            let f: IPersistFile = s.cast()?;
+            f.Save(PCWSTR(l.as_ptr()), true)
+        };
+        let _ = run();
+    }
+}
+
+// ---------- Registro ----------
+
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+pub fn autostart() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+pub fn set_autostart(on: bool) {
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let v = wide(format!("\"{}\" --tray", exe.display()));
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"), REG_SZ.0, Some(v.as_ptr() as *const c_void), (v.len() * 2) as u32);
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"));
+        }
+    }
+}
+
+pub fn system_is_dark() -> bool {
+    let mut v = 1u32;
+    let mut n = 4u32;
+    unsafe {
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut c_void),
+            Some(&mut n),
+        );
+    }
+    v == 0
+}
+
+// ---------- Programmi esterni ----------
+
+/// Un "recinto": tutto quello che lanciamo muore insieme a noi.
+struct Fence(HANDLE);
+unsafe impl Send for Fence {}
+unsafe impl Sync for Fence {}
+
+fn new_fence() -> Option<Fence> {
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const c_void, std::mem::size_of_val(&info) as u32).ok()?;
+        Some(Fence(job))
+    }
+}
+
+pub struct Proc {
+    pub child: Child,
+    fence: Option<Fence>,
+}
+
+impl Proc {
+    pub fn kill(&mut self) {
+        if let Some(f) = &self.fence {
+            unsafe { let _ = TerminateJobObject(f.0, 1); }
+        }
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        if let Some(f) = self.fence.take() {
+            unsafe { let _ = CloseHandle(f.0); }
+        }
+    }
+}
+
+/// Avvia senza finestra nera e a priorità ridotta, così il PC resta usabile.
+pub fn spawn(cmd: &mut Command) -> std::io::Result<Proc> { launch(cmd.stdin(Stdio::null()).stdout(Stdio::piped()), 0x0000_4000) }
+
+fn launch(cmd: &mut Command, priority: u32) -> std::io::Result<Proc> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let child = cmd.creation_flags(CREATE_NO_WINDOW | priority).stderr(Stdio::piped()).spawn()?;
+    let fence = new_fence();
+    if let Some(f) = &fence {
+        unsafe { let _ = AssignProcessToJobObject(f.0, HANDLE(child.as_raw_handle())); }
+    }
+    Ok(Proc { child, fence })
+}
+
+pub fn windows_dir() -> &'static Path {
+    static W: OnceLock<PathBuf> = OnceLock::new();
+    W.get_or_init(|| PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())))
+}

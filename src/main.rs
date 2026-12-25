@@ -1,0 +1,1124 @@
+//! Multi-Tool: dieci strumenti in un programma leggero che vive vicino all'orologio.
+#![windows_subsystem = "windows"]
+
+mod cut;
+mod disk;
+mod drag;
+mod icons;
+mod job;
+mod keys;
+mod lock;
+mod media;
+mod ocr;
+mod overlay;
+mod pages;
+mod paint;
+mod pdf;
+mod peek;
+mod phone;
+mod pin;
+mod play;
+mod qr;
+mod ui;
+mod update;
+mod win;
+
+use drag::Load;
+use pages::*;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use ui::{Input, Key, Theme, Ui};
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 2;
+const WM_SHOW_ME: u32 = WM_APP + 3;
+const WM_PICK: u32 = WM_APP + 4;
+const T_ANIM: usize = 1;
+const T_BORN: usize = 9;
+const T_PICK: usize = 2;
+const T_TRIM: usize = 3;
+
+/// Cosa fare dell'area scelta sullo schermo.
+#[derive(Clone, Copy, PartialEq)]
+enum Want { Color, Text, Qr }
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Scelta dallo schermo in corso: (cosa, la finestra era visibile)
+    static PICKING: Cell<Option<(Want, bool)>> = const { Cell::new(None) };
+    /// Da ingrandire alla prima apertura
+    static BIG: Cell<bool> = const { Cell::new(false) };
+    /// Quando è stata nascosta l'ultima volta
+    static AWAY: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static PROGRESS: RefCell<Option<ITaskbarList3>> = const { RefCell::new(None) };
+    static TASKBAR: Cell<u32> = const { Cell::new(0) };
+    /// Il posto di istanza unica: durante un aggiornamento passa alla versione nuova
+    static ONLY: Cell<HANDLE> = const { Cell::new(HANDLE(std::ptr::null_mut())) };
+    /// Il mouse si è mosso: serve un fotogramma, ma uno solo per tutti i movimenti in coda
+    static MOVED: Cell<bool> = const { Cell::new(false) };
+    /// WM_PAINT ha già disegnato in questo giro
+    static DRAWN: Cell<bool> = const { Cell::new(false) };
+    /// Windows ci sta già avvisando quando il mouse esce
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Accesso all'app. None se la stiamo già usando (messaggi arrivati a metà disegno).
+fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == play::ARG) { return play::serve(); }
+    // File passati da "Invia a" o trascinati sull'icona del programma
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
+    // Appena aggiornato: si presenta come si era lasciato, aperto o nascosto
+    let fresh = std::env::args_os().nth(1).is_some_and(|a| a == update::ARG);
+    let quiet = std::env::args().any(|a| a == "--tray") || (fresh && std::env::args().nth(2).as_deref() == Some("0"));
+    let files = if fresh { vec![] } else { files };
+    // Gli errori imprevisti li raccoglie `Job::start`
+    std::panic::set_hook(Box::new(|_| {}));
+    unsafe {
+        if !alone() {
+            // Già acceso: mostra quello
+            if let Ok(h) = FindWindowW(w!("MultiTool"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                if files.is_empty() {
+                    if !quiet { let _ = PostMessageW(Some(h), WM_SHOW_ME, WPARAM(0), LPARAM(0)); }
+                } else {
+                    let list: Vec<u16> = files.iter().flat_map(win::wide).collect();
+                    let d = COPYDATASTRUCT { dwData: 0x4D54, cbData: (list.len() * 2) as u32, lpData: list.as_ptr() as *mut _ };
+                    SendMessageW(h, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&d as *const _ as isize)));
+                }
+            }
+            return;
+        }
+        adopt_old_components();
+        if !fresh { update::tidy(false); }
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        overlay::register();
+        TASKBAR.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
+
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let icon = |z| LoadImageW(Some(inst), windows::core::PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default();
+        let big = icon(64);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: inst,
+            lpszClassName: w!("MultiTool"),
+            hIcon: big,
+            hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("MultiTool"), w!("Multi-Tool"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None) else { return };
+        job::MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
+        let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let cfg = Config::load();
+        let th = theme(&cfg);
+        let mut hotkeys = keys::defaults();
+        for k in hotkeys.iter_mut() {
+            if let Some((_, c)) = cfg.keys.iter().find(|(n, _)| n == k.id) { k.combo = *c; }
+        }
+        keys::register(hwnd, &mut hotkeys);
+        let busy = hotkeys.iter().find(|k| !k.ok).map(|k| k.combo.label());
+        let (page, spot) = (if fresh { SETTINGS } else { HOME }, cfg.place);
+        let known = update::known(&cfg.found);
+        let app = App {
+            ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
+            yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
+            scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: big, news: known, ready: None,
+            drag: None, shown: (u64::MAX, std::time::Instant::now()), area: ui::r(0.0, 0.0, 0.0, 0.0), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
+        };
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        place(hwnd, s, spot);
+        DragAcceptFiles(hwnd, true);
+        paint_frame(hwnd, th);
+        tray(hwnd, NIM_ADD);
+        if !files.is_empty() { with(|a| a.route(Load::Files(files), true)); }
+        if quiet { SetTimer(Some(hwnd), T_TRIM, 3000, None); } else {
+            show(hwnd);
+            if let Some(k) = busy { overlay::toast(&format!("{k} è già usata: cambiala in Impostazioni"), None); }
+        }
+
+        if fresh { SetTimer(Some(hwnd), T_BORN, 700, None); }
+        run(hwnd);
+        std::process::exit(0);
+    }
+}
+
+/// Prende il posto di istanza unica. false se ce l'ha già un'altra copia.
+unsafe fn alone() -> bool {
+    let m = CreateMutexW(None, false, w!("Local\\Multi-Tool-unica-istanza"));
+    if GetLastError() == ERROR_ALREADY_EXISTS { return false; }
+    if let Ok(m) = m { ONLY.with(|o| o.set(m)); }
+    true
+}
+
+fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+/// Una volta al giorno, e solo quando apri la finestra, guarda se è uscita una versione nuova.
+fn daily_check() {
+    let due = with(|a| { let t = now(); a.cfg.checked > t || t - a.cfg.checked >= 86_400 });
+    if due == Some(true) { ask_news(); }
+}
+fn ask_news() { if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
+
+/// Il controllo ha risposto: si segna quando e cosa.
+fn news_came() {
+    with(|a| {
+        let n = a.news.lock().unwrap().clone();
+        if n.asking || n.ok != Some(true) { return; }
+        let found = n.next.map(|r| r.version).unwrap_or_default();
+        a.cfg.checked = now();
+        a.cfg.found = found;
+        a.cfg.save();
+    });
+}
+
+/// La versione nuova è pronta: appena non c'è niente in corso prende il posto di questa.
+fn install(h: HWND) {
+    let Some(Some(new)) = with(|a| if a.srv.is_some() || a.jobs.iter().any(|j| j.running()) { None } else { a.ready.take() }) else { return };
+    unsafe {
+        let seen = IsWindowVisible(h).as_bool();
+        remember(h);
+        play::stop();
+        drag::close(h);
+        let _ = ShowWindow(h, SW_HIDE);
+        tray(h, NIM_DELETE);
+        with(|a| keys::unregister(h, a.hotkeys.len()));
+        let _ = CloseHandle(ONLY.with(|o| o.replace(HANDLE::default())));
+        let Err(why) = update::swap(&new, seen) else { std::process::exit(0) };
+        // Niente da fare: si riprende da dov'eravamo
+        alone();
+        tray(h, NIM_ADD);
+        with(|a| { keys::register(h, &mut a.hotkeys); a.jobs[UPDATE].fail(&why); });
+        if seen { show(h); go(h, SETTINGS); } else { overlay::toast(&why, None); }
+    }
+}
+
+/// Il cuore del programma. Prima si smaltisce tutto quello che è in coda, poi si disegna una volta sola, al
+/// passo dello schermo. Un mouse da gioco manda mille movimenti al secondo: disegnare per ognuno bloccherebbe tutto.
+unsafe fn run(h: HWND) {
+    let mut m = MSG::default();
+    let mut last = std::time::Instant::now();
+    loop {
+        let t = std::time::Instant::now();
+        let mut more = false;
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            if m.message == WM_QUIT { return; }
+            dispatch(h, &m);
+            if t.elapsed().as_millis() >= 8 { more = true; break; }
+        }
+        let moved = MOVED.with(|c| c.take());
+        let busy = with(|a| a.ui.busy).unwrap_or(false);
+        let drawn = DRAWN.with(|c| c.take());
+        if (moved || busy) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+            if moved || !drawn { draw(h, Input { mouse: with(|a| a.ui.mouse_at()), ..Default::default() }); }
+            // Il prossimo fotogramma quando lo schermo è pronto a mostrarlo
+            let _ = DwmFlush();
+            let gap = last.elapsed();
+            if gap.as_micros() < 3500 { std::thread::sleep(std::time::Duration::from_micros(3500) - gap); }
+            last = std::time::Instant::now();
+        } else if !more { let _ = WaitMessage(); }
+    }
+}
+
+unsafe fn dispatch(h: HWND, m: &MSG) {
+    if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) && record(h, m) { return; }
+    if (m.message == WM_KEYUP || m.message == WM_SYSKEYUP) && with(|a| a.recording.is_some()) == Some(true) { return refresh(h); }
+    if m.message == WM_KEYDOWN && key(h, m) { return; }
+    let _ = TranslateMessage(m);
+    DispatchMessageW(m);
+}
+
+/// La versione di prova teneva i componenti in "Coltellino": li riusiamo invece di riscaricarli.
+fn adopt_old_components() {
+    let old = win::local_data().with_file_name("Coltellino");
+    let new = job::tools_dir();
+    if old.join("yt-dlp.exe").exists() && !new.exists() {
+        let _ = std::fs::create_dir_all(win::local_data());
+        let _ = std::fs::rename(old, new);
+    }
+}
+
+fn theme(c: &Config) -> &'static Theme {
+    ui::theme(match c.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, c.accent)
+}
+
+/// Barra del titolo dello stesso colore della finestra (Windows 11) o almeno chiara/scura (Windows 10).
+fn paint_frame(h: HWND, th: &Theme) {
+    unsafe {
+        let d = windows::core::BOOL(th.dark as i32);
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
+        let c = ui::colorref(th.side);
+        let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &c as *const _ as *const _, 4);
+    }
+}
+
+unsafe fn place(h: HWND, s: f32, spot: Option<[i32; 5]>) {
+    if let Some([x, y, w, ht, max]) = spot {
+        let r = RECT { left: x, top: y, right: x + w, bottom: y + ht };
+        // Vale solo se quello schermo c'è ancora
+        let middle = POINT { x: x + w / 2, y: y + 40 };
+        if w > 300 && ht > 200 && !MonitorFromPoint(middle, MONITOR_DEFAULTTONULL).is_invalid() {
+            let p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, showCmd: SW_HIDE.0 as u32, rcNormalPosition: r, ..Default::default() };
+            let _ = SetWindowPlacement(h, &p);
+            BIG.with(|b| b.set(max == 1));
+            return;
+        }
+    }
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+    let r = mi.rcWork;
+    let (w, ht) = (((920.0 * s) as i32).min(r.right - r.left), ((720.0 * s) as i32).min(r.bottom - r.top));
+    let _ = SetWindowPos(h, None, (r.left + r.right - w) / 2, (r.top + r.bottom - ht) / 2, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/// Ricorda dove l'utente tiene la finestra.
+fn remember(h: HWND) {
+    unsafe {
+        let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(h, &mut p).is_err() { return; }
+        let r = p.rcNormalPosition;
+        let max = IsZoomed(h).as_bool() as i32;
+        with(|a| {
+            a.cfg.place = Some([r.left, r.top, r.right - r.left, r.bottom - r.top, max]);
+            a.cfg.save();
+        });
+    }
+}
+
+/// Mentre si registra una scorciatoia ogni tasto arriva qui.
+unsafe fn record(h: HWND, m: &MSG) -> bool {
+    let Some(Some(n)) = with(|a| a.recording) else { return false };
+    let vk = m.wParam.0 as u32;
+    if keys::is_mod(vk) { refresh(h); return true; }
+    let combo = keys::Combo { mods: keys::mods_now(), vk };
+    if vk == VK_ESCAPE.0 as u32 && combo.mods == 0 { stop_recording(h, String::new()); return true; }
+    let clash = with(|a| a.hotkeys.iter().enumerate().find(|(i, k)| *i != n && k.combo == combo).map(|(_, k)| k.what)).flatten();
+    if let Some(why) = combo.problem().or(clash.map(|w| format!("{} è già di \"{w}\".", combo.label()))) {
+        with(|a| a.key_note = why);
+        refresh(h);
+        return true;
+    }
+    // Prova sul campo: se Windows o un altro programma la tiene già, resta quella di prima
+    let old = with(|a| std::mem::replace(&mut a.hotkeys[n].combo, combo));
+    stop_recording(h, String::new());
+    if with(|a| a.hotkeys[n].ok) == Some(false) {
+        if let Some(o) = old { with(|a| a.hotkeys[n].combo = o); }
+        stop_recording(h, format!("{} è già usata da Windows o da un altro programma.", combo.label()));
+    }
+    save_keys();
+    true
+}
+
+fn stop_recording(h: HWND, note: String) {
+    with(|a| {
+        a.recording = None;
+        a.key_note = note;
+        keys::unregister(h, a.hotkeys.len());
+        keys::register(h, &mut a.hotkeys);
+    });
+    refresh(h);
+}
+
+fn save_keys() {
+    with(|a| {
+        // Solo quelle cambiate: le altre seguono i valori iniziali
+        let d = keys::defaults();
+        a.cfg.keys = a.hotkeys.iter().zip(&d).filter(|(k, d)| k.combo != d.combo).map(|(k, _)| (k.id.to_string(), k.combo)).collect();
+        a.cfg.save();
+    });
+}
+
+fn tray(h: HWND, action: NOTIFY_ICON_MESSAGE) {
+    unsafe {
+        let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let z = GetSystemMetrics(SM_CXSMICON);
+        d.hIcon = LoadImageW(Some(inst), windows::core::PCWSTR(1 as _), IMAGE_ICON, z, z, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
+        for (a, b) in d.szTip.iter_mut().zip(win::wide("Multi-Tool")) { *a = b; }
+        let _ = Shell_NotifyIconW(action, &d);
+    }
+}
+
+fn show(h: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(h), T_TRIM);
+        drag::open(h, dragging);
+        let big = BIG.with(|b| b.replace(false));
+        let _ = ShowWindow(h, if big { SW_SHOWMAXIMIZED } else if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(h);
+    }
+    // Dopo un po' che è chiusa si riparte dalla Home, a meno che ci sia qualcosa in ballo
+    let long = AWAY.with(|t| t.take()).is_some_and(|t| t.elapsed().as_secs() > 180);
+    let page = with(|a| { if long && a.ask.is_none() && !a.jobs[a.page].running() && a.srv.is_none() { a.page = HOME; } a.page }).unwrap_or(HOME);
+    go(h, page);
+    offer_link(h);
+    daily_check();
+}
+
+/// Se hai appena copiato un link di YouTube, te lo propone (una volta sola per link).
+fn offer_link(h: HWND) {
+    let Some(t) = win::paste_text(h).map(|t| t.trim().to_string()) else { return };
+    if !win::is_url(&t) || !peek::is_youtube(&t) { return; }
+    let edit = with(|a| {
+        if a.yt_seen == t || a.jobs[YOUTUBE].running() { return None; }
+        a.yt_seen = t.clone();
+        if a.page == YOUTUBE { return a.ui.edit_handle(url_edit()); }
+        a.clip_link = Some(t.clone());
+        None
+    }).flatten();
+    if let Some(e) = edit { if text_of(e).trim().is_empty() { ui::set_edit_text(e, &t); } }
+}
+
+fn hide(h: HWND) {
+    if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
+    remember(h);
+    play::stop();
+    unsafe { let _ = ShowWindow(h, SW_HIDE); }
+    drag::close(h);
+    AWAY.with(|t| t.set(Some(std::time::Instant::now())));
+    forget();
+    let first = with(|a| {
+        let first = !a.cfg.told_tray;
+        if first { a.cfg.told_tray = true; a.cfg.save(); }
+        // L'analisi del disco può essere grande: a finestra chiusa non serve più
+        if !a.jobs[DISK].running() { *a.scan.lock().unwrap() = None; a.kids = None; a.picked.clear(); a.jobs[DISK].clear(); }
+        a.ui.release();
+        cut::rest(&a.cut);
+        first
+    });
+    if first == Some(true) { overlay::toast("Resto acceso qui, vicino all'orologio", None); }
+    unsafe { SetTimer(Some(h), T_TRIM, 2500, None); }
+}
+
+/// A finestra chiusa non resta niente di delicato: codici, password e testi se ne vanno.
+fn forget() {
+    let edits = with(|a| {
+        a.qr_read = None;
+        a.ask = None;
+        a.drag = None;
+        a.clip_link = None;
+        a.pw_show = false;
+        if !a.jobs[OCR].running() { a.ocr_ready = false; a.jobs[OCR].clear(); }
+        a.arrived.retain(|i| !matches!(i, phone::Item::Text(_)));
+        if let Some(s) = &a.srv { s.st().inbox.retain(|i| !matches!(i, phone::Item::Text(_))); }
+        ["qr-text", "qr-ssid", "qr-pass", "pdf-pw", "ph-text"].iter().map(|n| ui::id(n, 0)).chain([ocr_edit(), ui::id("pdf-pw", 1)]).filter_map(|i| a.ui.edit_handle(i)).collect::<Vec<_>>()
+    }).unwrap_or_default();
+    for e in edits { ui::set_edit_text(e, ""); }
+}
+
+fn go(h: HWND, page: usize) {
+    if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
+    if page != CUT { play::stop(); }
+    with(|a| {
+        if page == DISK && a.page != DISK { a.disk_sub = 0; }
+        a.page = page;
+        a.key_note.clear();
+        a.sure = false;
+        if page == DISK && a.scan.lock().unwrap().is_none() { a.drives = disk::drives(); disk::quick(a.quick.clone(), DISK); }
+        if page == PIN { a.wins = pin::list(h); }
+        if page == SETTINGS { a.parts_size = std::fs::read_dir(job::tools_dir()).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0); }
+    });
+    refresh(h);
+}
+
+/// Esegue i comandi nati fuori dal disegno (file trascinati, incollati, inviati).
+fn flush(h: HWND) {
+    for c in with(|a| std::mem::take(&mut a.cmds)).unwrap_or_default() { exec(h, c); }
+    refresh(h);
+}
+
+fn refresh(h: HWND) { unsafe { let _ = InvalidateRect(Some(h), None, false); } }
+
+/// Un fotogramma, subito sullo schermo.
+fn draw(h: HWND, i: Input) {
+    let mut hand = (false, false);
+    let mut dragging = false;
+    let cmds = with(|a| unsafe {
+        let mut r = RECT::default();
+        let _ = GetClientRect(h, &mut r);
+        if r.right < 1 || r.bottom < 1 { return vec![]; }
+        hand.0 = a.ui.hand;
+        a.frame(r.right, r.bottom, i);
+        let dc = GetDC(Some(h));
+        a.ui.blit(dc);
+        ReleaseDC(Some(h), dc);
+        let _ = ValidateRect(Some(h), None);
+        hand.1 = a.ui.hand;
+        dragging = a.ui.dragging();
+        std::mem::take(&mut a.cmds)
+    }).unwrap_or_default();
+    unsafe {
+        // Il cursore cambia insieme a quello che ha sotto
+        let mut p = POINT::default();
+        if hand.0 != hand.1 && GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == h { SetCursor(LoadCursorW(None, if hand.1 { IDC_HAND } else { IDC_ARROW }).ok()); }
+    }
+    animate(h);
+    let again = dragging || !cmds.is_empty();
+    for c in cmds { exec(h, c); }
+    if again { refresh(h); }
+}
+
+/// Un clic, la rotella o un tasto: possono cambiare quello che è appena stato disegnato, quindi si ridisegna.
+fn input(h: HWND, i: Input) {
+    draw(h, i);
+    refresh(h);
+}
+
+/// Tasti per i nostri controlli; le caselle di testo tengono i loro.
+unsafe fn key(h: HWND, m: &MSG) -> bool {
+    if m.hwnd != h && GetParent(m.hwnd).unwrap_or_default() != h { return false; }
+    let k = VIRTUAL_KEY(m.wParam.0 as u16);
+    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+    let in_edit = m.hwnd != h;
+    let mut i = Input::default();
+    match k {
+        VK_TAB if !ctrl => i.key = if shift { Key::BackTab } else { Key::Tab },
+        VK_ESCAPE => { if with(|a| a.ask.take().is_some()) == Some(true) { refresh(h); } else { hide(h); } return true; }
+        // Tasto tenuto premuto: vale una volta sola
+        VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
+        VK_SPACE | VK_RETURN if !in_edit => i.key = Key::Activate,
+        // Invio scarica; Maiusc+Invio va a capo per un altro link
+        VK_RETURN if !shift && with(|a| a.page == YOUTUBE && a.ui.edit_handle(url_edit()) == Some(m.hwnd)) == Some(true) => {
+            let t = text_of(m.hwnd);
+            if !t.trim().is_empty() { exec(h, Cmd::Youtube(t)); refresh(h); }
+            return true;
+        }
+        // Incolla file copiati da Esplora file, o il link se siamo su YouTube
+        VK_V if ctrl && !in_edit => {
+            let f = win::paste_files(h);
+            if !f.is_empty() { with(|a| a.route(Load::Files(f), false)); flush(h); } else if with(|a| a.page) == Some(YOUTUBE) { exec(h, Cmd::PasteUrl); refresh(h); } else { exec(h, Cmd::PasteAny); refresh(h); }
+            return true;
+        }
+        VK_A if ctrl && in_edit => { SendMessageW(m.hwnd, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); return true; }
+        VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT if !in_edit => i.key_scroll = match k { VK_UP => -1.0, VK_DOWN => 1.0, VK_PRIOR => -6.0, _ => 6.0 },
+        _ => return false,
+    }
+    input(h, i);
+    true
+}
+
+fn text_of(h: HWND) -> String {
+    unsafe {
+        let mut b = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+        GetWindowTextW(h, &mut b);
+        win::from_wide(&b)
+    }
+}
+
+fn set_text(id: u32, t: &str) {
+    if let Some(Some(e)) = with(|a| a.ui.edit_handle(id)) { ui::set_edit_text(e, t); }
+}
+
+fn start(page: usize, f: impl FnOnce(&job::Job) -> job::Res + Send + 'static) {
+    if let Some(j) = with(|a| a.jobs[page].clone()) { j.start(f); }
+}
+
+/// Finché qualcosa si muove si ridisegna, poi più nulla. I fotogrammi li fa `run`; questo timer serve quando
+/// il giro è in mano a Windows (menu, finestra trascinata) e per le barre di avanzamento, che si accontentano di poco.
+fn animate(h: HWND) {
+    let (fast, slow) = with(|a| (a.ui.busy, a.spin)).unwrap_or((false, false));
+    unsafe { if fast { SetTimer(Some(h), T_ANIM, 30, None); } else if slow { SetTimer(Some(h), T_ANIM, 33, None); } else { let _ = KillTimer(Some(h), T_ANIM); } }
+}
+
+/// Trascinamento sopra la finestra: true se quello che arriva ci interessa.
+fn dragging(h: HWND, m: drag::Move, at: (i32, i32)) -> bool {
+    use drag::Move::*;
+    let ok = with(|a| {
+        let s = a.ui.s;
+        a.ui.move_mouse((at.0 as f32 / s, at.1 as f32 / s));
+        match m {
+            Enter(l) => { a.drag = Some(l); true }
+            Over => a.drag.is_some(),
+            Leave => { a.drag = None; true }
+            Drop => {
+                let Some(l) = a.drag.take() else { return false };
+                match a.dropped_on(&l) {
+                    Some((p, k)) => { a.ask = Some(l); a.cmds.push(Cmd::Do(p, k)); }
+                    None => a.route(l, false),
+                }
+                true
+            }
+        }
+    }).unwrap_or(false);
+    if ok && with(|a| a.drag.is_none()) == Some(true) { flush(h); } else { refresh(h); }
+    ok
+}
+
+fn exec(h: HWND, c: Cmd) {
+    let page = with(|a| a.page).unwrap_or(0);
+    match c {
+        Cmd::GoTo(p) => { with(|a| a.ask = None); go(h, p); }
+        Cmd::SaveConfig => { with(|a| a.cfg.save()); }
+        Cmd::AddFiles => {
+            let (l, p) = match page {
+                PDF if with(|a| a.slot()) == Some(PICS) => ("Immagini", media::pattern(&[media::IMAGES])),
+                PDF => ("PDF", "*.pdf".to_string()),
+                COMPRESS => ("Video e immagini", media::pattern(&[media::VIDEOS, media::IMAGES])),
+                _ => ("Immagini, video e audio", media::pattern(&[media::IMAGES, media::VIDEOS, media::AUDIOS])),
+            };
+            let f = win::pick_files(h, l, &p, true);
+            if !f.is_empty() { with(|a| a.add(a.slot(), f)); }
+        }
+        Cmd::PickYtFolder => if let Some(p) = win::pick_folder(h) { with(|a| { a.cfg.yt_folder = Some(p); a.cfg.save(); }); },
+        Cmd::PasteUrl => if let Some(t) = win::paste_text(h) {
+            let t: Vec<&str> = t.split_whitespace().collect();
+            // Si aggiunge in coda a quelli già scritti
+            let old = with(|a| a.ui.edit_handle(url_edit())).flatten().map(text_of).unwrap_or_default();
+            let mut all: Vec<&str> = old.split_whitespace().collect();
+            for x in t { if !all.contains(&x) { all.push(x); } }
+            set_text(url_edit(), &all.join("\r\n"));
+        },
+        Cmd::Youtube(u) => {
+            let Some(j) = with(|a| a.jobs[YOUTUBE].clone()) else { return };
+            if j.running() { return; }
+            let urls: Vec<String> = u.split_whitespace().map(|u| if !u.contains("://") && u.contains('.') { format!("https://{u}") } else { u.to_string() }).collect();
+            if let Some(bad) = urls.iter().find(|u| !win::is_url(u)) {
+                return j.fail(&format!("\"{}\" non sembra un link. Copialo dalla barra del browser e incollalo qui.", bad.chars().take(60).collect::<String>()));
+            }
+            let read = |n: &str| with(|a| a.ui.edit_handle(ui::id(n, 0))).flatten().map(text_of).unwrap_or_default();
+            let (mut from, mut to) = (None, None);
+            if with(|a| a.yt_cut) == Some(true) {
+                match (job::parse_time(&read("yt-from")), job::parse_time(&read("yt-to"))) {
+                    (Ok(a), Ok(b)) => { from = a; to = b; }
+                    (Err(e), _) | (_, Err(e)) => return j.fail(&e),
+                }
+                if from.is_none() && to.is_none() { return j.fail("Scrivi da che punto a che punto, per esempio da 0:30 a 1:45."); }
+                if to.is_some_and(|t| t <= from.unwrap_or(0.0)) { return j.fail("La fine deve venire dopo l'inizio."); }
+            }
+            let Some(v) = with(|a| job::Video { audio: a.cfg.yt_audio == 1, height: [0, 1080, 720, 480][a.cfg.yt_quality], folder: a.cfg.folder(), from, to }) else { return };
+            start(YOUTUBE, move |j| job::youtube(j, urls, v));
+        }
+        Cmd::Convert => {
+            let Some((v, f, side)) = with(|a| { let (f, k) = a.formats(); (a.files[CONVERT].v.clone(), f[a.fmt[k].min(f.len() - 1)], SIDES[a.side]) }) else { return };
+            start(CONVERT, move |j| media::convert(j, v, f, side));
+        }
+        Cmd::Compress(own) => {
+            let Some((v, l, n, j)) = with(|a| (a.files[COMPRESS].v.clone(), a.level, a.mb, a.jobs[COMPRESS].clone())) else { return };
+            let mb = match MB.get(n) {
+                Some(m) => *m,
+                None => match own.trim().parse::<u32>() { Ok(m) if (1..=10_000).contains(&m) => m, _ => return j.fail("Scrivi il peso massimo in MB, per esempio 16.") },
+            };
+            start(COMPRESS, move |j| media::compress(j, v, l, mb));
+        }
+        Cmd::Pdf(pages) => {
+            let Some((v, m)) = with(|a| (a.files[a.slot()].v.clone(), a.pdf_mode)) else { return };
+            if m == 4 {
+                let take = with(|a| a.pw_mode).unwrap_or(0) == 1;
+                if !take && pages.chars().count() < 6 {
+                    with(|a| a.jobs[PDF].fail("Troppo corta: usa almeno 6 caratteri, meglio se di più."));
+                    return;
+                }
+                set_text(ui::id("pdf-pw", take as usize), "");
+                return start(PDF, move |j| if take { pdf::unlock(j, v, &pages) } else { pdf::protect(j, v, &pages) });
+            }
+            start(PDF, move |j| match m { 0 => pdf::merge(j, v), 1 => pdf::split(j, v[0].clone(), &pages), 2 => pdf::shrink(j, v), _ => pdf::from_images(j, v) });
+        }
+        Cmd::Reveal(p) => win::reveal(&p),
+        Cmd::OpenFolder(p) => win::open_folder(&p),
+        Cmd::CopyFiles(f) => {
+            let f: Vec<PathBuf> = f.into_iter().filter(|p| p.exists()).collect();
+            let ok = !f.is_empty() && win::copy_files(h, &f);
+            overlay::toast(match (ok, f.len()) { (false, _) => "Non riesco a copiare: il file c'è ancora?", (_, 1) => "File copiato: incollalo in una chat o in una cartella", _ => "File copiati: incollali in una chat o in una cartella" }, None);
+        }
+        Cmd::PickColor => pick(h, Want::Color),
+        Cmd::Ocr => pick(h, Want::Text),
+        Cmd::QrRead => pick(h, Want::Qr),
+        Cmd::OpenUrl(u) => win::open_url(&u),
+        Cmd::Copy(_) | Cmd::CopyPrivate(_) => {
+            let (t, private) = match c { Cmd::CopyPrivate(t) => (t, secret()), Cmd::Copy(t) => (t, false), _ => return };
+            let ok = win::copy_text(h, &t, private);
+            let short = t.chars().count() <= 40;
+            overlay::toast(&if !ok { "Non riesco a copiare: riprova".into() } else if short { format!("Copiato {t}") } else { "Copiato".to_string() }, None);
+        }
+        Cmd::Pin(w, on) => {
+            if !pin::set(HWND(w as *mut _), on) { overlay::toast("Windows non mi lascia toccare questa finestra", None); }
+            with(|a| a.wins = pin::list(h));
+        }
+        Cmd::QrCopy(t) => if let Some(q) = qr::make(&t) {
+            let (z, v) = qr::image(&q);
+            overlay::toast(if win::copy_image(h, z, z, &v, secret()) { "Codice QR copiato" } else { "Non riesco a copiare: riprova" }, None);
+        },
+        Cmd::QrSave(t) => if let (Some(q), Some(p)) = (qr::make(&t), win::pick_save(h, "codice-qr", "Immagine PNG", "png")) {
+            overlay::toast(&match qr::save(&q, &p) { Ok(()) => "Codice QR salvato".to_string(), Err(e) => format!("Non salvato: {e}") }, None);
+        },
+        Cmd::PickLockFile => if let Some(p) = win::pick_files(h, "Tutti i file", "*.*", false).pop() { check_lock(p); },
+        Cmd::PickLockFolder => if let Some(p) = win::pick_folder(h) { check_lock(p); },
+        Cmd::LockAgain => if let Some(Some(p)) = with(|a| a.lock_target.clone()) { check_lock(p); },
+        Cmd::CloseHolder(x) => {
+            let Some((Some(t), o)) = with(|a| (a.lock_target.clone(), a.holders.clone())) else { return };
+            start(LOCK, move |j| lock::close(j, x, t, o));
+        }
+        Cmd::PickDisk => if let Some(p) = win::pick_folder(h) { exec(h, Cmd::ScanDisk(p)); },
+        Cmd::ScanDisk(p) => {
+            let Some(o) = with(|a| { *a.scan.lock().unwrap() = None; a.kids = None; a.disk_at = 0; a.picked.clear(); a.ui.scroll_top("big"); a.ui.scroll_top("dirs"); a.scan.clone() }) else { return };
+            start(DISK, move |j| disk::scan(j, p, o));
+        }
+        Cmd::Trash => {
+            let v: Vec<PathBuf> = with(|a| a.picked.iter().cloned().collect()).unwrap_or_default();
+            let ok = win::recycle(h, &v);
+            let gone: Vec<PathBuf> = v.iter().filter(|p| !p.exists()).cloned().collect();
+            with(|a| {
+                if let Some(s) = a.scan.lock().unwrap().as_mut() { s.forget(&gone); }
+                a.kids = None;
+                a.picked.retain(|p| !gone.contains(p));
+            });
+            overlay::toast(&match (ok && gone.len() == v.len(), gone.len()) { (true, 1) => "1 file nel Cestino".to_string(), (true, n) => format!("{n} file nel Cestino"), (_, n) => format!("{n} su {} nel Cestino: gli altri sono in uso o protetti", v.len()) }, None);
+        }
+        Cmd::Do(p, m) => act(h, p, m),
+        Cmd::DropAsk => { with(|a| a.ask = None); }
+        Cmd::PickCut => if let Some(p) = win::pick_files(h, "Video e audio", &media::pattern(&[media::VIDEOS, media::AUDIOS]), false).pop() {
+            if matches!(media::kind(&p), Some(media::Kind::Video | media::Kind::Audio)) { open_cut(p); } else { with(|a| a.jobs[CUT].fail("Qui vanno solo video e audio.")); }
+        },
+        Cmd::Cut => {
+            let Some(Some((f, from, to, v, exact))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.cfg.fast_cut == 0)) }) else { return };
+            start(CUT, move |j| cut::cut(j, f, from, to, v, exact));
+        }
+        Cmd::PlayCut => {
+            let Some(Some((f, from, to, video, v, s))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.view, a.ui.s)) }) else { return };
+            let px = |v: f32| (v * s).round() as i32;
+            let at = video.then(|| RECT { left: px(v.x), top: px(v.y), right: px(v.x + v.w), bottom: px(v.y + v.h) });
+            if !play::start(&f, from, to, at) { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); }
+        }
+        Cmd::StopPlay => play::stop(),
+        Cmd::OpenFile(p) => win::open_file(&p),
+        Cmd::OpenBin => win::open_bin(),
+        Cmd::ToPhone(f) => { with(|a| a.ask = Some(Load::Files(f))); act(h, PHONE, 0); }
+        Cmd::PickAny => { let f = win::pick_files(h, "Tutti i file", "*.*", true); if !f.is_empty() { with(|a| a.route(Load::Files(f), true)); } }
+        Cmd::PasteAny => {
+            let f = win::paste_files(h);
+            let t = win::paste_text(h).map(|t| t.trim().to_string()).unwrap_or_default();
+            if !f.is_empty() { with(|a| a.route(Load::Files(f), true)); }
+            else if win::is_url(&t) { with(|a| { a.clip_link = None; a.route(Load::Link(t), true) }); }
+            else { overlay::toast("Copia prima un file o un link, poi premi Incolla", None); }
+        }
+        Cmd::GetParts => start(SETTINGS, |j| { job::need_youtube(j)?; Ok(("Pronti".into(), vec![])) }),
+        Cmd::CheckUpdate => { with(|a| a.jobs[UPDATE].clear()); ask_news(); }
+        Cmd::Update => start(UPDATE, update::fetch),
+        Cmd::StopUpdate => {
+            if let Some(Some(p)) = with(|a| { a.jobs[UPDATE].cancel(); a.ready.take() }) { let _ = std::fs::remove_file(p); }
+        }
+        Cmd::PhoneOn => {
+            if with(|a| a.srv.is_some()) == Some(true) { return; }
+            let Some((f, acc)) = with(|a| (std::mem::take(&mut a.outbox), a.ui.th.acc)) else { return };
+            match phone::start(f.clone(), PHONE, acc) {
+                Ok(s) => { with(|a| { s.st().inbox = std::mem::take(&mut a.arrived); a.srv = Some(s); a.nets = phone::addresses(); a.net = 0; }); }
+                Err(e) => { with(|a| a.outbox = f); overlay::toast(&e, None); }
+            }
+        }
+        Cmd::PhoneOff => {
+            with(|a| if let Some(s) = a.srv.take() {
+                s.stop();
+                let mut t = s.st();
+                a.outbox = std::mem::take(&mut t.files);
+                a.arrived = std::mem::take(&mut t.inbox);
+            });
+            // Un aggiornamento poteva star aspettando questo
+            job::wake(false, UPDATE);
+        }
+        Cmd::PhoneAdd => { let f = win::pick_files(h, "Tutti i file", "*.*", true); with(|a| a.share(f)); }
+        Cmd::NextNet => { with(|a| { let old = a.nets.len(); a.nets = phone::addresses(); a.net = if a.nets.len() == old && old > 0 { (a.net + 1) % old } else { 0 }; }); }
+        Cmd::DiskBack => {
+            with(|a| { *a.scan.lock().unwrap() = None; a.kids = None; a.picked.clear(); a.jobs[DISK].clear(); });
+            go(h, DISK);
+        }
+        Cmd::EmptyBin => { win::empty_bin(h); with(|a| a.disk_sub = 0); go(h, DISK); }
+        Cmd::CleanTemp => {
+            let f: Vec<PathBuf> = with(|a| a.quick.lock().unwrap().as_ref().map(|q| q.temp.iter().filter(|g| g.on).flat_map(|g| g.files.iter().map(|f| f.0.clone())).collect())).flatten().unwrap_or_default();
+            let (z, left) = disk::clean_temp(&f);
+            overlay::toast(&if left == 0 { format!("Liberati {}", win::size(z)) } else { format!("Liberati {}. {left} file erano in uso e li ho lasciati", win::size(z)) }, None);
+            with(|a| a.disk_sub = 0);
+            go(h, DISK);
+        }
+        Cmd::SendTo(on) => { win::set_send_to(on); with(|a| a.send_to = win::send_to()); }
+        Cmd::Record(n) => {
+            // Mentre si registra le nostre scorciatoie tacciono, così si possono premere
+            with(|a| { a.recording = Some(n); a.key_note.clear(); keys::unregister(h, a.hotkeys.len()); });
+            unsafe { let _ = SetFocus(Some(h)); }
+        }
+        Cmd::ClearKey(n) => { with(|a| a.hotkeys[n].combo = keys::Combo::default()); stop_recording(h, String::new()); save_keys(); }
+        Cmd::ResetKeys => {
+            with(|a| for (k, d) in a.hotkeys.iter_mut().zip(keys::defaults()) { k.combo = d.combo; });
+            stop_recording(h, String::new());
+            save_keys();
+        }
+        Cmd::Theme => { with(|a| a.cfg.save()); retheme(h); }
+        Cmd::Autostart(on) => { win::set_autostart(on); with(|a| a.autostart = win::autostart()); }
+        Cmd::RemoveComponents => { let _ = std::fs::remove_dir_all(job::tools_dir()); go(h, SETTINGS); }
+        Cmd::Quit => {
+            remember(h);
+            unsafe { let _ = ShowWindow(h, SW_HIDE); }
+            exec(h, Cmd::PhoneOff);
+            if let Some(Some(p)) = with(|a| a.ready.take()) { let _ = std::fs::remove_file(p); }
+            play::stop();
+            // I lavori a metà si fermano e puliscono i loro file prima di uscire
+            let jobs: Vec<job::Job> = with(|a| a.jobs.iter().filter(|j| j.running()).cloned().collect()).unwrap_or_default();
+            for j in &jobs { j.cancel(); }
+            for _ in 0..40 {
+                if !jobs.iter().any(|j| j.running()) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            unsafe { let _ = DestroyWindow(h); }
+        }
+    }
+}
+
+fn secret() -> bool { with(|a| a.cfg.private).unwrap_or(true) }
+
+/// Apre lo strumento scelto con quello che è in attesa già dentro.
+fn act(h: HWND, page: usize, mode: usize) {
+    let Some(l) = with(|a| a.ask.take()).flatten() else { return };
+    let list = match l {
+        Load::Link(u) => {
+            go(h, page);
+            if page == PHONE { exec(h, Cmd::PhoneOn); }
+            if page == QR { with(|a| a.qr_mode = 0); }
+            // La casella nasce al primo disegno
+            input(h, Input::default());
+            set_text(match page { YOUTUBE => url_edit(), QR => ui::id("qr-text", 0), _ => ui::id("ph-text", 0) }, &u);
+            return refresh(h);
+        }
+        Load::Files(v) => v,
+    };
+    match page {
+        LOCK => { go(h, LOCK); if let Some(p) = list.into_iter().next() { check_lock(p); } }
+        DISK => { go(h, DISK); if let Some(p) = list.into_iter().next() { exec(h, Cmd::ScanDisk(p)); } }
+        CUT => { go(h, CUT); if let Some(p) = expand(list).into_iter().next() { open_cut(p); } }
+        PHONE => { go(h, PHONE); with(|a| a.share(expand(list))); exec(h, Cmd::PhoneOn); }
+        _ => {
+            if page == PDF { with(|a| a.pdf_mode = mode); }
+            go(h, page);
+            // Un lavoro nuovo parte da un elenco pulito
+            with(|a| if !a.jobs[page].running() { let s = a.slot(); a.files[s] = Files::default(); a.add(s, list); });
+        }
+    }
+    refresh(h);
+}
+
+fn open_cut(p: PathBuf) {
+    let Some((d, false)) = with(|a| (a.cut.clone(), a.jobs[CUT].running())) else { return };
+    play::stop();
+    *d.lock().unwrap() = Default::default();
+    start(CUT, move |j| { let r = cut::open(j, p, d.clone()); if r.is_err() { *d.lock().unwrap() = Default::default(); } r });
+}
+
+/// Avanzamento sull'icona nella barra delle applicazioni.
+fn progress(h: HWND, finished: Option<bool>) {
+    let now = with(|a| {
+        let j = a.jobs.iter().map(|j| j.state()).find(|s| s.running).map(|s| s.progress);
+        j.or_else(|| a.srv.as_ref().and_then(|s| s.st().moving.as_ref().map(|m| m.1 as f32 / m.2.max(1) as f32)))
+    }).flatten();
+    PROGRESS.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.is_none() {
+            if now.is_none() { return; }
+            *p = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok() };
+        }
+        let Some(t) = p.as_ref() else { return };
+        unsafe {
+            match now {
+                Some(v) if v >= 0.0 => { let _ = t.SetProgressState(h, TBPF_NORMAL); let _ = t.SetProgressValue(h, (v * 1000.0) as u64, 1000); }
+                Some(_) => { let _ = t.SetProgressState(h, TBPF_INDETERMINATE); }
+                None => { let _ = t.SetProgressState(h, TBPF_NOPROGRESS); }
+            }
+            // Finito mentre guardavi altro: l'icona lampeggia
+            if finished.is_some() && now.is_none() && GetForegroundWindow() != h && IsWindowVisible(h).as_bool() {
+                let f = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: h, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
+                let _ = FlashWindowEx(&f);
+            }
+        }
+    });
+}
+
+fn phone_news(h: HWND) {
+    let Some(s) = with(|a| a.srv.clone()).flatten() else { return };
+    let news = std::mem::take(&mut s.st().news);
+    if let Some(n) = news.last() { overlay::toast(n, None); }
+    if s.stopped() { exec(h, Cmd::PhoneOff); }
+}
+
+fn retheme(h: HWND) {
+    if let Some(t) = with(|a| { let t = theme(&a.cfg); a.ui.set_theme(t); t }) { paint_frame(h, t); }
+    refresh(h);
+}
+
+fn check_lock(p: PathBuf) {
+    let Some(o) = with(|a| { *a.holders.lock().unwrap() = None; a.lock_target = Some(p.clone()); a.holders.clone() }) else { return };
+    start(LOCK, move |j| lock::find(j, p, o));
+}
+
+/// Nasconde la finestra, aspetta che sparisca davvero e fotografa lo schermo.
+fn pick(h: HWND, m: Want) {
+    if PICKING.with(|p| p.get().is_some()) { return; }
+    unsafe {
+        let vis = IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
+        PICKING.with(|p| p.set(Some((m, vis))));
+        if vis { let _ = ShowWindow(h, SW_HIDE); }
+        SetTimer(Some(h), T_PICK, if vis { 220 } else { 10 }, None);
+    }
+}
+
+fn picked(p: overlay::Picked) {
+    let h = HWND(job::MAIN.load(Ordering::Relaxed) as *mut _);
+    let (want, vis) = PICKING.with(|p| p.take()).unwrap_or((Want::Color, false));
+    match p {
+        overlay::Picked::Color(c) => {
+            with(|a| { a.cfg.colors.retain(|&x| x != c); a.cfg.colors.insert(0, c); a.cfg.colors.truncate(12); a.cfg.save(); });
+            set_text(color_edit(), "");
+            let t = format!("#{c:06X}");
+            let ok = win::copy_text(h, &t, false);
+            overlay::toast(&if ok { format!("{t} copiato") } else { t }, Some(c));
+        }
+        overlay::Picked::Area(px, w, ht) if want == Want::Qr => match qr::read(&px, w, ht) {
+            Some(t) => {
+                win::copy_text(h, &t, secret());
+                overlay::toast(&format!("Copiato {}", t.chars().take(48).collect::<String>()), None);
+                with(|a| a.qr_read = Some(t));
+            }
+            None => overlay::toast("Qui non vedo un codice QR. Selezionalo tutto, con un po' di bordo", None),
+        },
+        overlay::Picked::Area(px, w, ht) => {
+            let join = with(|a| a.cfg.join_lines).unwrap_or(false);
+            start(OCR, move |_| {
+                let r = ocr::read(px.clone(), w, ht);
+                // Niente testo ma c'è un QR? Allora serviva quello
+                let t = match r { Ok(t) => t, Err(e) => qr::read(&px, w, ht).ok_or(e)? };
+                Ok((if join { joined(&t) } else { t }, vec![]))
+            });
+        }
+        overlay::Picked::Nothing => {}
+    }
+    if vis { show(h); }
+}
+
+/// Toglie gli a capo di impaginazione e ricuce le parole spezzate col trattino.
+fn joined(t: &str) -> String {
+    let mut o = String::new();
+    for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let split = o.ends_with('-') && o.chars().rev().nth(1).is_some_and(char::is_alphabetic) && l.chars().next().is_some_and(char::is_lowercase);
+        if split { o.pop(); } else if !o.is_empty() { o.push(' '); }
+        o += l;
+    }
+    o
+}
+
+/// Il testo letto va subito negli appunti e nella pagina.
+fn ocr_done(h: HWND) {
+    let Some((j, st)) = with(|a| (a.jobs[OCR].clone(), a.jobs[OCR].state())) else { return };
+    let vis = unsafe { IsWindowVisible(h).as_bool() };
+    if st.error { if !vis { overlay::toast(&st.text, None); } return; }
+    win::copy_text(h, &st.text, secret());
+    let n = st.text.split_whitespace().count();
+    let msg = if n == 1 { "Copiato: 1 parola".to_string() } else { format!("Copiato: {n} parole") };
+    overlay::toast(&msg, None);
+    with(|a| a.ocr_ready = true);
+    // Un disegno a vuoto crea la casella, se non c'è ancora
+    let old = with(|a| std::mem::replace(&mut a.page, OCR));
+    input(h, Input::default());
+    set_text(ocr_edit(), &st.text);
+    if let Some(o) = old { with(|a| a.page = o); }
+    j.done(format!("{msg}. Se vuoi, correggi qui sotto."));
+}
+
+unsafe fn tray_menu(h: HWND) {
+    let Ok(m) = CreatePopupMenu() else { return };
+    let keys = with(|a| a.hotkeys.iter().map(|k| if k.ok { k.combo.label() } else { String::new() }).collect::<Vec<_>>()).unwrap_or_default();
+    for (i, t, k) in [(1, "Apri Multi-Tool", keys::OPEN), (2, "Prendi un colore", keys::COLOR), (3, "Testo da schermo", keys::TEXT), (4, "Leggi un codice QR", keys::QR)] {
+        let k = keys.get(k).filter(|k| !k.is_empty()).map(|k| format!("\t{k}")).unwrap_or_default();
+        let w = win::wide(format!("{t}{k}"));
+        let _ = AppendMenuW(m, MF_STRING, i, windows::core::PCWSTR(w.as_ptr()));
+    }
+    let _ = SetMenuDefaultItem(m, 1, 0);
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(m, MF_STRING, 9, w!("Chiudi Multi-Tool"));
+    let mut p = POINT::default();
+    let _ = GetCursorPos(&mut p);
+    let _ = SetForegroundWindow(h); // così il menu si chiude cliccando fuori
+    let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
+    let _ = DestroyMenu(m);
+    match c { 1 => show(h), 2 => pick(h, Want::Color), 3 => pick(h, Want::Text), 4 => pick(h, Want::Qr), 9 => exec(h, Cmd::Quit), _ => {} }
+}
+
+unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let xy = || {
+        let s = with(|a| a.ui.s).unwrap_or(1.0);
+        Some((lp.0 as i16 as f32 / s, (lp.0 >> 16) as i16 as f32 / s))
+    };
+    match m {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            if r.right > 0 && r.bottom > 0 {
+                with(|a| { a.frame(r.right, r.bottom, Input::default()); a.ui.blit(dc); });
+                animate(h);
+                DRAWN.with(|c| c.set(true));
+            }
+            let _ = EndPaint(h, &ps);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        // Qui si prende solo nota: il fotogramma lo fa `run`, una volta sola
+        WM_MOUSEMOVE => {
+            if !TRACKING.with(|t| t.replace(true)) {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+            }
+            if let Some(p) = xy() { with(|a| a.ui.move_mouse(p)); }
+            MOVED.with(|c| c.set(true));
+        }
+        // WM_MOUSELEAVE
+        0x02A3 => { TRACKING.with(|t| t.set(false)); with(|a| a.ui.move_mouse((-1.0, -1.0))); MOVED.with(|c| c.set(true)); }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => { SetCapture(h); input(h, Input { mouse: xy(), press: true, ..Default::default() }); }
+        WM_LBUTTONUP => { let _ = ReleaseCapture(); input(h, Input { mouse: xy(), release: true, ..Default::default() }); }
+        WM_MOUSEWHEEL => input(h, Input { wheel: (wp.0 >> 16) as i16 as f32 / 120.0, ..Default::default() }),
+        WM_SETCURSOR if lp.0 as u32 & 0xFFFF == HTCLIENT && HWND(wp.0 as *mut _) == h => {
+            let hand = with(|a| a.ui.hand).unwrap_or(false);
+            SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
+            return LRESULT(1);
+        }
+        WM_COMMAND => match (wp.0 >> 16) as u32 {
+            EN_CHANGE => refresh(h),
+            EN_SETFOCUS => { with(|a| a.ui.edit_got_focus(HWND(lp.0 as *mut _))); refresh(h); }
+            _ => {}
+        },
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let (b, bg, fg) = ui::EDIT_COLORS.with(|c| c.get());
+            let dc = HDC(wp.0 as *mut _);
+            SetBkColor(dc, COLORREF(bg));
+            SetTextColor(dc, COLORREF(fg));
+            return LRESULT(b);
+        }
+        WM_DROPFILES => {
+            let d = HDROP(wp.0 as *mut _);
+            let mut v = win::dropped(d);
+            DragFinish(d);
+            let _ = SetForegroundWindow(h);
+            if with(|a| a.page) == Some(LOCK) { if let Some(p) = v.pop() { check_lock(p); } } else { with(|a| a.route(Load::Files(v), false)); flush(h); }
+            refresh(h);
+        }
+        WM_COPYDATA => {
+            let d = &*(lp.0 as *const COPYDATASTRUCT);
+            if d.dwData == 0x4D54 && !d.lpData.is_null() {
+                let b = std::slice::from_raw_parts(d.lpData as *const u16, d.cbData as usize / 2);
+                let v = b.split(|&c| c == 0).filter(|s| !s.is_empty()).map(|s| PathBuf::from(win::from_wide(s))).collect();
+                with(|a| a.route(Load::Files(v), true));
+                show(h);
+                return LRESULT(1);
+            }
+        }
+        WM_GETMINMAXINFO => {
+            let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
+            let i = &mut *(lp.0 as *mut MINMAXINFO);
+            i.ptMinTrackSize = POINT { x: (900.0 * s) as i32, y: (640.0 * s) as i32 };
+        }
+        // Il video in riproduzione ha un posto fisso: se la finestra cambia si ferma
+        WM_SIZE => { if play::on() { play::stop(); } refresh(h); }
+        WM_DPICHANGED => {
+            with(|a| a.ui.set_scale((wp.0 & 0xFFFF) as f32 / 96.0));
+            let r = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
+        play::WM_PLAY_AT => play::moved(lp.0),
+        // Un avviso rimasto in coda da una riproduzione già fermata non conta
+        play::WM_PLAY_END if !play::on() => {}
+        play::WM_PLAY_END => { play::stop(); if wp.0 == 1 { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } refresh(h); }
+        WM_ACTIVATE => {
+            if wp.0 & 0xFFFF == 0 && with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
+            if wp.0 & 0xFFFF != 0 && with(|a| a.page) == Some(PIN) { with(|a| a.wins = pin::list(h)); refresh(h); }
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        WM_HOTKEY => match wp.0 {
+            1 => if GetForegroundWindow() == h { hide(h) } else { show(h) },
+            2 => pick(h, Want::Color),
+            3 => pick(h, Want::Text),
+            4 => {
+                let t = match pin::toggle_front() {
+                    Some((t, on)) => { let t: String = t.chars().take(40).collect(); if on { format!("In primo piano: {t}") } else { format!("Non più in primo piano: {t}") } }
+                    None => "Questa finestra non si può bloccare".into(),
+                };
+                overlay::toast(&t, None);
+            }
+            5 => pick(h, Want::Qr),
+            n => if let Some(p) = keys::page(n - 1) { with(|a| { a.page = p; a.ask = None; }); show(h); },
+        },
+        WM_TIMER => match wp.0 {
+            T_BORN => {
+                let _ = KillTimer(Some(h), T_BORN);
+                update::started();
+                update::tidy(true);
+                overlay::toast(concat!("Multi-Tool è aggiornato alla ", env!("CARGO_PKG_VERSION")), None);
+            }
+            // Un passo di animazione: il disegno decide se ne serve un altro
+            T_ANIM => { let _ = KillTimer(Some(h), T_ANIM); flush(h); }
+            T_PICK => {
+                let _ = KillTimer(Some(h), T_PICK);
+                let _ = PostMessageW(Some(h), WM_PICK, WPARAM(0), LPARAM(0));
+            }
+            T_TRIM => {
+                // Ferma vicino all'orologio: restituisce a Windows la memoria che non usa
+                let _ = KillTimer(Some(h), T_TRIM);
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+            }
+            _ => {}
+        },
+        WM_PICK => if let Some((w, _)) = PICKING.with(|p| p.get()) { overlay::open(if w == Want::Color { overlay::Mode::Color } else { overlay::Mode::Area }, picked); },
+        job::WM_JOB => {
+            if lp.0 as usize == PHONE { phone_news(h); }
+            if lp.0 as usize == UPDATE {
+                if wp.0 == 0 { news_came(); }
+                // Scaricata e controllata
+                else { with(|a| { let s = a.jobs[UPDATE].state(); if !s.error { if let Some(f) = s.files.first() { a.ready = Some(f.clone()); a.jobs[UPDATE].clear(); } } }); }
+            }
+            if wp.0 == 1 {
+                let id = lp.0 as usize;
+                if id == SETTINGS && with(|a| a.page) == Some(SETTINGS) { go(h, SETTINGS); }
+                if id == OCR { ocr_done(h); } else if !IsWindowVisible(h).as_bool() && [YOUTUBE, CONVERT, COMPRESS, PDF, CUT].contains(&id) {
+                    // Finito mentre la finestra era chiusa: un avviso basta
+                    if let Some(s) = with(|a| a.jobs[id].state()) { if s.text != job::CANCELLED && !s.text.is_empty() { overlay::toast(&s.text, None); } }
+                }
+            }
+            if wp.0 == 1 || with(|a| a.srv.is_none()) == Some(true) { install(h); }
+            progress(h, (wp.0 == 1).then_some(true));
+            refresh(h);
+        }
+        WM_TRAY => match lp.0 as u32 & 0xFFFF {
+            WM_LBUTTONUP => show(h),
+            WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(h),
+            _ => {}
+        },
+        WM_SHOW_ME => show(h),
+        // Windows si sta spegnendo: salva e lascia fare
+        WM_ENDSESSION if wp.0 != 0 => remember(h),
+        WM_CLOSE => hide(h),
+        WM_DESTROY => {
+            tray(h, NIM_DELETE);
+            // I programmi lanciati si chiudono da soli insieme a noi
+            PostQuitMessage(0);
+        }
+        _ if m == TASKBAR.with(|t| t.get()) && m != 0 => tray(h, NIM_ADD),
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    LRESULT(0)
+}

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multi-Tool</title>
+<style>
+:root{--bg:#fcfbfb;--card:#fff;--line:#dad6d9;--text:#1e1c20;--muted:#67626b;--acc:#CF2C31;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1b1e;--card:#272529;--line:#3b383f;--text:#f3f1f4;--muted:#aba6b0}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:17px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:560px;margin:auto;padding:24px 18px calc(40px + env(safe-area-inset-bottom))}
+h1{font-size:26px;margin:0 0 20px}h2{font-size:17px;margin:32px 0 10px}
+button,.b{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:12px;min-height:48px;padding:0 18px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+.p{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600;width:100%;min-height:56px}
+button:disabled{opacity:.55}:focus-visible{outline:3px solid var(--text);outline-offset:2px}
+ul{list-style:none;margin:0;padding:0}li{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
+li b{display:block;font-weight:500;overflow-wrap:anywhere}small{color:var(--muted);font-size:15px}.r{display:flex;gap:8px;margin-top:12px}.r>*{flex:1}
+textarea{width:100%;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;min-height:88px;margin-bottom:10px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;user-select:text;-webkit-user-select:text}
+progress{width:100%;height:8px;accent-color:var(--acc);margin-top:10px}.v{color:var(--muted);margin:0}
+#fine{display:none;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:20px}
+</style></head><body><main>
+<h1>Multi-Tool</h1>
+<div id="fine" role="status">La condivisione sul PC è spenta, oppure non siete più sulla stessa rete. Inquadra di nuovo il codice.</div>
+<input type="file" id="scegli" multiple hidden>
+<button class="p" id="manda">Manda foto o file al PC</button>
+<ul id="su" style="margin-top:12px" aria-live="polite"></ul>
+<h2>Dal PC</h2><ul id="giu"></ul><p class="v" id="vuoto">Quello che aggiungi sul PC compare qui.</p>
+<div id="tbox" hidden><h2>Testo dal PC</h2><pre id="testo"></pre><div class="r"><button id="copia">Copia</button></div></div>
+<h2><label for="mio">Manda un testo al PC</label></h2><textarea id="mio" placeholder="Un link, un indirizzo, un appunto"></textarea><button id="mt" style="width:100%">Manda il testo</button>
+</main><script>
+const $=i=>document.getElementById(i),base=location.pathname;let rev=-1,persi=0;
+function voce(n,s){const l=document.createElement('li'),b=document.createElement('b'),m=document.createElement('small');b.textContent=n;m.textContent=s;l.append(b,m);return l}
+async function stato(){try{const r=await fetch(base+'stato',{cache:'no-store'});if(!r.ok)throw 0;const d=await r.json();persi=0;$('fine').style.display='none';if(d.rev!==rev){rev=d.rev;disegna(d)}}catch(e){if(++persi>2)$('fine').style.display='block'}setTimeout(stato,document.hidden?6000:2500)}
+function disegna(d){const u=$('giu');u.textContent='';d.file.forEach((f,i)=>{const l=voce(f.n,f.s),r=document.createElement('div');r.className='r';const h=base+'f/'+i+'/'+encodeURIComponent(f.n);
+if(f.k!=='doc'||/\.pdf$/i.test(f.n)){const a=document.createElement('a');a.className='b';a.textContent='Apri';a.href=h+'?apri';a.target='_blank';r.append(a)}
+const s=document.createElement('a');s.className='b';s.textContent='Scarica';s.href=h;s.setAttribute('download',f.n);r.append(s);l.append(r);u.append(l)});$('vuoto').hidden=d.file.length>0;$('testo').textContent=d.testo;$('tbox').hidden=!d.testo}
+$('manda').onclick=()=>$('scegli').click();
+$('scegli').onchange=async()=>{const v=[...$('scegli').files];$('scegli').value='';$('manda').disabled=true;for(const f of v)await su(f);$('manda').disabled=false};
+function su(f){return new Promise(ok=>{const l=voce(f.name,'In attesa'),m=l.querySelector('small'),p=document.createElement('progress');p.max=1;p.value=0;p.setAttribute('aria-label','Avanzamento');l.append(p);$('su').prepend(l);
+const x=new XMLHttpRequest();x.open('POST',base+'file?n='+encodeURIComponent(f.name));x.upload.onprogress=e=>{if(e.total){p.value=e.loaded/e.total;m.textContent=Math.round(p.value*100)+'%'}};
+const fine=(t)=>{p.remove();m.textContent=t;ok()};x.onload=()=>fine(x.status===200?'Arrivato sul PC':'Non arrivato: sul PC manca spazio?');x.onerror=()=>fine('Interrotto. Riprova tenendo lo schermo acceso.');x.send(f)})}
+$('mt').onclick=async()=>{const t=$('mio').value.trim();if(!t)return;try{const r=await fetch(base+'testo',{method:'POST',body:t});if(!r.ok)throw 0;$('mio').value='';dico($('mt'),'Mandato')}catch(e){dico($('mt'),'Non mandato, riprova')}};
+function dico(b,t){const o=b.dataset.o||(b.dataset.o=b.textContent);b.textContent=t;setTimeout(()=>b.textContent=o,1800)}
+$('copia').onclick=()=>{const s=getSelection(),r=document.createRange();r.selectNodeContents($('testo'));s.removeAllRanges();s.addRange(r);let k=false;try{k=document.execCommand('copy')}catch(e){}dico($('copia'),k?'Copiato':'Tieni premuto sul testo per copiarlo')};
+stato()</script></body></html>

@@ -1,0 +1,7 @@
+def media(voti):
+totale = 0
+for v in voti:
+if v >= 18:
+totale += v
+return totale / len(voti)
+print(media([28, 30, 19]))

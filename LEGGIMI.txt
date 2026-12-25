@@ -1,0 +1,43 @@
+MULTI-TOOL 1.4
+
+Un solo file, niente installazione: apri Multi-Tool.exe. Se hai una versione vecchia aperta, chiudila
+prima (tasto destro sull'icona vicino all'orologio) e metti questa al suo posto. Le impostazioni restano.
+Dalla 1.4 in poi non serve più: si aggiorna da Impostazioni con un clic.
+La X lo lascia acceso vicino all'orologio. Per chiuderlo: tasto destro sull'icona, "Chiudi Multi-Tool".
+
+SCORCIATOIE (si cambiano in Impostazioni, Scorciatoie)
+  Ctrl+Alt+M  apri o nascondi        Ctrl+Alt+C  prendi un colore
+  Ctrl+Alt+T  testo da schermo       Ctrl+Alt+P  finestra in primo piano
+
+IL MODO PIÙ VELOCE
+Trascina un file, una cartella o un link sopra la finestra: vedi subito cosa ci puoi fare e lo lasci
+direttamente sull'azione che vuoi.
+
+PULIZIA DISCO
+Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi solo quelli fermi da almeno
+una settimana; quelli che non so di chi siano partono senza spunta.
+
+AGGIORNAMENTI
+Quando apri la finestra, al massimo una volta al giorno, chiede a GitHub se è uscita una versione nuova. Se c'è,
+compare un pallino su Impostazioni. Non installa mai niente da solo. La versione vecchia resta da parte finché
+la nuova non è partita: se qualcosa va storto torna quella di prima.
+
+TESTO DA SCHERMO
+Legge anche foto storte o scure, codice e formule. La prima volta scarica il lettore (46 MB) e poi lavora senza
+internet: le immagini non escono dal PC. La scrittura a mano non sempre gli riesce.
+
+PC E TELEFONO
+I due dispositivi devono stare sulla stessa rete. La prima volta Windows chiede il permesso per il firewall:
+accetta. La connessione non è cifrata: va bene a casa, evita le reti pubbliche per le cose delicate.
+Si spegne da sola dopo 10 minuti senza nessuno collegato.
+
+"Parte con Windows" e "Menu Invia a" ricordano la posizione del file: se lo sposti, spegnili e riaccendili.
+
+COMPONENTI
+Video, audio e immagini: yt-dlp, ffmpeg e Deno, da GitHub (circa 160 MB). Testo: PP-OCRv6 e ONNX Runtime,
+dall'archivio dei pacchetti Python. Si scaricano la prima volta che servono, ne controlla l'impronta SHA-256 e
+li tiene in %LOCALAPPDATA%\Multi-Tool\componenti. Si tolgono da Impostazioni.
+Quando incolli un link di YouTube, chiede a YouTube titolo e copertina per mostrarteli.
+
+MODIFICARE IL CODICE
+Installa Rust da rustup.rs, poi nella cartella dei sorgenti: cargo build --release

@@ -1,0 +1,43 @@
+# Quando arriva un'etichetta come v1.4.0: compila, controlla e pubblica la versione per tutti.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+env:
+  RUSTFLAGS: -C target-feature=+crt-static
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Etichetta e versione devono coincidere
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "$env:GITHUB_REF_NAME") { throw "Cargo.toml dice $v, l'etichetta $env:GITHUB_REF_NAME" }
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Parte e resta accesa
+        shell: pwsh
+        run: ./prove/parte.ps1 target/release/multi-tool.exe
+      - name: Prepara i file
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force esce | Out-Null
+          Copy-Item target/release/multi-tool.exe esce/Multi-Tool.exe
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          $h = (Get-FileHash esce/Multi-Tool.exe -Algorithm SHA256).Hash.ToLower()
+          $n = (Get-Item esce/Multi-Tool.exe).Length
+          $note = if (Test-Path NOVITA.txt) { Get-Content NOVITA.txt -Encoding utf8 } else { @() }
+          $u = New-Object System.Text.UTF8Encoding $false
+          [IO.File]::WriteAllText("$PWD/esce/versione.txt", ((@($v, $h, "$n") + $note) -join "`n") + "`n", $u)
+          Copy-Item LEGGIMI.txt esce/LEGGIMI.txt
+          Compress-Archive -Path esce/Multi-Tool.exe, esce/LEGGIMI.txt -DestinationPath esce/Multi-Tool.zip
+      - name: Pubblica
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME esce/Multi-Tool.exe esce/versione.txt esce/Multi-Tool.zip --title "Multi-Tool $env:GITHUB_REF_NAME" --notes-file NOVITA.txt

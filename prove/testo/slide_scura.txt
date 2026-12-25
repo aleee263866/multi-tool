@@ -1,0 +1,4 @@
+Sistemi dinamici lineari
+Un sistema è stabile se tutti gli autovalori della matrice hanno parte reale negativa.
+Perché? L'evoluzione libera tende a zero quando il tempo cresce.
+Lezione 12, pagina 7 di 34. Esercizi: 3.1, 3.4 e 3.9

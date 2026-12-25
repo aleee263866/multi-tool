@@ -1,0 +1,341 @@
+//! PC <-> telefono: un piccolo server web, acceso solo durante la condivisione e raggiungibile
+//! solo da chi ha il codice casuale contenuto nel QR.
+use crate::job::wake;
+use crate::win;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const IDLE: Duration = Duration::from_secs(10 * 60);
+const MAX_TEXT: u64 = 200_000;
+
+#[derive(Clone)]
+pub enum Item { File(PathBuf), Text(String) }
+
+pub struct St {
+    pub files: Vec<PathBuf>,
+    pub text: String,
+    rev: u64,
+    pub inbox: Vec<Item>,
+    /// Ultimo segno di vita del telefono
+    seen: Option<Instant>,
+    last: Instant,
+    /// Trasferimento in corso: nome, fatto, totale
+    pub moving: Option<(String, u64, u64)>,
+    /// Novità da annunciare
+    pub news: Vec<String>,
+}
+
+pub struct Srv {
+    st: Mutex<St>,
+    stop: AtomicBool,
+    active: AtomicUsize,
+    pub port: u16,
+    token: String,
+    page: String,
+    id: usize,
+}
+
+pub type Server = Arc<Srv>;
+
+pub fn start(files: Vec<PathBuf>, id: usize, accent: u32) -> Result<Server, String> {
+    // Porta fissa quando si può; il permesso del firewall comunque vale per il programma
+    let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 48620)).or_else(|_| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))).map_err(|e| format!("Non riesco ad aprire la condivisione: {e}"))?;
+    let port = l.local_addr().map_err(|e| e.to_string())?.port();
+    let now = Instant::now();
+    let s = Arc::new(Srv {
+        st: Mutex::new(St { files, text: String::new(), rev: 1, inbox: vec![], seen: None, last: now, moving: None, news: vec![] }),
+        stop: AtomicBool::new(false), active: AtomicUsize::new(0), port, token: win::random_code(18), id,
+        page: include_str!("telefono.html").replace("#CF2C31", &format!("#{accent:06X}")),
+    });
+    let me = s.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            if me.stop.load(Relaxed) { break; }
+            let Ok(c) = c else { continue };
+            if me.active.load(Relaxed) >= 16 { continue; }
+            me.active.fetch_add(1, Relaxed);
+            let s = me.clone();
+            std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = s.serve(c); }));
+                s.active.fetch_sub(1, Relaxed);
+            });
+        }
+    });
+    // Dopo dieci minuti senza nessuno si spegne da sola
+    let me = s.clone();
+    std::thread::spawn(move || {
+        let mut on = false;
+        while !me.stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_secs(2));
+            if me.active.load(Relaxed) == 0 && me.st().last.elapsed() > IDLE { me.stop(); }
+            if me.connected() != on { on = !on; wake(false, me.id); }
+        }
+        wake(false, me.id);
+    });
+    Ok(s)
+}
+
+impl Srv {
+    pub fn st(&self) -> MutexGuard<'_, St> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn stopped(&self) -> bool { self.stop.load(Relaxed) }
+    pub fn stop(&self) {
+        if !self.stop.swap(true, Relaxed) {
+            // Una connessione a vuoto sveglia chi aspetta e libera la porta
+            let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
+        }
+    }
+    pub fn url(&self, ip: Ipv4Addr) -> String { format!("http://{ip}:{}/{}/", self.port, self.token) }
+    pub fn connected(&self) -> bool { self.st().seen.is_some_and(|t| t.elapsed() < Duration::from_secs(8)) }
+    pub fn set_text(&self, t: &str) { let mut s = self.st(); if s.text != t { s.text = t.into(); s.rev += 1; s.last = Instant::now(); } }
+    pub fn add(&self, f: Vec<PathBuf>) { let mut s = self.st(); for p in f { if !s.files.contains(&p) { s.files.push(p); } } s.rev += 1; s.last = Instant::now(); }
+    pub fn remove(&self, i: usize) { let mut s = self.st(); if i < s.files.len() { s.files.remove(i); s.rev += 1; } }
+
+    fn serve(&self, c: TcpStream) -> std::io::Result<()> {
+        c.set_read_timeout(Some(Duration::from_secs(30)))?;
+        c.set_write_timeout(Some(Duration::from_secs(60)))?;
+        c.set_nodelay(true)?;
+        let mut out = c.try_clone()?;
+        let mut r = BufReader::with_capacity(64 * 1024, c);
+        let mut line = String::new();
+        (&mut r).take(8192).read_line(&mut line)?;
+        let mut p = line.split_whitespace();
+        let (method, target) = (p.next().unwrap_or("").to_string(), p.next().unwrap_or("").to_string());
+        let (mut len, mut range) = (None, None);
+        for _ in 0..100 {
+            let mut h = String::new();
+            if (&mut r).take(8192).read_line(&mut h)? == 0 || h.trim().is_empty() { break; }
+            if let Some((k, v)) = h.split_once(':') {
+                match k.to_ascii_lowercase().as_str() {
+                    "content-length" => len = v.trim().parse::<u64>().ok(),
+                    "range" => range = Some(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+        // Senza il codice giusto non si vede nemmeno che qui c'è Multi-Tool
+        let Some(rest) = target.strip_prefix('/').and_then(|t| t.strip_prefix(self.token.as_str())) else { return reply(&mut out, "404 Not Found", "text/plain", b"") };
+        {
+            let mut s = self.st();
+            s.last = Instant::now();
+            s.seen = Some(Instant::now());
+        }
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        match (method.as_str(), path) {
+            ("GET", "") => { write!(out, "HTTP/1.1 302 Found\r\nLocation: /{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", self.token)?; Ok(()) }
+            ("GET", "/") => { wake(false, self.id); reply(&mut out, "200 OK", "text/html; charset=utf-8", self.page.as_bytes()) }
+            ("GET", "/stato") => { let j = self.json(); reply(&mut out, "200 OK", "application/json; charset=utf-8", j.as_bytes()) }
+            ("GET", p) if p.starts_with("/f/") => {
+                let i = p[3..].split('/').next().and_then(|n| n.parse::<usize>().ok());
+                let f = i.and_then(|i| self.st().files.get(i).cloned());
+                match f { Some(f) => self.send(&mut out, &f, range.as_deref(), query == "apri"), None => reply(&mut out, "404 Not Found", "text/plain", b"") }
+            }
+            ("POST", "/testo") => {
+                let n = len.unwrap_or(0);
+                if n == 0 || n > MAX_TEXT { return reply(&mut out, "413 Content Too Large", "text/plain", b""); }
+                let mut b = vec![0u8; n as usize];
+                r.read_exact(&mut b)?;
+                let t = String::from_utf8_lossy(&b).trim().to_string();
+                if !t.is_empty() {
+                    let mut s = self.st();
+                    s.inbox.insert(0, Item::Text(t));
+                    s.news.push("Testo arrivato dal telefono".into());
+                }
+                wake(false, self.id);
+                reply(&mut out, "200 OK", "text/plain", b"ok")
+            }
+            ("POST", "/file") => {
+                let Some(n) = len else { return reply(&mut out, "411 Length Required", "text/plain", b"") };
+                let name = clean_name(&unescape(query.strip_prefix("n=").unwrap_or("")));
+                let res = self.receive(&mut r, &name, n);
+                wake(false, self.id);
+                match res {
+                    Ok(()) => reply(&mut out, "200 OK", "text/plain", b"ok"),
+                    Err(e) => { let _ = reply(&mut out, "507 Insufficient Storage", "text/plain", b""); Err(e) }
+                }
+            }
+            _ => reply(&mut out, "404 Not Found", "text/plain", b""),
+        }
+    }
+
+    fn progress(&self, name: &str, done: u64, total: u64, last: &mut Instant) {
+        if last.elapsed() < Duration::from_millis(150) { return; }
+        *last = Instant::now();
+        let mut s = self.st();
+        s.moving = Some((name.into(), done, total));
+        s.last = *last;
+        s.seen = Some(*last);
+        drop(s);
+        wake(false, self.id);
+    }
+
+    fn receive(&self, r: &mut impl Read, name: &str, total: u64) -> std::io::Result<()> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = win::downloads();
+        let part = dir.join(format!(".multi-tool-{}-{}.part", std::process::id(), N.fetch_add(1, Relaxed)));
+        let mut run = || -> std::io::Result<()> {
+            let mut f = File::create(&part)?;
+            let mut b = vec![0u8; 256 * 1024];
+            let (mut got, mut tick) = (0u64, Instant::now());
+            while got < total {
+                if self.stopped() { return Err(std::io::ErrorKind::Interrupted.into()); }
+                let want = b.len().min((total - got) as usize);
+                let n = r.read(&mut b[..want])?;
+                if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+                f.write_all(&b[..n])?;
+                got += n as u64;
+                self.progress(name, got, total, &mut tick);
+            }
+            Ok(())
+        };
+        let res = run();
+        self.st().moving = None;
+        if let Err(e) = res { let _ = std::fs::remove_file(&part); return Err(e); }
+        let p = Path::new(name);
+        let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let to = if ext.is_empty() { let mut t = dir.join(name); let mut k = 2; while t.exists() { t = dir.join(format!("{name} ({k})")); k += 1; } t } else { win::unique(&dir, &win::stem(p), &ext) };
+        if let Err(e) = std::fs::rename(&part, &to) { let _ = std::fs::remove_file(&part); return Err(e); }
+        let mut s = self.st();
+        s.news.push(format!("Arrivato: {}", win::file_name(&to)));
+        s.inbox.insert(0, Item::File(to));
+        Ok(())
+    }
+
+    fn send(&self, out: &mut TcpStream, p: &Path, range: Option<&str>, inline: bool) -> std::io::Result<()> {
+        let Ok(mut f) = File::open(p) else { return reply(out, "404 Not Found", "text/plain", b"") };
+        let total = f.metadata()?.len();
+        // I video sul telefono si guardano chiedendo un pezzo alla volta
+        let part = range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')).and_then(|(a, b)| {
+            let (a, b) = if a.is_empty() { (total.saturating_sub(b.parse().ok()?), total.checked_sub(1)?) } else { (a.parse::<u64>().ok()?, b.parse::<u64>().unwrap_or(u64::MAX).min(total.checked_sub(1)?)) };
+            (a <= b).then_some((a, b))
+        });
+        let name = win::file_name(p);
+        // Nel browser si aprono solo formati innocui; tutto il resto si può solo scaricare
+        let inline = inline && ["image/", "video/", "audio/", "application/pdf"].iter().any(|t| mime(p).starts_with(t));
+        let (from, len) = part.map_or((0, total), |(a, b)| (a, b - a + 1));
+        let status = if part.is_some() { "206 Partial Content" } else { "200 OK" };
+        write!(out, "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'\r\nCache-Control: no-store\r\nContent-Disposition: {}; filename*=UTF-8''{}\r\nConnection: close\r\n", mime(p), if inline { "inline" } else { "attachment" }, escape(&name))?;
+        if let Some((a, b)) = part { write!(out, "Content-Range: bytes {a}-{b}/{total}\r\n")?; }
+        write!(out, "\r\n")?;
+        f.seek(SeekFrom::Start(from))?;
+        let mut b = vec![0u8; 256 * 1024];
+        let (mut left, mut tick) = (len, Instant::now());
+        let res = (|| {
+            while left > 0 {
+                if self.stopped() { return Err(std::io::ErrorKind::Interrupted.into()); }
+                let want = b.len().min(left as usize);
+                let n = f.read(&mut b[..want])?;
+                if n == 0 { break; }
+                out.write_all(&b[..n])?;
+                left -= n as u64;
+                self.progress(&name, from + len - left, total, &mut tick);
+            }
+            Ok(())
+        })();
+        self.st().moving = None;
+        wake(false, self.id);
+        res
+    }
+
+    fn json(&self) -> String {
+        let s = self.st();
+        let f: Vec<String> = s.files.iter().map(|p| {
+            let k = match crate::media::kind(p) { Some(crate::media::Kind::Image) => "img", Some(crate::media::Kind::Video) => "vid", Some(crate::media::Kind::Audio) => "aud", None => "doc" };
+            let k = if ["heic", "heif", "hif", "tif", "tiff", "avi", "mkv", "wmv", "flv"].contains(&win::ext(p).as_str()) { "doc" } else { k };
+            format!("{{\"n\":{},\"s\":{},\"k\":\"{k}\"}}", quote(&win::file_name(p)), quote(&win::size(crate::media::size(p))))
+        }).collect();
+        format!("{{\"rev\":{},\"testo\":{},\"file\":[{}]}}", s.rev, quote(&s.text), f.join(","))
+    }
+}
+
+fn reply(out: &mut TcpStream, status: &str, ty: &str, body: &[u8]) -> std::io::Result<()> {
+    write!(out, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n", body.len())?;
+    out.write_all(body)?;
+    out.flush()
+}
+
+fn mime(p: &Path) -> &'static str {
+    match win::ext(p).as_str() {
+        "jpg" | "jpeg" | "jfif" => "image/jpeg", "png" => "image/png", "gif" => "image/gif", "webp" => "image/webp", "heic" => "image/heic",
+        "mp4" | "m4v" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm", "mp3" => "audio/mpeg", "m4a" => "audio/mp4", "wav" => "audio/wav",
+        "pdf" => "application/pdf", "txt" => "text/plain; charset=utf-8", "zip" => "application/zip", _ => "application/octet-stream",
+    }
+}
+
+fn quote(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), c if (c as u32) < 32 || c == '\u{2028}' || c == '\u{2029}' => o.push_str(&format!("\\u{:04x}", c as u32)), c => o.push(c) }
+    }
+    o.push('"');
+    o
+}
+
+fn escape(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
+
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut o, mut i) = (vec![], 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 2 < b.len()).then(|| std::str::from_utf8(&b[i + 1..(i + 3).min(b.len())]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex { Some(v) => { o.push(v); i += 3; } None => { o.push(b[i]); i += 1; } }
+    }
+    String::from_utf8_lossy(&o).into_owned()
+}
+
+/// Il nome arriva da fuori: niente cartelle, simboli vietati o nomi riservati di Windows.
+fn clean_name(s: &str) -> String {
+    let last = s.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut n: String = last.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+    n = n.trim_matches([' ', '.']).to_string();
+    if n.chars().count() > 120 {
+        let ext: String = Path::new(&n).extension().map(|e| format!(".{}", e.to_string_lossy())).filter(|e| e.len() < 12).unwrap_or_default();
+        n = n.chars().take(110).collect::<String>().trim().to_string() + &ext;
+    }
+    let base = n.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str()) || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT"))) { n.insert(0, '_'); }
+    if n.is_empty() { "file".into() } else { n }
+}
+
+/// Gli indirizzi del PC nelle reti a cui è collegato, il più probabile per primo.
+pub fn addresses() -> Vec<(String, Ipv4Addr)> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    let mut v: Vec<(u32, String, Ipv4Addr)> = vec![];
+    unsafe {
+        let mut n = 32 * 1024u32;
+        let mut buf = vec![0u64; n as usize / 8];
+        let mut e = GetAdaptersAddresses(AF_INET.0 as u32, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, None, Some(buf.as_mut_ptr() as *mut _), &mut n);
+        if e == 111 {
+            buf = vec![0u64; n as usize / 8 + 1];
+            e = GetAdaptersAddresses(AF_INET.0 as u32, GAA_FLAG_INCLUDE_GATEWAYS, None, Some(buf.as_mut_ptr() as *mut _), &mut n);
+        }
+        let mut a = if e == 0 { buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH } else { std::ptr::null() };
+        while let Some(x) = a.as_ref() {
+            a = x.Next;
+            if x.OperStatus != IfOperStatusUp || x.IfType == 24 { continue; }
+            let desc = x.Description.to_string().unwrap_or_default().to_lowercase();
+            let virt = ["virtual", "vmware", "hyper-v", "vpn", "tap-", "tunnel", "wireguard", "loopback", "bluetooth"].iter().any(|s| desc.contains(s));
+            let mut u = x.FirstUnicastAddress;
+            while let Some(y) = u.as_ref() {
+                u = y.Next;
+                let sa = y.Address.lpSockaddr as *const SOCKADDR_IN;
+                if sa.is_null() || (*sa).sin_family != AF_INET { continue; }
+                let ip = Ipv4Addr::from(u32::from_be((*sa).sin_addr.S_un.S_addr));
+                if ip.is_loopback() || ip.is_link_local() { continue; }
+                // Con un router davanti, non virtuale, Wi-Fi prima del cavo
+                let score = (x.FirstGatewayAddress.is_null() as u32) * 4 + virt as u32 * 2 + (x.IfType != 71) as u32;
+                v.push((score, x.FriendlyName.to_string().unwrap_or_default(), ip));
+            }
+        }
+    }
+    v.sort_by_key(|x| x.0);
+    // Le reti virtuali senza uscita confondono e basta, se ce n'è una vera
+    let best = v.first().map_or(0, |x| x.0);
+    v.into_iter().filter(|x| x.0 < 4 || best >= 4).map(|x| (x.1, x.2)).collect()
+}
