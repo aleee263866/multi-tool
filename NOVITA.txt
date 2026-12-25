@@ -1,4 +1,5 @@
-Barra laterale: spazi regolari, un separatore sopra Impostazioni e l'evidenziazione che non sparisce più quando cambi strumento.
-Trascinare un file: tutta la pagina diventa un solo riquadro che ti dice cosa succede quando lo rilasci. In Taglia si apre subito, senza "Cosa ci faccio?".
-Finestra grande o a tutto schermo: testi, pulsanti e riquadri crescono insieme e stanno al centro.
-Taglia: l'anteprima funziona anche sul video intero, che prima dava errore, e parte prima perché il video viene aperto appena lo carichi.
+Barra come vuoi tu: sposti gli strumenti in qualsiasi sezione e trascini anche i titoli. Tasto destro su un titolo per rinominarlo, creare una sezione o eliminarla.
+Menu del tasto destro nello stile dell'app, anche sull'icona vicino all'orologio.
+Impostazioni divise in riquadri, con i comandi tutti in fila.
+In basso a sinistra tre pulsanti: Impostazioni, tema chiaro o scuro e aggiornamenti, con le novità in un riquadro.
+Cambiare scheda o pagina non fa più lampeggiare tutto, e la fascia colorata scivola senza sparire.

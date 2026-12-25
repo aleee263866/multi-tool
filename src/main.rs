@@ -4,6 +4,7 @@
 mod cut;
 mod disk;
 mod drag;
+mod float;
 mod icons;
 mod job;
 mod keys;
@@ -38,6 +39,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -111,6 +113,7 @@ fn main() {
         if !fresh { update::tidy(false); }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         overlay::register();
+        float::register();
         TASKBAR.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
 
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -137,14 +140,14 @@ fn main() {
         }
         keys::register(hwnd, &mut hotkeys);
         let busy = hotkeys.iter().find(|k| !k.ok).map(|k| k.combo.label());
-        let (page, spot) = (if fresh { SETTINGS } else { HOME }, cfg.place);
+        let (page, spot) = (HOME, cfg.place);
         let known = update::known(&cfg.found);
         let app = App {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], news: known, ready: None,
-            drag: None, invite: pages::Invite::none(), shown: (u64::MAX, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, bar_off: 0.0, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            drag: None, invite: pages::Invite::none(), shown: (usize::MAX, std::time::Instant::now()), part: (0, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -199,6 +202,7 @@ fn install(h: HWND) {
     let Some(Some(new)) = with(|a| if a.srv.is_some() || a.jobs.iter().any(|j| j.running()) { None } else { a.ready.take() }) else { return };
     unsafe {
         let seen = IsWindowVisible(h).as_bool();
+        float::close(0);
         remember(h);
         play::close();
         drag::close(h);
@@ -243,6 +247,8 @@ unsafe fn run(h: HWND) {
 }
 
 unsafe fn dispatch(h: HWND, m: &MSG) {
+    // Un riquadro aperto ha i suoi tasti
+    if float::owns(m.hwnd) { DispatchMessageW(m); return; }
     if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) && record(h, m) { return; }
     if (m.message == WM_KEYUP || m.message == WM_SYSKEYUP) && with(|a| a.recording.is_some()) == Some(true) { return refresh(h); }
     if m.message == WM_KEYDOWN && key(h, m) { return; }
@@ -392,6 +398,8 @@ fn offer_link(h: HWND) {
 }
 
 fn hide(h: HWND) {
+    float::close(0);
+    end_rename(true);
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
     remember(h);
     play::close();
@@ -420,6 +428,7 @@ fn forget() {
         a.drag = None;
         a.carry = None;
         a.tidy = false;
+        a.before_reset = None;
         a.clip_link = None;
         a.pw_show = false;
         if !a.jobs[OCR].running() { a.ocr_ready = false; a.jobs[OCR].clear(); }
@@ -433,11 +442,13 @@ fn forget() {
 fn go(h: HWND, page: usize) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
     if page != CUT { play::close(); }
+    end_rename(true);
     media::forget_sizes();
     with(|a| {
         if page == DISK && a.page != DISK { a.disk_sub = 0; }
         a.page = page;
         a.tidy = false;
+        if page != SETTINGS { a.before_reset = None; }
         a.key_note.clear();
         a.sure = false;
         if page == DISK && a.scan.lock().unwrap().is_none() { a.drives = disk::drives(); disk::quick(a.quick.clone(), DISK); }
@@ -500,6 +511,8 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
     let mut i = Input::default();
     match k {
         VK_TAB if !ctrl => i.key = if shift { Key::BackTab } else { Key::Tab },
+        VK_ESCAPE if with(|a| a.rename.is_some()) == Some(true) => { end_rename(false); refresh(h); return true; }
+        VK_RETURN if in_edit && with(|a| a.rename.is_some() && a.ui.edit_handle(rename_edit()) == Some(m.hwnd)) == Some(true) => { end_rename(true); refresh(h); return true; }
         VK_ESCAPE => { if with(|a| a.put_back() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
         // Tasto tenuto premuto: vale una volta sola
         VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
@@ -530,6 +543,40 @@ fn text_of(h: HWND) -> String {
         GetWindowTextW(h, &mut b);
         win::from_wide(&b)
     }
+}
+
+/// Il nome della sezione è scritto: si tiene, o si torna a quello di prima.
+fn end_rename(keep: bool) {
+    let Some(e) = with(|a| a.rename.as_ref().and_then(|_| a.ui.edit_handle(rename_edit()))).flatten() else { return };
+    let t = text_of(e);
+    with(|a| a.renamed(keep.then_some(t.as_str())));
+}
+
+/// Apre la casella col nome della sezione, già tutto selezionato.
+fn begin_rename(h: HWND, key: usize, new: bool) {
+    with(|a| if new { a.new_section(key) } else { a.rename = Some(Rename { key, new: false, ready: false }) });
+    let Some(t) = with(|a| a.rename.as_ref().map(|n| a.section_name(n.key))).flatten() else { return };
+    // La casella nasce al primo disegno
+    draw(h, Input::default());
+    set_text(rename_edit(), &t);
+    let e = with(|a| a.ui.edit_handle(rename_edit())).flatten();
+    if let Some(e) = e { unsafe { SendMessageW(e, windows::Win32::UI::Controls::EM_SETLIMITTEXT, Some(WPARAM(NAME)), Some(LPARAM(0))); } }
+    with(|a| a.ui.set_focus(rename_edit()));
+    refresh(h);
+}
+
+/// Il riquadro sopra il pulsante degli aggiornamenti. Se non c'è già qualcosa da dire, intanto controlla.
+fn show_news(h: HWND) {
+    use float::News::*;
+    let Some((look, s, th, at)) = with(|a| (a.news_now(), a.ui.s, a.ui.th, a.news_at)) else { return };
+    // Della versione vista nei giorni scorsi si ricorda solo il numero: le novità vanno richieste
+    if matches!(look, Unknown | Latest | Silent | Failed(_) | Out(_, 0, _, None)) { exec(h, Cmd::CheckUpdate); }
+    let mut p = POINT { x: (10.0 * s) as i32, y: ((at.y - 8.0) * s) as i32 };
+    unsafe { let _ = ClientToScreen(h, &mut p); }
+    float::news(h, s, th, p, || with(|a| a.news_now()).unwrap_or(Unknown), |h, c| {
+        match c { 1 => exec(h, Cmd::Update), 2 => exec(h, Cmd::StopUpdate), 3 => exec(h, Cmd::CheckUpdate), _ => {} }
+        refresh(h);
+    });
 }
 
 fn set_text(id: u32, t: &str) {
@@ -724,6 +771,7 @@ fn exec(h: HWND, c: Cmd) {
         }
         Cmd::GetParts => start(SETTINGS, |j| { job::need_youtube(j)?; Ok(("Pronti".into(), vec![])) }),
         Cmd::CheckUpdate => { with(|a| a.jobs[UPDATE].clear()); ask_news(); }
+        Cmd::ShowNews => show_news(h),
         Cmd::Update => start(UPDATE, update::fetch),
         Cmd::StopUpdate => {
             if let Some(Some(p)) = with(|a| { a.jobs[UPDATE].cancel(); a.ready.take() }) { let _ = std::fs::remove_file(p); }
@@ -776,6 +824,7 @@ fn exec(h: HWND, c: Cmd) {
         Cmd::Autostart(on) => { win::set_autostart(on); with(|a| a.autostart = win::autostart()); }
         Cmd::RemoveComponents => { let _ = std::fs::remove_dir_all(job::tools_dir()); go(h, SETTINGS); }
         Cmd::Quit => {
+            float::close(0);
             remember(h);
             unsafe { let _ = ShowWindow(h, SW_HIDE); }
             exec(h, Cmd::PhoneOff);
@@ -960,47 +1009,69 @@ fn ocr_done(h: HWND) {
     j.done(if ocr::BACKUP.load(Ordering::Relaxed) { format!("{msg}. Ha letto il lettore di Windows, meno preciso: l'altro non si è scaricato.") } else { format!("{msg}. Se vuoi, correggi qui sotto.") });
 }
 
+/// Tasto destro sull'icona vicino all'orologio.
 unsafe fn tray_menu(h: HWND) {
-    let Ok(m) = CreatePopupMenu() else { return };
-    let keys = with(|a| a.hotkeys.iter().map(|k| if k.ok { k.combo.label() } else { String::new() }).collect::<Vec<_>>()).unwrap_or_default();
-    for (i, t, k) in [(1, "Apri Multi-Tool", keys::OPEN), (2, "Prendi un colore", keys::COLOR), (3, "Testo da schermo", keys::TEXT), (4, "Leggi un codice QR", keys::QR)] {
-        let k = keys.get(k).filter(|k| !k.is_empty()).map(|k| format!("\t{k}")).unwrap_or_default();
-        let w = win::wide(format!("{t}{k}"));
-        let _ = AppendMenuW(m, MF_STRING, i, windows::core::PCWSTR(w.as_ptr()));
-    }
-    let _ = SetMenuDefaultItem(m, 1, 0);
-    let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(m, MF_STRING, 9, w!("Chiudi Multi-Tool"));
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
-    let _ = SetForegroundWindow(h); // così il menu si chiude cliccando fuori
-    let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
-    let _ = DestroyMenu(m);
-    match c { 1 => show(h), 2 => pick(h, Want::Color), 3 => pick(h, Want::Text), 4 => pick(h, Want::Qr), 9 => exec(h, Cmd::Quit), _ => {} }
+    let (mut x, mut y) = (96, 96);
+    let _ = GetDpiForMonitor(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    let Some(items) = with(|a| {
+        let key = |n: usize| a.hotkeys.get(n).filter(|k| k.ok).map(|k| k.combo.label()).unwrap_or_default();
+        [("Apri Multi-Tool", &[][..], keys::OPEN), ("Prendi un colore", icons::PIPETTE, keys::COLOR), ("Testo da schermo", icons::SCAN_TEXT, keys::TEXT), ("Leggi un codice QR", icons::QR_CODE, keys::QR)].iter().enumerate()
+            .map(|(n, &(t, i, k))| float::Item { key: key(k), ..float::item(n as u32 + 1, t, i) })
+            .chain([float::Item { line: true, ..float::item(9, "Chiudi Multi-Tool", icons::LOG_OUT) }]).collect::<Vec<_>>()
+    }) else { return };
+    let Some(th) = with(|a| a.ui.th) else { return };
+    float::menu(h, x as f32 / 96.0, th, items, p, false, |h, c| match c { 1 => show(h), 2 => pick(h, Want::Color), 3 => pick(h, Want::Text), 4 => pick(h, Want::Qr), 9 => exec(h, Cmd::Quit), _ => {} });
 }
 
-/// Tasto destro su uno strumento, o su un punto vuoto della barra.
-unsafe fn tool_menu(h: HWND) {
-    let Some((tool, bar, last)) = with(|a| {
-        let m = a.ui.mouse();
-        (a.spots.iter().find(|s| s.1.has(m)).map(|s| (s.0, a.cfg.tools.iter().any(|t| t.page == s.0 && t.on))), m.0 < SIDE, a.cfg.tools.iter().filter(|t| t.on).count() == 1)
-    }) else { return };
-    if tool.is_none() && !bar { return; }
-    let Ok(m) = CreatePopupMenu() else { return };
-    if let Some((_, on)) = tool { let _ = AppendMenuW(m, MF_STRING | if on && last { MF_GRAYED } else { MENU_ITEM_FLAGS(0) }, 1, if on { w!("Nascondi") } else { w!("Mostra") }); }
-    let _ = AppendMenuW(m, MF_STRING, 2, w!("Personalizza gli strumenti"));
+/// Tasto destro su uno strumento, sul titolo di una sezione o su un punto vuoto della barra.
+/// `keys`: chiesto da tastiera, vale per lo strumento scelto con Tab.
+unsafe fn tool_menu(h: HWND, keys: bool) {
+    if with(|a| a.rename.is_some()) == Some(true) { end_rename(true); }
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
-    let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
-    let _ = DestroyMenu(m);
-    match (c, tool) {
-        (1, Some((n, on))) => {
-            if with(|a| { let ok = a.cfg.flip_tool(n); if ok { a.cfg.save(); } ok && !a.tidy }) == Some(true) && on { overlay::toast("Nascosto. Per rivederlo: Home, Personalizza", None); }
-            refresh(h);
-        }
-        (2, _) => { exec(h, Cmd::GoTo(HOME)); with(|a| a.tidy = true); refresh(h); }
-        _ => {}
+    let found = with(|a| {
+        let m = a.ui.mouse();
+        let spot = a.spots.iter().find(|s| if keys { matches!(s.0, Thing::Tool(n) if [ui::id("nav", n), ui::id("home-t", n)].contains(&a.ui.focus)) } else { s.1.has(m) }).copied();
+        if spot.is_none() && (keys || m.0 >= SIDE || m.0 < 0.0) { return None; }
+        let last = a.cfg.order.0.iter().filter(|t| t.on).count() == 1;
+        let items = match spot {
+            Some((Thing::Section(_), _)) => vec![
+                float::item(3, "Rinomina", icons::PENCIL),
+                float::Item { on: !a.full(), ..float::item(4, "Nuova sezione", icons::PLUS) },
+                float::Item { on: a.cfg.order.1.len() > 1, line: true, ..float::item(5, "Elimina", icons::TRASH_2) },
+            ],
+            Some((Thing::Tool(n), _)) => {
+                let on = a.cfg.order.0.iter().any(|t| t.page == n && t.on);
+                vec![if on { float::Item { on: !last, ..float::item(1, "Nascondi", icons::EYE_OFF) } } else { float::item(1, "Mostra", icons::EYE) }, float::item(2, "Personalizza gli strumenti", icons::SLIDERS_HORIZONTAL)]
+            }
+            None => vec![float::item(2, "Personalizza gli strumenti", icons::SLIDERS_HORIZONTAL)],
+        };
+        a.marked = spot.map(|s| s.0);
+        a.ui.move_mouse((-1.0, -1.0));
+        Some((items, spot, a.ui.s, a.ui.th))
+    }).flatten();
+    let Some((items, spot, s, th)) = found else { return };
+    if let Some((_, a)) = spot.filter(|_| keys) {
+        p = POINT { x: ((a.x + 24.0) * s) as i32, y: (a.bottom() * s) as i32 };
+        let _ = ClientToScreen(h, &mut p);
     }
+    refresh(h);
+    float::menu(h, s, th, items, p, keys, |h, c| {
+        let what = with(|a| a.marked.take()).flatten();
+        match (c, what) {
+            (1, Some(Thing::Tool(n))) => {
+                let on = with(|a| a.cfg.order.0.iter().any(|t| t.page == n && t.on)) == Some(true);
+                if with(|a| { let ok = a.cfg.flip_tool(n); if ok { a.before_reset = None; a.cfg.save(); } ok && !a.tidy }) == Some(true) && on { overlay::toast("Nascosto. Per rivederlo: Home, Personalizza", None); }
+            }
+            (2, _) => { exec(h, Cmd::GoTo(HOME)); with(|a| a.tidy = true); }
+            (3 | 4, Some(Thing::Section(k))) => begin_rename(h, k, c == 4),
+            (5, Some(Thing::Section(k))) => { with(|a| { a.remove_section(k); a.cfg.save(); }); }
+            _ => {}
+        }
+        refresh(h);
+    });
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1035,7 +1106,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         0x02A3 => { TRACKING.with(|t| t.set(false)); with(|a| a.ui.move_mouse((-1.0, -1.0))); MOVED.with(|c| c.set(true)); }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => { SetCapture(h); input(h, Input { mouse: xy(), press: true, ..Default::default() }); }
         WM_LBUTTONUP => { let _ = ReleaseCapture(); input(h, Input { mouse: xy(), release: true, ..Default::default() }); }
-        WM_RBUTTONUP => tool_menu(h),
+        WM_RBUTTONUP => tool_menu(h, false),
+        // Il tasto Menu della tastiera, o Maiusc+F10
+        WM_CONTEXTMENU if lp.0 == -1 => tool_menu(h, true),
+        // Un riquadro aperto è parte di questa finestra: la barra del titolo resta accesa
+        WM_NCACTIVATE if wp.0 == 0 && float::is_open() => return DefWindowProcW(h, m, WPARAM(1), lp),
         WM_MOUSEWHEEL => input(h, Input { wheel: (wp.0 >> 16) as i16 as f32 / 120.0, ..Default::default() }),
         WM_SETCURSOR if lp.0 as u32 & 0xFFFF == HTCLIENT && HWND(wp.0 as *mut _) == h => {
             let hand = with(|a| a.ui.hand).unwrap_or(false);
@@ -1146,6 +1221,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
             }
             if wp.0 == 1 || with(|a| a.srv.is_none()) == Some(true) { install(h); }
+            float::refresh();
             progress(h, (wp.0 == 1).then_some(true));
             refresh(h);
         }

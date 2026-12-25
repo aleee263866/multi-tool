@@ -150,17 +150,50 @@ impl Paint {
     /// Icona a tratto su griglia 24x24, larga `size` pixel.
     pub fn icon(&mut self, ic: &'static [P], x: i32, y: i32, size: f32, c: Color) {
         let key = (ic.as_ptr() as usize, (size * 16.0) as u32);
-        let (n, m) = self.icons.entry(key).or_insert_with(|| mask(ic, size / 24.0));
+        let (n, m) = self.icons.entry(key).or_insert_with(|| mask(ic, size / 24.0, 0.0));
         let (n, m) = (*n, std::mem::take(m));
         for j in 0..n {
             for i in 0..n { self.dot(x + i - 1, y + j - 1, c, m[(j * n + i) as usize] as u32); }
         }
         self.icons.insert(key, (n, m));
     }
+
+    /// Come `icon`, girata di `turn` giri. Si ricalcola ogni volta: è per ciò che ruota.
+    pub fn turned(&mut self, ic: &[P], x: i32, y: i32, size: f32, c: Color, turn: f32) {
+        let (n, m) = mask(ic, size / 24.0, turn * std::f32::consts::TAU);
+        for j in 0..n {
+            for i in 0..n { self.dot(x + i - 1, y + j - 1, c, m[(j * n + i) as usize] as u32); }
+        }
+    }
+
+    /// Ritaglia un riquadro tondo e gli mette un'ombra intorno: tutto il resto diventa trasparente.
+    /// Il risultato è per `UpdateLayeredWindow`: colori già moltiplicati per l'opacità.
+    pub fn cut_out(&mut self, [l, t, r, b]: [i32; 4], rad: f32, soft: f32, dark: f32) {
+        if self.bits.is_null() { return; }
+        // SAFETY: `target` promette w per h pixel
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
+        let (cx, cy) = ((l + r) as f32 / 2.0, (t + b) as f32 / 2.0);
+        let (hx, hy) = ((r - l) as f32 / 2.0 - rad, (b - t) as f32 / 2.0 - rad);
+        // Distanza dal bordo tondo: negativa dentro
+        let far = |x: f32, y: f32| { let (dx, dy) = ((x - cx).abs() - hx, (y - cy).abs() - hy); dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad };
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let p = &mut px[(y * self.w + x) as usize];
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = far(fx, fy);
+                if d <= -1.0 { *p |= 0xFF00_0000; continue; }
+                let inside = (0.5 - d).clamp(0.0, 1.0);
+                let s = (1.0 - far(fx, fy - soft * 0.25) / soft).clamp(0.0, 1.0);
+                let a = inside + (1.0 - inside) * s * s * dark;
+                let m = |i: u32| ((*p >> i & 255) as f32 * inside + 0.5) as u32;
+                *p = ((a * 255.0 + 0.5) as u32) << 24 | m(16) << 16 | m(8) << 8 | m(0);
+            }
+        }
+    }
 }
 
 /// Quanto un tratto spesso 1.9/24 copre ogni pixel. Un pixel di margine per lato.
-fn mask(ic: &[P], k: f32) -> (i32, Box<[u16]>) {
+fn mask(ic: &[P], k: f32, turn: f32) -> (i32, Box<[u16]>) {
     let mut seg: Vec<[f32; 4]> = vec![];
     let (mut cur, mut start) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
     for op in ic {
@@ -180,6 +213,11 @@ fn mask(ic: &[P], k: f32) -> (i32, Box<[u16]>) {
             }
             P::Z => { seg.push([cur.0, cur.1, start.0, start.1]); cur = start; }
         }
+    }
+    if turn != 0.0 {
+        let (sin, cos) = turn.sin_cos();
+        let go = |x: f32, y: f32| (12.0 + (x - 12.0) * cos - (y - 12.0) * sin, 12.0 + (x - 12.0) * sin + (y - 12.0) * cos);
+        for s in &mut seg { let (a, b) = (go(s[0], s[1]), go(s[2], s[3])); *s = [a.0, a.1, b.0, b.1]; }
     }
     let n = (24.0 * k).ceil() as i32 + 2;
     let half = 0.95 * k;
