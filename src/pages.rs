@@ -668,24 +668,28 @@ impl App {
 
     fn sidebar(&mut self, h: f32) {
         // In cima il logo, che è anche il pulsante della Home
-        const LOGO: R = R { x: 10.0, y: 10.0, w: SIDE - 20.0, h: 52.0 };
-        const TOP: f32 = 64.0;
-        const HEAD: f32 = 32.0;
-        const FOOT: f32 = 62.0;
+        const LOGO: R = R { x: 10.0, y: 10.0, w: SIDE - 20.0, h: 46.0 };
+        const FOOT: f32 = 44.0;
         let th = self.ui.th;
         self.ui.fill(r(0.0, 0.0, SIDE, h), th.side);
         let all = tools();
         let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on).copied().collect();
         let groups = (0..GROUPS.len()).filter(|&g| shown.iter().any(|t| t.group == g)).count();
-        // Con la finestra bassa le righe si stringono, così ci stanno sempre tutte
-        let step = ((h - TOP - FOOT - HEAD * groups as f32) / shown.len() as f32).clamp(26.0, 36.0);
-        let row = |y: f32| r(10.0, y, SIDE - 20.0, step - 1.0);
-        let mut y = TOP;
-        let mut slots = vec![];
+        // Ogni titolo sta vicino alle sue voci e lontano da quelle sopra. Righe, titoli e stacchi crescono insieme
+        // con la finestra, a pixel interi: mezzi pixel qua e là farebbero sembrare un gruppo più stretto di un altro
+        let (n, g, s) = (shown.len() as f32, groups as f32, self.ui.s);
+        let (tight, wide) = ((30.0, 20.0, 18.0), (34.0, 22.0, 24.0));
+        let need = |(row, title, gap): (f32, f32, f32)| n * row + g * (title + gap) + gap;
+        let k = ((h - LOGO.bottom() - FOOT - need(tight)) / (need(wide) - need(tight))).clamp(-1.0, 1.0);
+        let size = |a: f32, b: f32| ((a + (b - a) * k) * s).floor() / s;
+        let (step, title, gap) = (size(tight.0, wide.0), size(tight.1, wide.1), size(tight.2, wide.2));
+        let row = |y: f32| r(10.0, y, SIDE - 20.0, step - 2.0);
+        let mut y = LOGO.bottom();
+        let (mut slots, mut heads) = (vec![], vec![]);
         for (k, t) in shown.iter().enumerate() {
             if k == 0 || shown[k - 1].group != t.group {
-                self.ui.text(r(22.0, y + 11.0, SIDE - 32.0, 18.0), GROUPS[t.group], 12.0, 600, th.muted, Align::Left);
-                y += HEAD;
+                heads.push((GROUPS[t.group], r(22.0, y + gap, SIDE - 32.0, title - 2.0)));
+                y += gap + title;
             }
             slots.push((t.page, row(y)));
             y += step;
@@ -693,10 +697,20 @@ impl App {
         let held = self.carry(&slots, true);
         let mut places: Vec<(usize, R)> = vec![(HOME, LOGO)];
         for (n, a) in slots { places.push((n, self.glide(n, a, true))); }
-        self.ui.fill(r(22.0, h - 56.0, SIDE - 44.0, 1.0), th.line);
-        places.push((SETTINGS, r(10.0, h - 46.0, SIDE - 20.0, 35.0)));
-        // L'evidenziatore scorre fino alla voce scelta
+        places.push((SETTINGS, row(h - 10.0 - step)));
+        // Quello in mano si disegna per ultimo, sopra gli altri
+        places.sort_by_key(|p| held == Some(p.0));
         let sheet = self.ask.is_some() || self.drag.is_some();
+        // Prima gli sfondi del mouse: l'evidenziatore ci passa sopra, o la riga appena scelta lo coprirebbe
+        let mut under = vec![];
+        for &(n, a) in &places {
+            let i = id("nav", n);
+            let (over, _, click) = self.ui.hit(i, a);
+            let hv = self.ui.hover(i, over && !(self.page == n && !sheet) && held.is_none());
+            if hv > 0.01 && held != Some(n) { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
+            under.push((hv, click));
+        }
+        // L'evidenziatore scorre fino alla voce scelta
         if let Some(&(_, a)) = places.iter().find(|p| p.0 == self.page) {
             if held.is_some() { self.ui.set_anim(id("nav-qui", 0), a.y); }
             let y = self.ui.anim(id("nav-qui", 0), a.y, 190.0);
@@ -706,23 +720,19 @@ impl App {
             let v = self.ui.anim(id("nav-qui", 1), !sheet as u32 as f32, 150.0);
             if v > 0.01 { self.ui.round(r(a.x, y, a.w, a.h), 8.0, Some(mix(th.side, soft, v)), None); }
         }
+        for (t, a) in heads { self.ui.text(a, t, 12.0, 600, th.muted, Align::Left); }
         let fresh = self.news.lock().unwrap().next.is_some();
-        // Quello in mano si disegna per ultimo, sopra gli altri
-        places.sort_by_key(|p| held == Some(p.0));
-        for (n, a) in places {
+        for ((n, a), (hv, click)) in places.into_iter().zip(under) {
             let t = &all[n];
             let i = id("nav", n);
-            let (over, _, click) = self.ui.hit(i, a);
             let on = self.page == n && !sheet;
-            let mine = held == Some(n);
-            let hv = self.ui.hover(i, over && !on && held.is_none());
-            if mine { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
-            else if hv > 0.01 { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
+            if held == Some(n) { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
             let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
             if n == HOME {
-                self.ui.app_icon(a.x + 9.0, a.y + 10.0, 32.0, self.icon);
-                self.ui.text(r(a.x + 52.0, a.y + 6.0, a.w - 60.0, 22.0), "Multi-Tool", 16.0, 600, th.text, Align::Left);
-                self.ui.text(r(a.x + 52.0, a.y + 27.0, a.w - 60.0, 18.0), t.name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
+                // Logo e nome incolonnati con le icone e le scritte sotto
+                self.ui.app_icon(a.x + 6.0, a.y + 8.0, 30.0, self.icon);
+                self.ui.text(r(a.x + 42.0, a.y + 4.0, a.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
+                self.ui.text(r(a.x + 42.0, a.y + 24.0, a.w - 50.0, 17.0), t.name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
             } else {
                 self.ui.icon(t.icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.muted, th.acc_text, v));
                 self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), t.name, 14.0, 400, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), Align::Left);
