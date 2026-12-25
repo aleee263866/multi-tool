@@ -112,6 +112,10 @@ pub struct Ui {
     bmp: HBITMAP,
     pub px: (i32, i32),
     paint: Paint,
+    /// Nomi già accorciati: (testo, larghezza, corpo)
+    short: HashMap<(String, u32, u32), String>,
+    #[cfg(feature = "controllo")]
+    seen: Vec<(RECT, Option<String>, Option<RECT>)>,
     /// GDI ha scritto da poco: prima di toccare i pixel va aspettato
     gdi: bool,
     clip: Option<R>,
@@ -157,6 +161,20 @@ pub fn motion() -> bool {
     on.as_bool()
 }
 
+#[cfg(feature = "controllo")]
+fn say(t: &str) {
+    use std::io::Write;
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if SEEN.lock().unwrap().insert(t.to_string()) { if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(std::env::temp_dir().join("controllo.txt")) { let _ = writeln!(f, "{t}"); } }
+}
+
+/// Ingrandimento dello schermo: 1 al 100%.
+pub fn scale_of(h: HWND) -> f32 {
+    #[cfg(feature = "controllo")]
+    if let Some(s) = std::env::var("MT_SCALA").ok().and_then(|s| s.parse().ok()) { return s; }
+    unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f32 / 96.0 }
+}
+
 pub fn make_font(px: i32, weight: u32, mono: bool) -> HFONT {
     let mut lf = LOGFONTW { lfHeight: -px, lfWeight: if weight == 600 { 0 } else { weight as i32 }, lfQuality: FONT_QUALITY(6), // ClearType con spaziatura naturale
          lfCharSet: DEFAULT_CHARSET, ..Default::default() };
@@ -170,7 +188,7 @@ impl Ui {
     pub fn new(hwnd: HWND, s: f32, th: &'static Theme) -> Ui {
         let mut ui = Ui {
             hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
-            dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), gdi: false, clip: None, fonts: HashMap::new(),
+            dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
             anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, hold: false,
         };
@@ -213,6 +231,7 @@ impl Ui {
         self.dc = HDC::default();
         self.px = (0, 0);
         self.paint.forget();
+        self.short = HashMap::new();
         self.gdi = false;
         self.anims.clear();
         // Il carattere delle caselle di testo è in uso: quello resta
@@ -262,6 +281,8 @@ impl Ui {
 
     pub fn end(&mut self) {
         self.ready();
+        #[cfg(feature = "controllo")]
+        self.report();
         if self.input.release { self.active = 0; }
         for e in self.edits.values_mut() {
             if !e.seen && e.placed != RECT::default() {
@@ -316,6 +337,13 @@ impl Ui {
     }
 
     /// Da 0 a 1 da quando è iniziato `from`, dopo un'attesa.
+    /// Qualcosa che c'è o non c'è: sale da 0 a 1 quando compare, torna subito a 0 quando sparisce.
+    pub fn appear(&mut self, i: u32, on: bool, ms: f32) -> f32 {
+        if !on { self.anims.insert(i, 0.0); return 0.0; }
+        self.anims.entry(i).or_insert(0.0);
+        self.anim(i, 1.0, ms)
+    }
+
     pub fn since(&mut self, from: std::time::Instant, wait: f32, ms: f32) -> f32 {
         if !self.motion { return 1.0; }
         let t = (((self.now - from).as_secs_f32() * 1000.0 - wait) / ms).clamp(0.0, 1.0);
@@ -349,6 +377,8 @@ impl Ui {
     }
 
     pub fn round(&mut self, a: R, rad: f32, fill: Option<Color>, stroke: Option<(Color, f32)>) {
+        #[cfg(feature = "controllo")]
+        if fill.is_some() && self.dy == 0.0 { self.seen.push((self.px_rect(a), None, self.clip.map(|c| self.px_rect(c)))); }
         self.ready();
         let q = self.sides(a);
         let s = self.s;
@@ -367,6 +397,8 @@ impl Ui {
     }
 
     fn draw_text(&mut self, a: R, t: &str, size: f32, weight: u32, mono: bool, c: Color, flags: DRAW_TEXT_FORMAT) {
+        #[cfg(feature = "controllo")]
+        self.watch_text(a, t, size, weight, mono, flags);
         let f = self.font(size, weight, mono);
         let mut q = self.px_rect(a);
         let mut w: Vec<u16> = t.encode_utf16().collect();
@@ -380,6 +412,46 @@ impl Ui {
         }
     }
 
+    #[cfg(feature = "controllo")]
+    fn watch_text(&mut self, a: R, t: &str, size: f32, weight: u32, mono: bool, flags: DRAW_TEXT_FORMAT) {
+        if t.is_empty() { return; }
+        let f = self.font(size, weight, mono);
+        let q = self.px_rect(a);
+        let mut m = q;
+        let mut w: Vec<u16> = t.encode_utf16().collect();
+        let one = flags.0 & DT_SINGLELINE.0 != 0;
+        unsafe {
+            let old = SelectObject(self.dc, f.into());
+            DrawTextW(self.dc, &mut w, &mut m, (flags & !DT_END_ELLIPSIS & !DT_PATH_ELLIPSIS) | DT_NOPREFIX | DT_CALCRECT);
+            SelectObject(self.dc, old);
+        }
+        let (tw, th) = (m.right - m.left, m.bottom - m.top);
+        let cut = if one { tw > q.right - q.left } else { th > q.bottom - q.top || tw > q.right - q.left };
+        if cut && flags.0 & DT_PATH_ELLIPSIS.0 == 0 { say(&format!("TAGLIATA {}x{} in {}x{}: {t}", tw, th, q.right - q.left, q.bottom - q.top)); }
+        let tw = tw.min(q.right - q.left);
+        let l = if flags.0 & DT_CENTER.0 != 0 { (q.left + q.right - tw) / 2 } else if flags.0 & DT_RIGHT.0 != 0 { q.right - tw } else { q.left };
+        let y = if one { (q.top + q.bottom - th) / 2 } else { q.top };
+        self.seen.push((RECT { left: l, top: y + 3, right: l + tw, bottom: y + th - 3 }, Some(t.to_string()), self.clip.map(|c| self.px_rect(c))));
+    }
+
+    /// Scritte coperte da qualcosa disegnato dopo, o una sopra l'altra, o fuori dalla finestra.
+    #[cfg(feature = "controllo")]
+    fn report(&mut self) {
+        let v = std::mem::take(&mut self.seen);
+        if self.busy || self.hold { return; }
+        let hit = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+        for (i, (a, t, clip)) in v.iter().enumerate() {
+            let Some(t) = t else { continue };
+            // Le righe di un elenco che escono dal bordo sono normali
+            if clip.is_some_and(|c| a.top < c.top || a.bottom > c.bottom) { continue; }
+            if a.right > self.px.0 || a.bottom > self.px.1 || a.left < 0 || a.top < 0 { say(&format!("FUORI {},{},{},{} di {:?}: {t}", a.left, a.top, a.right, a.bottom, self.px)); }
+            for (b, u, c2) in &v[i + 1..] {
+                if clip.is_none() && c2.is_some_and(|c| !hit(a, &c)) { continue; }
+                if hit(a, b) { say(&format!("COPERTA {t} | da {}", u.as_deref().unwrap_or("un riquadro"))); }
+            }
+        }
+    }
+
     /// Una riga, centrata in verticale, con i puntini se non ci sta.
     pub fn text(&mut self, a: R, t: &str, size: f32, weight: u32, c: Color, al: Align) {
         let f = match al { Align::Left => DT_LEFT, Align::Center => DT_CENTER, Align::Right => DT_RIGHT };
@@ -390,8 +462,27 @@ impl Ui {
         self.draw_text(a, t, size, 400, true, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
+    /// Nomi di file e percorsi: se non ci stanno si accorciano in mezzo, perché inizio e fine sono le parti che contano.
     pub fn path_text(&mut self, a: R, t: &str, size: f32, c: Color) {
-        self.draw_text(a, t, size, 400, false, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
+        let t = self.shorten(t, a.w, size);
+        self.draw_text(a, &t, size, 400, false, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    fn shorten(&mut self, t: &str, w: f32, size: f32) -> String {
+        if t.len() < 12 || self.width(t, size, 400) <= w { return t.to_string(); }
+        let key = (t.to_string(), (w * 10.0) as u32, (size * 10.0) as u32);
+        if let Some(s) = self.short.get(&key) { return s.clone(); }
+        let c: Vec<char> = t.chars().collect();
+        let make = |n: usize| { let tail = n * 2 / 5; c[..n - tail].iter().collect::<String>().trim_end().to_string() + "…" + c[c.len() - tail..].iter().collect::<String>().trim_start() };
+        let (mut lo, mut hi) = (4usize, c.len());
+        while lo + 1 < hi {
+            let m = (lo + hi) / 2;
+            if self.width(&make(m), size, 400) <= w { lo = m; } else { hi = m; }
+        }
+        if self.short.len() > 400 { self.short.clear(); }
+        let s = make(lo);
+        self.short.insert(key, s.clone());
+        s
     }
 
     pub fn para(&mut self, a: R, t: &str, size: f32, c: Color) {
@@ -564,15 +655,18 @@ impl Ui {
 
     pub fn choice_width(&mut self, items: &[&str]) -> f32 { items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0).sum::<f32>() + 6.0 }
 
-    pub fn check(&mut self, i: u32, a: R, on: bool) -> bool {
+    pub fn check(&mut self, i: u32, a: R, on: bool) -> bool { self.check_some(i, a, a.x + (a.w - 18.0) / 2.0, on, on) }
+
+    /// Casella in `x` dentro la zona cliccabile `a`. `some` senza `all`: solo una parte è scelta, e si vede un trattino al posto della spunta.
+    pub fn check_some(&mut self, i: u32, a: R, x: f32, some: bool, all: bool) -> bool {
         let th = self.th;
         let (over, _, click) = self.hit(i, a);
-        let b = r(a.x + (a.w - 18.0) / 2.0, a.y + (a.h - 18.0) / 2.0, 18.0, 18.0);
-        if on {
-            self.round(b, 5.0, Some(th.acc), None);
-            self.icon(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, 0xFFFFFF);
-        } else {
-            self.round(b, 5.0, Some(th.card), Some((if over { th.text } else { th.muted }, 1.0)));
+        let b = r(x, a.y + (a.h - 18.0) / 2.0, 18.0, 18.0);
+        let k = self.anim(i ^ 0x66, some as u32 as f32, 110.0);
+        let edge = if over { th.text } else { th.muted };
+        self.round(b, 5.0, Some(mix(th.card, th.acc, k)), Some((mix(edge, th.acc, k), 1.0)));
+        if k > 0.4 {
+            if all { self.icon(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, mix(th.acc, 0xFFFFFF, k)); } else { self.round(r(b.x + 4.0, b.y + 8.0, 10.0, 2.0), 1.0, Some(0xFFFFFF), None); }
         }
         self.ring(i, b, 5.0);
         click

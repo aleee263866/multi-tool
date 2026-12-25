@@ -104,6 +104,11 @@ const YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/y
 const FFMPEG: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl-shared.zip";
 const DENO: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 
+/// Quanto occupano tutti i componenti scaricati.
+pub fn parts_size() -> u64 {
+    [tools_dir(), reader_dir()].iter().filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|d| d.flatten()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
 pub fn has_ffmpeg() -> bool {
     let d = tools_dir();
     d.join("ffmpeg.exe").exists() && d.join("ffprobe.exe").exists()
@@ -178,6 +183,45 @@ fn get_checked(job: &Job, url: &str, sums: &str, to: &Path, name: &str) -> Resul
     Err(last)
 }
 
+/// Lettore di testo: versioni fisse con la loro impronta, prese dall'archivio ufficiale dei pacchetti Python.
+const READER: [(&str, &str); 3] = [
+    ("https://files.pythonhosted.org/packages/95/6b/9867b4316ef83931a631470c9a79145a4f1206866085363b012b7bf58c75/rapidocr-3.10.1-py3-none-any.whl", "2ee479ab844a802aaffb22b8dd3ae05b5a5f73094578cfdd533c16bf8431a31d"),
+    ("https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl", "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40"),
+    ("https://files.pythonhosted.org/packages/98/33/be9ef68901200813fc174a06758b4ae48ca4eb58fa783280dd879d5fd048/msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl", "89f70d1a37bb64164cdb09d02dd82d6b1400e1310be2995b4ed5a9f23efe2222"),
+];
+pub fn reader_dir() -> PathBuf { tools_dir().join("lettore") }
+/// L'ultimo file messo a posto è la libreria: se c'è lei, c'è tutto.
+pub fn has_reader() -> bool { reader_dir().join("onnxruntime.dll").exists() }
+
+pub fn need_reader(job: &Job) -> Result<(), String> {
+    let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+    if has_reader() { return Ok(()); }
+    const NAME: &str = "il lettore di testo";
+    let d = reader_dir();
+    let keep = |n: &str| {
+        let f = n.rsplit('/').next()?;
+        Some(match f {
+            "PP-OCRv6_det_small.onnx" => "righe.onnx",
+            "PP-OCRv6_rec_small.onnx" => "lettere.onnx",
+            "onnxruntime.dll" | "msvcp140.dll" | "msvcp140_1.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => f,
+            _ => return None,
+        }.to_string())
+    };
+    // La libreria grande per ultima
+    for (n, i) in [0usize, 2, 1].into_iter().enumerate() {
+        let (url, sha) = READER[i];
+        let zip = d.join(format!("pezzo{n}.zip"));
+        http_get(job, url, &zip, &format!("{NAME}, pezzo {} di 3", n + 1), FIRST)?;
+        job.set(-1.0, "Controllo e sistemo il lettore...");
+        let r = if win::sha256(&zip).is_ok_and(|h| h == sha) { unzip(job, &zip, &d, NAME, keep) } else { Err("Il lettore scaricato non è quello originale: l'ho cancellato. Riprova più tardi.".into()) };
+        let _ = std::fs::remove_file(&zip);
+        // A metà non serve a niente: la prossima volta si riparte puliti
+        if r.is_err() { let _ = std::fs::remove_dir_all(&d); }
+        r?;
+    }
+    Ok(())
+}
+
 static INSTALLING: Mutex<()> = Mutex::new(());
 
 pub fn need_ffmpeg(job: &Job) -> Result<(), String> {
@@ -204,27 +248,32 @@ fn install_zip(job: &Job, url: &str, sums: &str, name: &str, keep: impl Fn(&str)
     let zip = d.join(format!("{name}.zip"));
     get_checked(job, url, sums, &zip, name)?;
     job.set(-1.0, format!("Sistemo {name}..."));
-    let r = (|| -> Result<(), String> {
-        let bad = |_| format!("Il pacchetto di {name} non è leggibile. Riprova.");
-        let mut a = zip::ZipArchive::new(File::open(&zip).map_err(|e| e.to_string())?).map_err(|e| bad(e.to_string()))?;
-        let mut ready = vec![];
-        for i in 0..a.len() {
-            job.check()?;
-            let mut f = a.by_index(i).map_err(|e| bad(e.to_string()))?;
-            let Some(out) = f.name().ok().and_then(|n| keep(&n)) else { continue };
-            let part = d.join(format!("{out}.part"));
-            let mut o = File::create(&part).map_err(disk_error)?;
-            std::io::copy(&mut f, &mut o).map_err(disk_error)?;
-            ready.push((part, d.join(out)));
-        }
-        if ready.is_empty() { return Err(bad(String::new())); }
-        // Gli .exe per ultimi: se ci sono loro, c'è tutto
-        ready.sort_by_key(|(_, p)| win::ext(p) == "exe");
-        for (a, b) in ready { std::fs::rename(a, b).map_err(disk_error)?; }
-        Ok(())
-    })();
+    let r = unzip(job, &zip, &d, name, keep);
     let _ = std::fs::remove_file(&zip);
     r
+}
+
+/// Tira fuori dal pacchetto solo i file che `keep` riconosce, col nome che lui dice.
+fn unzip(job: &Job, zip: &Path, d: &Path, name: &str, keep: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let bad = |_| format!("Il pacchetto di {name} non è leggibile. Riprova.");
+    let mut a = zip::ZipArchive::new(File::open(zip).map_err(|e| e.to_string())?).map_err(|e| bad(e.to_string()))?;
+    let mut ready = vec![];
+    for i in 0..a.len() {
+        job.check()?;
+        let mut f = a.by_index(i).map_err(|e| bad(e.to_string()))?;
+        let Some(out) = f.name().ok().and_then(|n| keep(&n)) else { continue };
+        // Alcuni pacchetti portano lo stesso file due volte
+        if ready.iter().any(|(_, p): &(PathBuf, PathBuf)| p.ends_with(&out)) { continue; }
+        let part = d.join(format!("{out}.part"));
+        let mut o = File::create(&part).map_err(disk_error)?;
+        std::io::copy(&mut f, &mut o).map_err(disk_error)?;
+        ready.push((part, d.join(out)));
+    }
+    if ready.is_empty() { return Err(bad(String::new())); }
+    // Gli .exe per ultimi: se ci sono loro, c'è tutto
+    ready.sort_by_key(|(_, p)| win::ext(p) == "exe");
+    for (a, b) in ready { std::fs::rename(a, b).map_err(disk_error)?; }
+    Ok(())
 }
 
 fn disk_error(e: std::io::Error) -> String { format!("Non riesco a scrivere sul disco: {e}") }

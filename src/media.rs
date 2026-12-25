@@ -62,7 +62,7 @@ pub fn ffmpeg(job: &Job, args: &[String], secs: f64, from: f32, to: f32, label: 
         if let Some(us) = l.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
             if secs > 0.0 {
                 let p = (us / 1e6 / secs).clamp(0.0, 1.0) as f32;
-                job.set(from + (to - from) * p, format!("{label} {:.0}%", p * 100.0));
+                job.set(from + (to - from) * p, format!("{label}, {:.0}%", p * 100.0));
             }
         }
     })?;
@@ -81,7 +81,7 @@ fn each(job: &Job, files: Vec<PathBuf>, verb: &str, mut f: impl FnMut(&Path, f32
     let (mut before, mut after) = (0u64, 0u64);
     for (i, p) in files.iter().enumerate() {
         job.check()?;
-        let label = if n > 1 { format!("{verb} {} di {n}:", i + 1) } else { format!("{verb}:") };
+        let label = if n > 1 { format!("{verb} {} di {n}", i + 1) } else { verb.to_string() };
         match f(p, i as f32 / n as f32, (i + 1) as f32 / n as f32, &label) {
             Ok(Done::File(o)) => {
                 before += size(p);
@@ -110,6 +110,12 @@ fn each(job: &Job, files: Vec<PathBuf>, verb: &str, mut f: impl FnMut(&Path, f32
 
 pub struct Temp(pub PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+
+/// Un'immagine che Windows non sa aprire, rifatta come PNG.
+pub fn as_png(job: &Job, src: &Path) -> Result<Temp, String> {
+    need_ffmpeg(job)?;
+    flatten(job, src, 0.0, 1.0, "Apro la foto")?.ok_or_else(|| "Non riesco ad aprire questa immagine.".into())
+}
 
 /// Le foto HEIC degli iPhone sono fatte a tessere e ffmpeg non le filtra direttamente: prima si ricompongono.
 fn flatten(job: &Job, src: &Path, a: f32, b: f32, label: &str) -> Result<Option<Temp>, String> {
@@ -146,6 +152,19 @@ pub fn for_pdf(job: &Job, files: &[PathBuf]) -> Result<Vec<Temp>, String> {
 }
 
 enum Done { File(PathBuf), Skip(String) }
+
+thread_local!(static SIZES: std::cell::RefCell<std::collections::HashMap<PathBuf, u64>> = Default::default());
+/// Peso di un file da mostrare in un elenco: chiesto al disco una volta sola, non a ogni fotogramma.
+pub fn shown_size(p: &Path) -> u64 {
+    SIZES.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(z) = s.get(p) { return *z; }
+        let z = size(p);
+        s.insert(p.into(), z);
+        z
+    })
+}
+pub fn forget_sizes() { SIZES.with(|s| s.borrow_mut().clear()); }
 
 pub fn size(p: &Path) -> u64 { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
 
@@ -278,13 +297,13 @@ fn video(job: &Job, src: &Path, mb: u32, a: f32, b: f32, label: &str) -> Result<
         let mid = a + (b - a) * 0.4;
         let mut one = base("1");
         one.extend(args(&["-an", "-f", "null", "NUL"]));
-        result = ffmpeg(job, &one, info.seconds, a, mid, &format!("{label} analizzo"));
+        result = ffmpeg(job, &one, info.seconds, a, mid, &format!("{label}, prima passata"));
         if result.is_err() { break; }
         let mut two = base("2");
         if info.audio { two.extend(args(&["-c:a", "aac", "-ac", "2", "-b:a", &format!("{audio:.0}k")])); }
         two.extend(args(&["-movflags", "+faststart"]));
         two.push(out.display().to_string());
-        result = ffmpeg(job, &two, info.seconds, mid, b, &format!("{label} scrivo"));
+        result = ffmpeg(job, &two, info.seconds, mid, b, &format!("{label}, seconda passata"));
         if result.is_err() || size(&out) <= limit { break; }
         factor *= limit as f64 / size(&out) as f64 * 0.97;
     }

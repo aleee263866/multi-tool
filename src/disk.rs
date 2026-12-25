@@ -143,7 +143,7 @@ pub fn drives() -> Vec<Drive> {
 
 pub struct Trash { pub name: String, pub from: String, pub size: u64, pub days: u64 }
 /// Un gruppo di file temporanei con la stessa origine.
-pub struct Group { pub who: String, pub what: String, pub files: Vec<(PathBuf, u64, u64)>, pub size: u64, pub days: u64, pub on: bool }
+pub struct Group { pub who: String, pub what: String, pub files: Vec<(PathBuf, u64, u64)>, pub size: u64, pub days: u64, pub on: bool, /** Non so di chi sia: parte senza spunta */ pub unsure: bool }
 #[derive(Default)]
 pub struct Quick { pub bin: u64, pub bin_items: u64, pub trash: Vec<Trash>, pub temp: Vec<Group> }
 pub type QuickShared = Arc<Mutex<Option<Quick>>>;
@@ -204,7 +204,7 @@ fn temp() -> Vec<Group> {
                 x => (format!("File .{x}"), if x == "log" { "Diari tecnici dei programmi".into() } else { if on { "Sparsi nella cartella dei temporanei" } else { "Potrebbero essere tuoi: dai un'occhiata" }.to_string() }),
             },
         };
-        let g = match v.iter().position(|g| g.who == who) { Some(i) => &mut v[i], None => { v.push(Group { who, what, files: vec![], size: 0, days: u64::MAX, on }); v.last_mut().unwrap() } };
+        let g = match v.iter().position(|g| g.who == who) { Some(i) => &mut v[i], None => { v.push(Group { who, what, files: vec![], size: 0, days: u64::MAX, on, unsure: !on }); v.last_mut().unwrap() } };
         for x in f { g.size += x.1; g.days = g.days.min(x.2); g.files.push(x); }
     }
     for g in v.iter_mut() { g.files.sort_unstable_by(|a, b| b.1.cmp(&a.1)); }

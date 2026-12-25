@@ -14,6 +14,8 @@ use windows::Win32::System::Threading::*;
 
 /// Si cambia solo compilando, per le prove.
 const BASE: &str = match option_env!("MULTITOOL_RELEASES") { Some(b) => b, None => "https://github.com/aleee263866/multi-tool/releases" };
+/// Versione compilata apposta per provare l'aggiornamento con un server finto
+pub const TRIAL: bool = option_env!("MULTITOOL_RELEASES").is_some();
 pub const MINE: &str = env!("CARGO_PKG_VERSION");
 /// Primo argomento della versione nuova appena installata
 pub const ARG: &str = "--aggiornato";
@@ -175,4 +177,32 @@ pub fn tidy(wait: bool) {
             std::thread::sleep(Duration::from_millis(500));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert_eq!(number("v1.4.0"), Some([1, 4, 0]));
+        assert_eq!(number("2.0"), Some([2, 0, 0]));
+        for bad in ["", "1", "1.x.0", "1.2.3.4", "<html>"] { assert_eq!(number(bad), None, "{bad}"); }
+        assert!(newer("99.0.0"));
+        assert!(!newer(MINE) && !newer("0.9.9") && !newer(""));
+        // Il dieci viene dopo il nove
+        assert!(number("1.10.0") > number("1.9.9"));
+    }
+
+    #[test]
+    fn release_file() {
+        let sha = "A".repeat(64);
+        let r = parse(&format!("\u{feff}v1.5.0\r\n{sha}\r\n2500000\r\nPrima riga\r\n\r\nSeconda\r\n")).unwrap();
+        assert_eq!((r.version.as_str(), r.size, r.notes.as_str()), ("1.5.0", 2_500_000, "Prima riga\nSeconda"));
+        assert_eq!(r.sha, "a".repeat(64));
+        // Una pagina d'errore o un file monco non devono passare per un aggiornamento
+        assert!(parse("<!DOCTYPE html>").is_none());
+        assert!(parse("1.5.0\nabc\n10").is_none());
+        assert!(parse(&format!("1.5.0\n{sha}")).is_none());
+    }
 }

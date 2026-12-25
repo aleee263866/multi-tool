@@ -50,7 +50,7 @@ fn tools() -> [Tool; PAGES] {
         t("Comprimi", ic::SHRINK, "Comprimi", "Video sotto un peso preciso, immagini più leggere."),
         t("PDF", ic::FILE_STACK, "PDF", "Resta tutto sul tuo PC."),
         t("Colore", ic::PIPETTE, "Prendi un colore", "Clicca un punto dello schermo e il codice è già copiato."),
-        t("Testo da schermo", ic::SCAN_TEXT, "Testo da schermo", "Seleziona un'area: il testo finisce negli appunti."),
+        t("Testo da schermo", ic::SCAN_TEXT, "Testo da schermo", "Dallo schermo o da una foto: il testo finisce negli appunti."),
         t("In primo piano", ic::PIN, "Sempre in primo piano", "Tieni una finestra sopra tutte le altre."),
         t("Codice QR", ic::QR_CODE, "Codice QR", "Creane uno da un link, un testo o il Wi-Fi, oppure leggilo dallo schermo."),
         t("File bloccati", ic::LOCK_KEYHOLE, "Chi blocca il file?", "Quando Windows dice che un file o una cartella è \"in uso\"."),
@@ -65,7 +65,7 @@ fn tools() -> [Tool; PAGES] {
 #[derive(Clone)]
 pub enum Cmd {
     AddFiles, PickYtFolder, PasteUrl, Youtube(String), Convert, Compress(String), Pdf(String), Reveal(PathBuf), CopyFiles(Vec<PathBuf>), OpenFolder(PathBuf),
-    PickColor, Copy(String), Ocr, Pin(isize, bool), QrCopy(String), QrSave(String), QrRead, OpenUrl(String),
+    PickColor, Copy(String), Ocr, OcrFile, Pin(isize, bool), QrCopy(String), QrSave(String), QrRead, OpenUrl(String),
     PickLockFile, PickLockFolder, CloseHolder(lock::Holder), LockAgain,
     PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), RemoveComponents, Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
@@ -233,6 +233,12 @@ fn parse_color(t: &str) -> Option<Color> {
     match n[..] { [r, g, b] if r < 256 && g < 256 && b < 256 => Some(r << 16 | g << 8 | b), _ => None }
 }
 
+/// Dati di un programma installato: cancellarli può rompere qualcosa.
+fn serves(p: &std::path::Path) -> bool {
+    let d = p.parent().map(|d| d.display().to_string().to_lowercase()).unwrap_or_default();
+    d.contains("\\appdata\\") && !d.contains("\\temp")
+}
+
 /// Posizione dell'azione numero n, su due colonne.
 fn tile_at(c: R, n: usize) -> R {
     let w = (c.w - 12.0) / 2.0;
@@ -291,7 +297,9 @@ impl App {
             CONVERT | COMPRESS | PDF => { let s = self.slot(); all.iter().all(|p| self.fits(s, p, None)) }
             PHONE => true,
             CUT => all.len() == 1 && matches!(media::kind(&all[0]), Some(Kind::Video | Kind::Audio)),
+            OCR => all.len() == 1 && media::kind(&all[0]) == Some(Kind::Image) && !self.jobs[OCR].running(),
             LOCK => v.len() == 1,
+            DISK => v.len() == 1 && v[0].is_dir() && !self.jobs[DISK].running(),
             _ => false,
         }
     }
@@ -302,7 +310,7 @@ impl App {
             let Load::Files(v) = l else { return };
             match self.page {
                 PHONE => self.share(expand(v)),
-                CUT | LOCK => { self.ask = Some(Load::Files(v)); self.cmds.push(Cmd::Do(self.page, 0)); }
+                CUT | LOCK | OCR | DISK => { self.ask = Some(Load::Files(v)); self.cmds.push(Cmd::Do(self.page, 0)); }
                 _ => { let s = self.slot(); self.add(s, v); }
             }
             return;
@@ -344,6 +352,7 @@ impl App {
             v.push(("Converti", "Altro formato o altra misura", ic::ARROW_LEFT_RIGHT, CONVERT, 0));
             v.push(("Comprimi", "Stessa foto, meno peso", ic::SHRINK, COMPRESS, 0));
             v.push(("Metti in un PDF", "Una pagina per immagine", ic::FILE_STACK, PDF, 3));
+            if one { v.push(("Leggi il testo", "Da una foto o uno screenshot", ic::SCAN_TEXT, OCR, 0)); }
         } else if all(Kind::Video) {
             if one { v.push(("Taglia", "Tieni solo un pezzo", ic::SCISSORS, CUT, 0)); }
             v.push(("Comprimi", "Sotto il peso che decidi tu", ic::SHRINK, COMPRESS, 0));
@@ -368,7 +377,7 @@ impl App {
             Load::Link(u) => u.clone(),
             Load::Files(v) => match v.as_slice() { [p] => win::file_name(p), v => format!("{} elementi: {}", v.len(), v.iter().take(3).map(|p| win::file_name(p)).collect::<Vec<_>>().join(", ")) },
         };
-        self.ui.text(r(c.x, 57.0, c.w, 22.0), &what, 14.0, 400, th.muted, Align::Left);
+        self.ui.path_text(r(c.x, 57.0, c.w, 22.0), &what, 14.0, th.muted);
         let v = Self::choices(&l);
         let m = self.ui.mouse_at();
         let start = self.shown.1;
@@ -389,6 +398,8 @@ impl App {
             let t = if !here { "Lascia qui e scegli con calma".to_string() } else { match self.page {
                 LOCK => "Lascia qui per vedere chi lo blocca".into(),
                 CUT => "Lascia qui per tagliarlo".into(),
+                OCR => "Lascia qui per leggere il testo".into(),
+                DISK => "Lascia qui per vedere cosa occupa spazio".into(),
                 PHONE => "Lascia qui per mandarlo al telefono".into(),
                 p => format!("Lascia qui per aggiungere a {}", tools()[p].name),
             } };
@@ -420,7 +431,8 @@ impl App {
             // Da JPG a JPG non serve a nessuno: propone il primo formato diverso
             let (f, k) = self.formats();
             let same = |n: &str| self.files[slot].v.iter().all(|p| win::ext(p).replace("jpeg", "jpg") == n.to_lowercase());
-            if same(f[self.fmt[k]]) { if let Some(i) = f.iter().position(|n| !same(n)) { self.fmt[k] = i; } }
+            if same(f[self.fmt[k]]) { let other = if k == 1 { f.iter().position(|n| *n == "MP3") } else { None };
+                if let Some(i) = other.or_else(|| f.iter().position(|n| !same(n))) { self.fmt[k] = i; } }
         }
     }
 
@@ -709,8 +721,8 @@ impl App {
             let k = match media::kind(p) { Some(Kind::Image) => ic::IMAGE, Some(Kind::Video) => ic::FILM, Some(Kind::Audio) => ic::MUSIC, None => ic::FILE };
             ui.icon(k, q.x + 10.0, q.y + 10.0, 18.0, ui.th.muted);
             let c = if order && !busy { 184.0 } else { 122.0 };
-            ui.text(r(q.x + 38.0, q.y, q.w - 38.0 - c, q.h), &win::file_name(p), 14.0, 400, ui.th.text, Align::Left);
-            ui.text(r(q.right() - c, q.y, 76.0, q.h), &win::size(media::size(p)), 13.0, 400, ui.th.muted, Align::Right);
+            ui.path_text(r(q.x + 38.0, q.y, q.w - 38.0 - c, q.h), &win::file_name(p), 14.0, ui.th.text);
+            ui.text(r(q.right() - c, q.y, 76.0, q.h), &win::size(media::shown_size(p)), 13.0, 400, ui.th.muted, Align::Right);
             if !busy {
                 let mut x = q.right() - 36.0;
                 if ui.icon_button(id("rm", i), r(x, q.y + 4.0, 30.0, 30.0), ic::X, true) { remove = Some(i); }
@@ -721,6 +733,8 @@ impl App {
                     if ui.icon_button(id("up", i), r(x, q.y + 4.0, 30.0, 30.0), ic::ARROW_UP, i > 0) { swap = Some((i, i - 1)); }
                 }
             }
+            let e = ui.appear(id(&p.to_string_lossy(), page + 1), true, 200.0);
+            ui.veil(q, ui.th.card, 1.0 - e);
         });
         if let Some(i) = remove { self.files[page].v.remove(i); self.files[page].note.clear(); }
         if let Some((i, j)) = swap { self.files[page].v.swap(i, j); }
@@ -797,7 +811,7 @@ impl App {
             let t = if self.pw_mode == 0 { "Segnatela: se la perdi non si recupera." } else { "Serve quella giusta: non la indovino." };
             self.ui.text(r(x + 224.0, y - 50.0, b.right() - x - 224.0, 36.0), t, 13.0, 400, th.muted, Align::Left);
         } else {
-            let t = ["Si uniscono nell'ordine dell'elenco, dall'alto in basso.", "", "Riduce le immagini a circa 150 dpi. Il testo resta com'è.", "Una pagina A4 per immagine, nell'ordine dell'elenco."][m];
+            let t = [if n == 1 { "Aggiungine almeno un altro, poi si uniscono nell'ordine dell'elenco." } else { "Si uniscono nell'ordine dell'elenco, dall'alto in basso." }, "", "Riduce le immagini a circa 150 dpi. Il testo resta com'è.", "Una pagina A4 per immagine, nell'ordine dell'elenco."][m];
             self.ui.text(r(b.x, y - 38.0, b.w, 24.0), t, 13.0, 400, th.muted, Align::Left);
         }
         let (label, icon, on) = match m { 0 => ("Unisci", ic::FILE_STACK, n > 1), 1 => ("Dividi", ic::FILE_STACK, n == 1), 2 => ("Alleggerisci", ic::SHRINK, n > 0), 3 => ("Crea il PDF", ic::FILE_STACK, n > 0),
@@ -823,7 +837,10 @@ impl App {
         };
         let a = r(b.x, b.y + 66.0, b.w, 152.0);
         self.ui.card(a);
-        self.ui.round(r(a.x + 16.0, a.y + 16.0, 120.0, 120.0), 8.0, Some(c), Some((th.line, 1.0)));
+        // Il campione sfuma da un colore all'altro
+        let part = |ui: &mut Ui, n: usize, v: u32| ui.anim(id("tinta", n), v as f32, 140.0).round().clamp(0.0, 255.0) as u32;
+        let soft = part(&mut self.ui, 0, c >> 16) << 16 | part(&mut self.ui, 1, c >> 8 & 255) << 8 | part(&mut self.ui, 2, c & 255);
+        self.ui.round(r(a.x + 16.0, a.y + 16.0, 120.0, 120.0), 8.0, Some(soft), Some((th.line, 1.0)));
         let (rr, g, bb) = (c >> 16, c >> 8 & 255, c & 255);
         let (hh, ss, l) = hsl(c);
         for (n, (k, v)) in [("HEX", format!("#{c:06X}")), ("RGB", format!("rgb({rr}, {g}, {bb})")), ("HSL", format!("hsl({hh}, {ss}%, {l}%)"))].into_iter().enumerate() {
@@ -868,11 +885,16 @@ impl App {
     fn ocr(&mut self, b: R) {
         let th = self.ui.th;
         let st = self.jobs[OCR].state();
-        if self.ui.primary(id("ocr", 0), r(b.x, b.y, 190.0, 42.0), "Seleziona l'area", Some(ic::SCAN_TEXT), !st.running) { self.cmds.push(Cmd::Ocr); }
-        let k = self.key(keys::TEXT);
-        self.ui.text(r(b.x + 206.0, b.y, b.w - 206.0, 42.0), &k, 13.0, 400, th.muted, Align::Left);
-        let t = if st.text.is_empty() { "Funziona con slide, video, errori e tutto quello che non si lascia copiare." } else { &st.text };
-        self.ui.para(r(b.x, b.y + 58.0, b.w, 40.0), t, 14.0, if st.error { th.err } else { th.muted });
+        if st.running { self.action(r(b.x, b.y + 2.0, b.w, 60.0), "", ic::SEARCH, false); } else {
+            if self.ui.primary(id("ocr", 0), r(b.x, b.y, 180.0, 42.0), "Seleziona l'area", Some(ic::SCAN_TEXT), true) { self.cmds.push(Cmd::Ocr); }
+            let (c, x) = self.btn(id("ocr-file", 0), b.x + 190.0, b.y, 42.0, "Apri un'immagine", Some(ic::FOLDER_OPEN));
+            if c { self.cmds.push(Cmd::OcrFile); }
+            let k = self.key(keys::TEXT);
+            self.ui.text(r(x + 16.0, b.y, b.right() - x - 16.0, 42.0), k.split(", ").next().unwrap_or(""), 13.0, 400, th.muted, Align::Left);
+            // Appena letto, prima di finire nella casella, qui passa il testo intero: non va mostrato
+            let t = if st.text.is_empty() || (!st.error && !st.text.starts_with("Copiato") && st.text != job::CANCELLED) { "Funziona con slide, foto, video, errori e tutto quello che non si lascia copiare. Puoi anche trascinare qui un'immagine." } else { &st.text };
+            self.ui.para(r(b.x, b.y + 54.0, b.w, 42.0), t, 14.0, if st.error { th.err } else { th.muted });
+        }
         let on = self.cfg.join_lines;
         if self.ui.switch(id("join", 0), b.x, b.y + 104.0, on) { self.cfg.join_lines = !on; self.cmds.push(Cmd::SaveConfig); }
         self.ui.text(r(b.x + 54.0, b.y + 98.0, b.w - 54.0, 36.0), "Unisci le righe in un testo continuo", 14.0, 400, th.text, Align::Left);
@@ -935,11 +957,14 @@ impl App {
             qr::wifi(&n, &p)
         };
         let q = r(b.right() - 246.0, b.y + 54.0, 246.0, 246.0);
-        match qr::make(&text) {
+        let code = qr::make(&text);
+        let e = self.ui.appear(id("qr-on", 0), code.is_some(), 200.0);
+        match code {
             Some(code) => {
                 self.ui.qr(q, code.size() as usize, |x, y| code.get_module(x as i32, y as i32));
                 if self.ui.button(id("qr-cp", 0), r(q.x, q.bottom() + 12.0, 118.0, 40.0), "Copia", Some(ic::COPY)) { self.cmds.push(Cmd::QrCopy(text.clone())); }
                 if self.ui.button(id("qr-sv", 0), r(q.x + 128.0, q.bottom() + 12.0, 118.0, 40.0), "Salva", Some(ic::SAVE)) { self.cmds.push(Cmd::QrSave(text)); }
+                self.ui.veil(r(q.x - 2.0, q.y - 2.0, q.w + 4.0, q.h + 56.0), th.bg, 1.0 - e);
             }
             None => {
                 self.ui.card(q);
@@ -982,6 +1007,8 @@ impl App {
                 let c = if x.force { ui.primary(id("cl", i), z, "Forza chiusura", None, true) } else { ui.button(id("cl", i), r(z.right() - 90.0, z.y, 90.0, z.h), "Chiudi", None) };
                 if c { close = Some(x.clone()); }
             }
+            let e = ui.appear(id("chi", x.pid as usize), true, 220.0);
+            ui.veil(q, ui.th.card, 1.0 - e);
         });
         if let Some(x) = close { self.cmds.push(Cmd::CloseHolder(x)); }
     }
@@ -1000,11 +1027,20 @@ impl App {
         self.ui.choice("dv", b.x, b.y, &["File più grandi", "Cartelle"], &mut self.disk_view);
         if self.ui.button(id("scan", 2), r(b.right() - 130.0, b.y, 130.0, 36.0), "Torna indietro", None) { self.cmds.push(Cmd::DiskBack); }
         let foot = if self.disk_view == 0 { 58.0 } else { 0.0 };
-        let top = if self.disk_view == 0 { 78.0 } else { 84.0 };
+        let top = if self.disk_view == 0 { 108.0 } else { 84.0 };
         let a = r(b.x, b.y + top, b.w, b.h - top - foot);
         let line = r(b.x, b.y + 42.0, b.w, 28.0);
         if self.disk_view == 0 {
-            self.ui.text(line, &format!("{} occupati in {}. File di Windows e dei programmi non compaiono: non vanno toccati.", win::size(s.total), s.root.display()), 13.0, 400, th.muted, Align::Left);
+            self.ui.text(line, &format!("{} occupati in {}. I file di Windows e dei programmi non li elenco.", win::size(s.total), s.root.display()), 13.0, 400, th.muted, Align::Left);
+            // Quelli che servono a un programma si scelgono solo uno per uno
+            let free = s.files.iter().filter(|f| !serves(&f.1));
+            let (total, on) = free.fold((0, 0), |n, f| (n.0 + 1, n.1 + self.picked.contains(&f.1) as usize));
+            let left = s.files.len() - total;
+            let note = if left > 0 { format!("tranne {left} che servono a un programma") } else { String::new() };
+            if self.all_row(b.x, b.y + 72.0, b.w, on, total, &note) {
+                self.sure = false;
+                if on == total { self.picked.retain(|p| serves(p)); } else { for f in s.files.iter().filter(|f| !serves(&f.1)) { self.picked.insert(f.1.clone()); } }
+            }
             self.ui.card(a);
             let picked = &self.picked;
             let (mut toggle, mut show) = (None, None);
@@ -1013,11 +1049,10 @@ impl App {
                 let on = picked.contains(p);
                 if on { ui.round(q.inset(0.0, 1.0), 6.0, Some(ui.th.acc_soft), None); }
                 if ui.check(id("ck", i), r(q.x + 4.0, q.y + 5.0, 36.0, 36.0), on) { toggle = Some(p.clone()); }
-                ui.text(r(q.x + 46.0, q.y + 3.0, q.w - 182.0, 22.0), &win::file_name(p), 14.0, 400, ui.th.text, Align::Left);
+                ui.path_text(r(q.x + 46.0, q.y + 3.0, q.w - 182.0, 22.0), &win::file_name(p), 14.0, ui.th.text);
                 let d = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                let app = d.to_lowercase().contains("\\appdata\\") && !d.to_lowercase().contains("\\temp");
                 let mut x = q.x + 46.0;
-                if app {
+                if serves(p) {
                     // Cancellarli può rompere qualcosa: meglio dirlo
                     let t = "Serve a un programma";
                     let w = ui.width(t, 12.0, 600);
@@ -1028,13 +1063,15 @@ impl App {
                 ui.text(r(q.right() - 130.0, q.y, 82.0, q.h), &win::size(*z), 14.0, 600, ui.th.text, Align::Right);
                 if ui.icon_button(id("sh", i), r(q.right() - 40.0, q.y + 7.0, 32.0, 32.0), ic::FOLDER_OPEN, true) { show = Some(p.clone()); }
             });
-            if let Some(p) = toggle { if !self.picked.remove(&p) { self.picked.insert(p); } }
+            if let Some(p) = toggle { self.sure = false; if !self.picked.remove(&p) { self.picked.insert(p); } }
             if let Some(p) = show { self.cmds.push(Cmd::Reveal(p)); }
-            let (n, z) = s.files.iter().filter(|f| self.picked.contains(&f.1)).fold((0, 0), |a, f| (a.0 + 1, a.1 + f.0));
-            let t = if n == 0 { "Sposta nel Cestino".to_string() } else { format!("Sposta {n} nel Cestino, {}", win::size(z)) };
+            let (n, z) = s.files.iter().filter(|f| self.picked.contains(&f.1)).fold((0u64, 0), |a, f| (a.0 + 1, a.1 + f.0));
+            // Tanti file in un colpo solo: una conferma in più
+            let t = if n == 0 { "Sposta nel Cestino".to_string() } else if self.sure { format!("Sì, sposta {} file nel Cestino", disk::thousands(n)) } else { format!("Sposta {} nel Cestino, {}", disk::thousands(n), win::size(z)) };
             let w = self.ui.width(&t, 14.0, 600) + 64.0;
-            if self.ui.primary(id("trash", 0), r(b.x, b.bottom() - 42.0, w, 42.0), &t, Some(ic::TRASH_2), n > 0) { self.cmds.push(Cmd::Trash); }
-            self.ui.text(r(b.x + w + 14.0, b.bottom() - 42.0, b.w - w - 14.0, 42.0), "Lo spazio si libera quando svuoti il Cestino.", 13.0, 400, th.muted, Align::Left);
+            if self.ui.primary(id("trash", 0), r(b.x, b.bottom() - 42.0, w, 42.0), &t, Some(ic::TRASH_2), n > 0) { if n > 10 && !self.sure { self.sure = true; } else { self.sure = false; self.cmds.push(Cmd::Trash); } }
+            if self.sure { if self.btn(id("trash", 1), b.x + w + 10.0, b.bottom() - 42.0, 42.0, "No, aspetta", None).0 { self.sure = false; } }
+            else { self.ui.text(r(b.x + w + 14.0, b.bottom() - 42.0, b.w - w - 14.0, 42.0), "Lo spazio si libera quando svuoti il Cestino.", 13.0, 400, th.muted, Align::Left); }
         } else {
             let at = self.disk_at;
             if self.ui.icon_button(id("up-dir", 0), r(b.x - 4.0, line.y - 1.0, 30.0, 30.0), ic::ARROW_LEFT, at != 0) { self.disk_at = s.dirs[at as usize].parent; self.ui.scroll_top("dirs"); }
@@ -1081,7 +1118,7 @@ impl App {
         }
         let secs = d.secs;
         let name = d.file.as_deref().map(win::file_name).unwrap_or_default();
-        self.ui.text(r(b.x, b.y - 4.0, b.w - 300.0, 34.0), &format!("{name}, {}", cut::time(secs)), 14.0, 400, th.text, Align::Left);
+        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 300.0, 34.0), &format!("{name}, {}", cut::time(secs)), 14.0, th.text);
         if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 286.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
         let playing = play::on();
         if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, b.y - 4.0, 160.0, 34.0), if playing { "Ferma" } else if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" }, Some(if playing { ic::SQUARE } else { ic::PLAY })) { self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
@@ -1211,8 +1248,8 @@ impl App {
         let mut rm = None;
         if files.is_empty() { self.ui.text(a, "Trascina qui i file da mandare", 14.0, 400, th.muted, Align::Center); }
         self.ui.list("ph-files", a.inset(6.0, 6.0), files.len(), 36.0, |ui, i, q| {
-            ui.text(r(q.x + 10.0, q.y, q.w - 130.0, q.h), &win::file_name(&files[i]), 14.0, 400, ui.th.text, Align::Left);
-            ui.text(r(q.right() - 116.0, q.y, 76.0, q.h), &win::size(media::size(&files[i])), 13.0, 400, ui.th.muted, Align::Right);
+            ui.path_text(r(q.x + 10.0, q.y, q.w - 130.0, q.h), &win::file_name(&files[i]), 14.0, ui.th.text);
+            ui.text(r(q.right() - 116.0, q.y, 76.0, q.h), &win::size(media::shown_size(&files[i])), 13.0, 400, ui.th.muted, Align::Right);
             if ui.icon_button(id("ph-rm", i), r(q.right() - 34.0, q.y + 4.0, 28.0, 28.0), ic::X, true) { rm = Some(i); }
         });
         if let Some(i) = rm { match &srv { Some(s) => s.remove(i), None => { self.outbox.remove(i); } } }
@@ -1317,6 +1354,19 @@ impl App {
         if self.btn(id("bin", 1), x + 10.0, b.bottom() - 42.0, 42.0, "Recupera qualcosa", Some(ic::UNDO_2)).0 { self.cmds.push(Cmd::OpenBin); }
     }
 
+    /// Riga "Seleziona tutto" sopra un elenco con le spunte. true se va cambiato tutto.
+    fn all_row(&mut self, x: f32, y: f32, w: f32, on: usize, total: usize, note: &str) -> bool {
+        let th = self.ui.th;
+        let t = if total > 0 && on == total { "Deseleziona tutto" } else { "Seleziona tutto" };
+        let tw = self.ui.width(t, 14.0, 400).ceil();
+        let c = total > 0 && self.ui.check_some(id("tutto", 0), r(x + 10.0, y, 46.0 + tw, 34.0), x + 19.0, on > 0, on == total);
+        self.ui.text(r(x + 52.0, y, tw + 4.0, 34.0), t, 14.0, 400, if total > 0 { th.text } else { th.muted }, Align::Left);
+        let n = if on == 0 { String::new() } else { format!("{} su {}", disk::thousands(on as u64), disk::thousands(total as u64)) };
+        let n = [n.as_str(), note].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(", ");
+        self.ui.text(r(x + 68.0 + tw, y, w - 68.0 - tw, 34.0), &n, 13.0, 400, th.muted, Align::Left);
+        c
+    }
+
     fn temp_view(&mut self, b: R) {
         let th = self.ui.th;
         let q = self.quick.clone();
@@ -1330,7 +1380,7 @@ impl App {
             let mut show = None;
             self.ui.list("temp-file", a.inset(6.0, 6.0), g.files.len(), 46.0, |ui, i, z| {
                 let (p, size, days) = &g.files[i];
-                ui.text(r(z.x + 12.0, z.y + 3.0, z.w - 250.0, 22.0), &win::file_name(p), 14.0, 400, ui.th.text, Align::Left);
+                ui.path_text(r(z.x + 12.0, z.y + 3.0, z.w - 250.0, 22.0), &win::file_name(p), 14.0, ui.th.text);
                 ui.path_text(r(z.x + 12.0, z.y + 23.0, z.w - 250.0, 18.0), &p.parent().map(|d| d.display().to_string()).unwrap_or_default(), 12.0, ui.th.muted);
                 ui.text(r(z.right() - 236.0, z.y, 104.0, z.h), &disk::ago(*days), 13.0, 400, ui.th.muted, Align::Right);
                 ui.text(r(z.right() - 126.0, z.y, 80.0, z.h), &win::size(*size), 14.0, 400, ui.th.text, Align::Right);
@@ -1341,7 +1391,15 @@ impl App {
         }
         if self.back(b, "File temporanei") { self.disk_sub = 0; }
         self.ui.para(r(b.x, b.y + 36.0, b.w, 40.0), "Avanzi che i programmi creano mentre lavorano e poi dimenticano. Qui ci sono solo quelli fermi da almeno una settimana; se a un programma servono ancora, li ricrea.", 13.0, th.muted);
-        let a = r(b.x, b.y + 84.0, b.w, (q.temp.len() as f32 * 54.0 + 12.0).min(b.h - 84.0 - 58.0));
+        let on = q.temp.iter().filter(|g| g.on).count();
+        let left = q.temp.iter().filter(|g| g.unsure).count();
+        let note = if left > 0 && on == q.temp.len() { "compresi quelli che non so di chi siano: dagli un'occhiata".to_string() } else { String::new() };
+        if self.all_row(b.x, b.y + 80.0, b.w, on, q.temp.len(), &note) {
+            self.sure = false;
+            let v = on < q.temp.len();
+            for g in &mut q.temp { g.on = v; }
+        }
+        let a = r(b.x, b.y + 116.0, b.w, (q.temp.len() as f32 * 54.0 + 12.0).min(b.h - 116.0 - 58.0));
         self.ui.card(a);
         let (mut flip, mut open) = (None, None);
         self.ui.list("temp", a.inset(6.0, 6.0), q.temp.len(), 54.0, |ui, i, z| {
@@ -1410,9 +1468,12 @@ impl App {
         self.ui.text(r(x + 56.0, b.y + 192.0, b.right() - x - 56.0, 36.0), "QR e testi copiati non restano in Win+V", 13.0, 400, th.muted, Align::Left);
         row(&mut self.ui, b.y + 240.0, "Componenti");
         let st = self.jobs[SETTINGS].state();
-        let t = if st.running || st.error { st.text.clone() } else if self.parts_size == 0 { "Servono per video, audio e immagini. Si scaricano da soli.".to_string() } else { format!("{}, {}", if job::has_youtube() { "yt-dlp, ffmpeg e Deno" } else { "Per ora solo ffmpeg" }, win::size(self.parts_size)) };
+        let t = if st.running || st.error { st.text.clone() } else if self.parts_size == 0 { "Per video, foto e testo. Si scaricano da soli".to_string() } else {
+            let l: Vec<&str> = [(job::has_youtube(), "YouTube"), (job::has_ffmpeg(), "video e foto"), (job::has_reader(), "lettore di testo")].iter().filter(|x| x.0).map(|x| x.1).collect();
+            format!("{}: {}", l.join(", "), win::size(self.parts_size))
+        };
         self.ui.text(r(x, b.y + 240.0, b.right() - x - 132.0, 36.0), &t, 13.0, 400, th.muted, Align::Left);
-        let busy = [YOUTUBE, CONVERT, COMPRESS, PDF, CUT, SETTINGS].iter().any(|&i| self.jobs[i].running());
+        let busy = [YOUTUBE, CONVERT, COMPRESS, PDF, CUT, OCR, SETTINGS].iter().any(|&i| self.jobs[i].running());
         if self.parts_size > 0 && !busy && self.ui.button(id("rmparts", 0), r(b.right() - 92.0, b.y + 240.0, 92.0, 36.0), "Rimuovi", None) { self.cmds.push(Cmd::RemoveComponents); }
         if self.parts_size == 0 && !busy && self.ui.button(id("getparts", 0), r(b.right() - 116.0, b.y + 240.0, 116.0, 36.0), "Scarica ora", None) { self.cmds.push(Cmd::GetParts); }
         row(&mut self.ui, b.y + 288.0, "Aggiornamenti");

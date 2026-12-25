@@ -466,6 +466,9 @@ impl Drop for Proc {
 /// Avvia senza finestra nera e a priorità ridotta, così il PC resta usabile.
 pub fn spawn(cmd: &mut Command) -> std::io::Result<Proc> { launch(cmd.stdin(Stdio::null()).stdout(Stdio::piped()), 0x0000_4000) }
 
+/// Come `spawn`, ma con cui si può parlare: priorità normale, perché qualcuno sta aspettando la risposta.
+pub fn spawn_talking(cmd: &mut Command) -> std::io::Result<Proc> { launch(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()), 0) }
+
 fn launch(cmd: &mut Command, priority: u32) -> std::io::Result<Proc> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let child = cmd.creation_flags(CREATE_NO_WINDOW | priority).stderr(Stdio::piped()).spawn()?;

@@ -91,7 +91,7 @@ pub fn open(mode: Mode, done: fn(Picked)) {
             for d in [shot, buf, dim] { drop_canvas(d); }
             return done(Picked::Nothing);
         }
-        let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let s = crate::ui::scale_of(hwnd);
         SHOT.with(|o| *o.borrow_mut() = Some(Shot { mode, hwnd, shot, dim, buf, bits, w, h, s, at: POINT { x: c.x - x, y: c.y - y }, from: None, done }));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);

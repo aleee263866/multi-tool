@@ -19,6 +19,7 @@ mod phone;
 mod pin;
 mod play;
 mod qr;
+mod reader;
 mod ui;
 mod update;
 mod win;
@@ -37,7 +38,6 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -81,6 +81,7 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == play::ARG) { return play::serve(); }
+    if std::env::args_os().nth(1).is_some_and(|a| a == ocr::ARG) { std::process::exit(ocr::serve()); }
     // File passati da "Invia a" o trascinati sull'icona del programma
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
     // Appena aggiornato: si presenta come si era lasciato, aperto o nascosto
@@ -127,7 +128,7 @@ fn main() {
         RegisterClassExW(&wc);
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("MultiTool"), w!("Multi-Tool"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None) else { return };
         job::MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
-        let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let s = crate::ui::scale_of(hwnd);
         let cfg = Config::load();
         let th = theme(&cfg);
         let mut hotkeys = keys::defaults();
@@ -158,6 +159,7 @@ fn main() {
         }
 
         if fresh { SetTimer(Some(hwnd), T_BORN, 700, None); }
+        if update::TRIAL && std::env::var_os("MT_AGGIORNA").is_some() && !fresh { exec(hwnd, Cmd::Update); }
         run(hwnd);
         std::process::exit(0);
     }
@@ -429,6 +431,7 @@ fn forget() {
 fn go(h: HWND, page: usize) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
     if page != CUT { play::stop(); }
+    media::forget_sizes();
     with(|a| {
         if page == DISK && a.page != DISK { a.disk_sub = 0; }
         a.page = page;
@@ -436,7 +439,7 @@ fn go(h: HWND, page: usize) {
         a.sure = false;
         if page == DISK && a.scan.lock().unwrap().is_none() { a.drives = disk::drives(); disk::quick(a.quick.clone(), DISK); }
         if page == PIN { a.wins = pin::list(h); }
-        if page == SETTINGS { a.parts_size = std::fs::read_dir(job::tools_dir()).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0); }
+        if page == SETTINGS { a.parts_size = job::parts_size(); }
     });
     refresh(h);
 }
@@ -643,6 +646,7 @@ fn exec(h: HWND, c: Cmd) {
         }
         Cmd::PickColor => pick(h, Want::Color),
         Cmd::Ocr => pick(h, Want::Text),
+        Cmd::OcrFile => if let Some(p) = win::pick_files(h, "Immagini", &media::pattern(&[media::IMAGES]), false).pop() { read_text(ocr::From::File(p), true); },
         Cmd::QrRead => pick(h, Want::Qr),
         Cmd::OpenUrl(u) => win::open_url(&u),
         Cmd::Copy(_) | Cmd::CopyPrivate(_) => {
@@ -804,6 +808,7 @@ fn act(h: HWND, page: usize, mode: usize) {
         LOCK => { go(h, LOCK); if let Some(p) = list.into_iter().next() { check_lock(p); } }
         DISK => { go(h, DISK); if let Some(p) = list.into_iter().next() { exec(h, Cmd::ScanDisk(p)); } }
         CUT => { go(h, CUT); if let Some(p) = expand(list).into_iter().next() { open_cut(p); } }
+        OCR => { go(h, OCR); if let Some(p) = expand(list).into_iter().next() { read_text(ocr::From::File(p), true); } }
         PHONE => { go(h, PHONE); with(|a| a.share(expand(list))); exec(h, Cmd::PhoneOn); }
         _ => {
             if page == PDF { with(|a| a.pdf_mode = mode); }
@@ -897,18 +902,27 @@ fn picked(p: overlay::Picked) {
             }
             None => overlay::toast("Qui non vedo un codice QR. Selezionalo tutto, con un po' di bordo", None),
         },
-        overlay::Picked::Area(px, w, ht) => {
-            let join = with(|a| a.cfg.join_lines).unwrap_or(false);
-            start(OCR, move |_| {
-                let r = ocr::read(px.clone(), w, ht);
-                // Niente testo ma c'è un QR? Allora serviva quello
-                let t = match r { Ok(t) => t, Err(e) => qr::read(&px, w, ht).ok_or(e)? };
-                Ok((if join { joined(&t) } else { t }, vec![]))
-            });
-        }
+        overlay::Picked::Area(px, w, ht) => read_text(ocr::From::Screen(px, w, ht), vis),
         overlay::Picked::Nothing => {}
     }
     if vis { show(h); }
+}
+
+/// Legge il testo e lo mette negli appunti. `seen`: la finestra è aperta e mostra l'avanzamento.
+fn read_text(from: ocr::From, seen: bool) {
+    let join = with(|a| a.cfg.join_lines).unwrap_or(false);
+    if !seen && !job::has_reader() { overlay::toast("Solo la prima volta: scarico il lettore di testo, 46 MB", None); }
+    start(OCR, move |j| {
+        let (t, backup) = match (ocr::read(j, &from), &from) {
+            (Ok(t), _) => t,
+            (Err(e), _) if e == job::CANCELLED => return Err(e),
+            // Niente testo ma c'è un QR? Allora serviva quello
+            (Err(e), ocr::From::Screen(px, w, h)) => (qr::read(px, *w, *h).ok_or(e)?, false),
+            (Err(e), _) => return Err(e),
+        };
+        ocr::BACKUP.store(backup, Ordering::Relaxed);
+        Ok((if join { joined(&t) } else { t }, vec![]))
+    });
 }
 
 /// Toglie gli a capo di impaginazione e ricuce le parole spezzate col trattino.
@@ -937,7 +951,7 @@ fn ocr_done(h: HWND) {
     input(h, Input::default());
     set_text(ocr_edit(), &st.text);
     if let Some(o) = old { with(|a| a.page = o); }
-    j.done(format!("{msg}. Se vuoi, correggi qui sotto."));
+    j.done(if ocr::BACKUP.load(Ordering::Relaxed) { format!("{msg}. Ha letto il lettore di Windows, meno preciso: l'altro non si è scaricato.") } else { format!("{msg}. Se vuoi, correggi qui sotto.") });
 }
 
 unsafe fn tray_menu(h: HWND) {
@@ -1028,7 +1042,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_GETMINMAXINFO => {
-            let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
+            let s = crate::ui::scale_of(h);
             let i = &mut *(lp.0 as *mut MINMAXINFO);
             i.ptMinTrackSize = POINT { x: (900.0 * s) as i32, y: (640.0 * s) as i32 };
         }
