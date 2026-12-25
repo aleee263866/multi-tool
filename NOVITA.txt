@@ -1,5 +1,4 @@
-Barra laterale più ordinata, con gli strumenti divisi in gruppi.
-Gli strumenti si spostano trascinandoli, dalla barra o dalla Home.
-Si nascondono col tasto destro e si ritrovano con "Personalizza" nella Home.
-Taglia: via il lampo bianco nell'anteprima, e una X toglie il file dalla schermata senza cancellarlo dal PC.
-Impostazioni: puoi spegnere il controllo automatico degli aggiornamenti.
+Barra laterale: spazi regolari, un separatore sopra Impostazioni e l'evidenziazione che non sparisce più quando cambi strumento.
+Trascinare un file: tutta la pagina diventa un solo riquadro che ti dice cosa succede quando lo rilasci. In Taglia si apre subito, senza "Cosa ci faccio?".
+Finestra grande o a tutto schermo: testi, pulsanti e riquadri crescono insieme e stanno al centro.
+Taglia: l'anteprima funziona anche sul video intero, che prima dava errore, e parte prima perché il video viene aperto appena lo carichi.

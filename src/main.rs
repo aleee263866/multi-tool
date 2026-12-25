@@ -143,8 +143,8 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: icon((32.0 * s).round() as i32), carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], news: known, ready: None,
-            drag: None, shown: (u64::MAX, std::time::Instant::now()), area: ui::r(0.0, 0.0, 0.0, 0.0), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], news: known, ready: None,
+            drag: None, invite: pages::Invite::none(), shown: (u64::MAX, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -200,7 +200,7 @@ fn install(h: HWND) {
     unsafe {
         let seen = IsWindowVisible(h).as_bool();
         remember(h);
-        play::stop();
+        play::close();
         drag::close(h);
         let _ = ShowWindow(h, SW_HIDE);
         tray(h, NIM_DELETE);
@@ -394,7 +394,7 @@ fn offer_link(h: HWND) {
 fn hide(h: HWND) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
     remember(h);
-    play::stop();
+    play::close();
     unsafe { let _ = ShowWindow(h, SW_HIDE); }
     drag::close(h);
     AWAY.with(|t| t.set(Some(std::time::Instant::now())));
@@ -432,7 +432,7 @@ fn forget() {
 
 fn go(h: HWND, page: usize) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
-    if page != CUT { play::stop(); }
+    if page != CUT { play::close(); }
     media::forget_sizes();
     with(|a| {
         if page == DISK && a.page != DISK { a.disk_sub = 0; }
@@ -548,21 +548,19 @@ fn animate(h: HWND) {
 }
 
 /// Trascinamento sopra la finestra: true se quello che arriva ci interessa.
-fn dragging(h: HWND, m: drag::Move, at: (i32, i32)) -> bool {
+fn dragging(h: HWND, m: drag::Move) -> bool {
     use drag::Move::*;
+    if let Enter(_) = m { play::stop(); }
     let ok = with(|a| {
-        let s = a.ui.s;
-        a.ui.move_mouse((at.0 as f32 / s, at.1 as f32 / s));
+        // Col file in mano non si clicca niente: i pulsanti sotto non devono accendersi
+        a.ui.move_mouse((-1.0, -1.0));
         match m {
-            Enter(l) => { a.drag = Some(l); true }
+            Enter(l) => { a.greet(l); true }
             Over => a.drag.is_some(),
             Leave => { a.drag = None; true }
             Drop => {
                 let Some(l) = a.drag.take() else { return false };
-                match a.dropped_on(&l) {
-                    Some((p, k)) => { a.ask = Some(l); a.cmds.push(Cmd::Do(p, k)); }
-                    None => a.route(l, false),
-                }
+                a.route(l, false);
                 true
             }
         }
@@ -699,7 +697,7 @@ fn exec(h: HWND, c: Cmd) {
         },
         // Lo toglie solo dalla schermata: il file resta dov'è
         Cmd::DropCut => {
-            play::stop();
+            play::close();
             with(|a| if !a.jobs[CUT].running() { *a.cut.lock().unwrap() = Default::default(); a.jobs[CUT].clear(); });
         }
         Cmd::Cut => {
@@ -782,7 +780,7 @@ fn exec(h: HWND, c: Cmd) {
             unsafe { let _ = ShowWindow(h, SW_HIDE); }
             exec(h, Cmd::PhoneOff);
             if let Some(Some(p)) = with(|a| a.ready.take()) { let _ = std::fs::remove_file(p); }
-            play::stop();
+            play::close();
             // I lavori a metà si fermano e puliscono i loro file prima di uscire
             let jobs: Vec<job::Job> = with(|a| a.jobs.iter().filter(|j| j.running()).cloned().collect()).unwrap_or_default();
             for j in &jobs { j.cancel(); }
@@ -830,7 +828,7 @@ fn act(h: HWND, page: usize, mode: usize) {
 
 fn open_cut(p: PathBuf) {
     let Some((d, false)) = with(|a| (a.cut.clone(), a.jobs[CUT].running())) else { return };
-    play::stop();
+    play::close();
     *d.lock().unwrap() = Default::default();
     start(CUT, move |j| { let r = cut::open(j, p, d.clone()); if r.is_err() { *d.lock().unwrap() = Default::default(); } r });
 }
@@ -1082,15 +1080,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         // Il video in riproduzione ha un posto fisso: se la finestra cambia si ferma
         WM_SIZE => { if play::on() { play::stop(); } refresh(h); }
         WM_DPICHANGED => {
-            with(|a| a.ui.set_scale((wp.0 & 0xFFFF) as f32 / 96.0));
+            with(|a| a.dpi = (wp.0 & 0xFFFF) as f32 / 96.0);
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
-        play::WM_PLAY_AT => play::moved(lp.0),
-        // Un avviso rimasto in coda da una riproduzione già fermata non conta
-        play::WM_PLAY_END if !play::on() => {}
-        play::WM_PLAY_END => { play::stop(); if wp.0 == 1 { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } refresh(h); }
+        play::WM_PLAY_AT => play::moved(wp.0, lp.0),
+        play::WM_PLAY_END => {
+            if lp.0 == 1 { if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { play::stop(); }
+            refresh(h);
+        }
         WM_ACTIVATE => {
             if wp.0 & 0xFFFF == 0 && with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
             if wp.0 & 0xFFFF != 0 && with(|a| a.page) == Some(PIN) { with(|a| a.wins = pin::list(h)); refresh(h); }

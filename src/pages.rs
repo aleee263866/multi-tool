@@ -59,7 +59,7 @@ fn tools() -> [Tool; PAGES] {
         t("Pulizia disco", ic::HARD_DRIVE, "Pulizia disco", "Vedi cosa occupa spazio e decidi tu cosa buttare."),
         t("Impostazioni", ic::SETTINGS, "Impostazioni", ""),
         t("Taglia", ic::SCISSORS, "Taglia", "Tieni solo il pezzo che ti serve. L'originale resta com'è."),
-        t("Home", ic::HOUSE, "Cosa facciamo?", "Trascina un file dove vuoi in questa finestra, oppure scegli uno strumento."),
+        t("Home", ic::HOUSE, "Cosa facciamo?", "Parti da un file oppure scegli uno strumento."),
         t("Telefono", ic::SMARTPHONE, "PC e telefono", "File e testi da una parte all'altra, sulla stessa rete Wi-Fi."),
     ]
 }
@@ -208,6 +208,12 @@ impl Config {
 #[derive(Default)]
 pub struct Files { pub v: Vec<PathBuf>, pub note: String }
 
+/// L'invito a lasciare quello che si trascina: frase, nomi con la loro icona, icona dello strumento, da quando.
+#[derive(Clone)]
+pub struct Invite { say: String, what: String, mark: &'static [P], tool: &'static [P], from: Instant }
+
+impl Invite { pub fn none() -> Invite { Invite { say: String::new(), what: String::new(), mark: ic::FILE, tool: ic::DOWNLOAD, from: Instant::now() } } }
+
 pub struct App {
     pub ui: Ui,
     pub cfg: Config,
@@ -221,10 +227,10 @@ pub struct App {
     pub ask: Option<Load>,
     /// Quello che si sta trascinando sopra la finestra in questo momento
     pub drag: Option<Load>,
+    /// Cosa dire mentre lo si trascina. Resta anche dopo, finché sfuma
+    pub invite: Invite,
     /// Da quando si vede la schermata attuale, per farla entrare morbida
     pub shown: (u64, Instant),
-    /// Dove sta il contenuto, per capire su quale azione si lascia il file
-    pub area: R,
     pub undo: Option<(usize, Vec<PathBuf>)>,
     pub peek: peek::Shared,
     pub typed: (String, Instant),
@@ -274,6 +280,8 @@ pub struct App {
     pub parts_size: u64,
     pub born: Instant,
     pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    /// Ingrandimento scelto in Windows: 1 al 100%. Quello del disegno (`ui.s`) cresce anche con la finestra
+    pub dpi: f32,
     /// Strumento che si sta spostando, e quando se n'è posato uno l'ultima volta
     pub carry: Option<Carry>,
     pub landed: Instant,
@@ -308,6 +316,16 @@ fn parse_color(t: &str) -> Option<Color> {
 fn serves(p: &std::path::Path) -> bool {
     let d = p.parent().map(|d| d.display().to_string().to_lowercase()).unwrap_or_default();
     d.contains("\\appdata\\") && !d.contains("\\temp")
+}
+
+/// Con la finestra grande cresce tutto insieme, a passi del 5%: più leggibile e senza mezzo schermo vuoto.
+fn zoom(w: f32, h: f32) -> f32 {
+    let k = (w / 1000.0).min(h / 680.0);
+    ((1.0 + (k - 1.0) * 0.6).clamp(1.0, 1.6) * 20.0).floor() / 20.0
+}
+
+fn names(v: &[PathBuf]) -> String {
+    match v { [p] => win::file_name(p), v => format!("{} elementi: {}", v.len(), v.iter().take(3).map(|p| win::file_name(p)).collect::<Vec<_>>().join(", ")) }
 }
 
 /// Posizione dell'azione numero n, su due colonne.
@@ -360,14 +378,14 @@ impl App {
 
     /// La pagina aperta prende volentieri questi file?
     fn takes(&self, l: &Load) -> bool {
-        let Load::Files(v) = l else { return false };
         if self.ask.is_some() { return false; }
+        let Load::Files(v) = l else { return self.page == YOUTUBE };
         let all = expand(v.clone());
         if all.is_empty() { return false; }
         match self.page {
             CONVERT | COMPRESS | PDF => { let s = self.slot(); all.iter().all(|p| self.fits(s, p, None)) }
             PHONE => true,
-            CUT => all.len() == 1 && matches!(media::kind(&all[0]), Some(Kind::Video | Kind::Audio)),
+            CUT => all.len() == 1 && matches!(media::kind(&all[0]), Some(Kind::Video | Kind::Audio)) && !self.jobs[CUT].running(),
             OCR => all.len() == 1 && media::kind(&all[0]) == Some(Kind::Image) && !self.jobs[OCR].running(),
             LOCK => v.len() == 1,
             DISK => v.len() == 1 && v[0].is_dir() && !self.jobs[DISK].running(),
@@ -378,7 +396,7 @@ impl App {
     /// Qualcosa arrivato da fuori: se la pagina aperta lo vuole lo prende, altrimenti chiede cosa farne.
     pub fn route(&mut self, l: Load, always_ask: bool) {
         if !always_ask && self.takes(&l) {
-            let Load::Files(v) = l else { return };
+            let Load::Files(v) = l else { self.ask = Some(l); self.cmds.push(Cmd::Do(self.page, 0)); return };
             match self.page {
                 PHONE => self.share(expand(v)),
                 CUT | LOCK | OCR | DISK => { self.ask = Some(Load::Files(v)); self.cmds.push(Cmd::Do(self.page, 0)); }
@@ -389,10 +407,55 @@ impl App {
         self.ask = Some(l);
     }
 
-    /// Azione sotto il mouse mentre si trascina: Some(None) è la zona "decido dopo".
-    pub fn dropped_on(&self, l: &Load) -> Option<(usize, usize)> {
-        let m = self.ui.mouse_at();
-        Self::choices(l).iter().enumerate().find(|(n, _)| tile_at(self.area, *n).has(m)).map(|(_, c)| (c.3, c.4))
+    /// Qualcosa è arrivato sopra la finestra: la pagina resta dov'è e un invito dice cosa succede a lasciarlo.
+    pub fn greet(&mut self, l: Load) {
+        let (what, mark) = match &l { Load::Link(u) => (u.clone(), ic::LINK), Load::Files(v) => (names(v), if v.iter().all(|p| p.is_dir()) { ic::FOLDER } else { ic::FILE }) };
+        let mine = self.takes(&l);
+        let say = if !mine { "Rilascia, poi scegli cosa farne".to_string() } else { match self.page {
+            YOUTUBE => "Rilascia per scaricare".into(),
+            LOCK => "Rilascia per vedere chi lo blocca".into(),
+            CUT => "Rilascia per tagliare".into(),
+            OCR => "Rilascia per leggere il testo".into(),
+            DISK => "Rilascia per vedere cosa occupa spazio".into(),
+            PHONE => "Rilascia per mandare al telefono".into(),
+            p => format!("Rilascia per aggiungere a {}", tools()[p].name),
+        } };
+        self.invite = Invite { say, what, mark, tool: if mine { tools()[self.page].icon } else { ic::DOWNLOAD }, from: Instant::now() };
+        self.drag = Some(l);
+    }
+
+    /// Mentre si trascina, tutta la pagina `a` diventa un solo riquadro: si lascia dove si vuole.
+    /// Quella sotto sparisce del tutto, perché il suo "Trascina qui" indicherebbe un altro posto.
+    fn invitation(&mut self, a: R, k: f32) {
+        let th = self.ui.th;
+        let Invite { say, what, mark, tool, from } = self.invite.clone();
+        let time = self.ui.clock(from);
+        self.ui.veil(a, th.bg, k);
+        self.ui.fade(k);
+        let out = 14.0 + (1.0 - k) * 10.0;
+        let z = a.inset(out, out);
+        let bg = mix(th.bg, th.acc_soft, 0.4);
+        self.ui.round(z, 16.0, Some(bg), None);
+        self.ui.dashed(z, 16.0, th.acc_text, 2.0, time * 1.6);
+        // Lo strumento che lo aspetta, con due onde che si allargano piano
+        let (cx, cy) = (a.x + a.w / 2.0, a.y + a.h / 2.0 - 50.0 + (1.0 - k) * 14.0);
+        let disc = |q: f32| r(cx - q, cy - q, 2.0 * q, 2.0 * q);
+        for n in [0.0, 0.5] {
+            let w = (time / 2.4 + n).fract();
+            self.ui.fade(k * 0.22 * (1.0 - w));
+            self.ui.round(disc(40.0 + 38.0 * w), 80.0, Some(th.acc), None);
+        }
+        self.ui.fade(k);
+        self.ui.round(disc(40.0), 40.0, Some(th.acc), None);
+        self.ui.icon(tool, cx - 17.0, cy - 17.0, 34.0, 0xFFFFFF);
+        self.ui.text(r(z.x + 20.0, cy + 74.0, z.w - 40.0, 32.0), &say, 21.0, 600, mix(bg, th.text, k), Align::Center);
+        // Cosa si ha in mano
+        let w = (self.ui.width(&what, 14.0, 400).ceil() + 58.0).min(z.w - 60.0);
+        let p = r(cx - w / 2.0, cy + 118.0, w, 36.0);
+        self.ui.round(p, 18.0, Some(th.card), Some((th.line, 1.0)));
+        self.ui.icon(mark, p.x + 15.0, p.y + 10.0, 16.0, th.muted);
+        self.ui.text(r(p.x + 39.0, p.y, p.w - 54.0, p.h), &what, 14.0, 400, mix(th.card, th.text, k), Align::Left);
+        self.ui.fade(1.0);
     }
 
     pub fn share(&mut self, f: Vec<PathBuf>) {
@@ -440,43 +503,23 @@ impl App {
 
     fn sheet(&mut self, c: R) {
         let th = self.ui.th;
-        let dragging = self.drag.is_some();
-        let Some(l) = self.drag.clone().or_else(|| self.ask.clone()) else { return };
-        let here = dragging && self.takes(&l);
+        let Some(l) = self.ask.clone() else { return };
         self.ui.text(r(c.x, 24.0, c.w, 34.0), "Cosa ci faccio?", 23.0, 600, th.text, Align::Left);
         let what = match &l {
             Load::Link(u) => u.clone(),
-            Load::Files(v) => match v.as_slice() { [p] => win::file_name(p), v => format!("{} elementi: {}", v.len(), v.iter().take(3).map(|p| win::file_name(p)).collect::<Vec<_>>().join(", ")) },
+            Load::Files(v) => names(v),
         };
         self.ui.path_text(r(c.x, 57.0, c.w, 22.0), &what, 14.0, th.muted);
         let v = Self::choices(&l);
-        let m = self.ui.mouse_at();
         let start = self.shown.1;
         for (n, (t, sub, icon, page, mode)) in v.iter().enumerate() {
             let a = tile_at(c, n);
             // Entrano uno dopo l'altro, in fretta
             let e = self.ui.since(start, 40.0 + n as f32 * 35.0, 190.0);
-            if self.ui.tile(id("ask", n), a, icon, t, sub, e, dragging && a.has(m)) && !dragging { self.cmds.push(Cmd::Do(*page, *mode)); }
+            if self.ui.tile(id("ask", n), a, icon, t, sub, e, false) { self.cmds.push(Cmd::Do(*page, *mode)); }
         }
         let y = tile_at(c, v.len().div_ceil(2) * 2).y + 6.0;
-        let e = self.ui.since(start, 60.0 + v.len() as f32 * 35.0, 190.0);
-        if dragging {
-            let z = r(c.x, y, c.w, 96.0);
-            let on = z.has(m) || !(0..v.len()).any(|n| tile_at(c, n).has(m));
-            let k = self.ui.anim(id("zona", 0), on as u32 as f32, 130.0);
-            self.ui.round(z, 12.0, Some(mix(th.bg, th.acc_soft, k)), None);
-            self.ui.dashed(z, 12.0, mix(th.line, th.acc_text, k), 2.0);
-            let t = if !here { "Lascia qui e scegli con calma".to_string() } else { match self.page {
-                LOCK => "Lascia qui per vedere chi lo blocca".into(),
-                CUT => "Lascia qui per tagliarlo".into(),
-                OCR => "Lascia qui per leggere il testo".into(),
-                DISK => "Lascia qui per vedere cosa occupa spazio".into(),
-                PHONE => "Lascia qui per mandarlo al telefono".into(),
-                p => format!("Lascia qui per aggiungere a {}", tools()[p].name),
-            } };
-            self.ui.text(z, &t, 15.0, 600, mix(th.muted, th.text, k), Align::Center);
-            self.ui.veil(z.inset(-3.0, -3.0), th.bg, 1.0 - e);
-        } else if self.btn(id("ask-no", 0), c.x, y, 38.0, "Niente, lascia stare", None).0 { self.cmds.push(Cmd::DropAsk); }
+        if self.btn(id("ask-no", 0), c.x, y, 38.0, "Niente, lascia stare", None).0 { self.cmds.push(Cmd::DropAsk); }
     }
 
     /// Aggiunge file trascinati, incollati o scelti, tenendo solo quelli adatti allo strumento.
@@ -508,22 +551,28 @@ impl App {
     }
 
     pub fn frame(&mut self, w: i32, h: i32, input: Input) {
+        let s = self.dpi * zoom(w as f32 / self.dpi, h as f32 / self.dpi);
+        if (s - self.ui.s).abs() > 0.001 || self.icon.is_invalid() {
+            self.ui.set_scale(s);
+            win::free_icon(std::mem::replace(&mut self.icon, win::logo((30.0 * s).round() as i32)));
+        }
         self.ui.begin(w, h, input);
         self.spin = false;
         self.spots.clear();
         let (fw, fh) = (w as f32 / self.ui.s, h as f32 / self.ui.s);
         self.sidebar(fh);
-        let cw = (fw - SIDE - 64.0).min(820.0);
-        let c = r(SIDE + 32.0, 0.0, cw, fh);
-        self.area = c;
+        let cw = (fw - SIDE - 64.0).min(1240.0);
+        let c = r(SIDE + (fw - SIDE - cw) / 2.0, 0.0, cw, fh);
         let th = self.ui.th;
-        let sheet = self.ask.is_some() || self.drag.is_some();
+        let sheet = self.ask.is_some();
         // Schermata nuova: entra salendo di pochi pixel, in meno di due decimi
         let scan = self.page == DISK && self.scan.lock().unwrap().is_some();
         let key = if sheet { 999 } else { self.page as u64 | (self.set_tab as u64) << 8 | (self.disk_sub as u64) << 16 | (scan as u64) << 40 };
         if key != self.shown.0 { self.shown = (key, self.ui.now); }
         let t = self.ui.since(self.shown.1, 0.0, 190.0);
-        self.ui.hold = t < 1.0;
+        let k = self.ui.anim(id("invito", 0), self.drag.is_some() as u32 as f32, 170.0);
+        let cover = k > 0.01;
+        self.ui.hold = t < 1.0 || cover;
         self.ui.dy = (1.0 - t) * 10.0;
         if sheet { self.sheet(c); } else {
             let t = &tools()[self.page];
@@ -544,11 +593,14 @@ impl App {
                 DISK => self.disk(body),
                 CUT => self.cutter(body),
                 PHONE => self.phone(body),
-                _ => self.settings(body),
+                _ => self.settings(r(body.x, body.y, body.w.min(900.0), body.h)),
             }
         }
         self.ui.dy = 0.0;
         self.ui.veil(r(SIDE, 0.0, fw - SIDE, fh), th.bg, 1.0 - t);
+        if cover {
+            self.invitation(r(SIDE, 0.0, fw - SIDE, fh), k);
+        }
         self.ui.end();
     }
 
@@ -558,10 +610,10 @@ impl App {
         let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on || self.tidy).copied().collect();
         let rows = shown.len().div_ceil(4).max(1) as f32;
         let link = if self.clip_link.is_some() { 68.0 } else { 0.0 };
-        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0);
+        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
-        self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0);
+        self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0, 0.0);
         let m = z.y + z.h / 2.0;
         self.ui.text(r(z.x, m - 50.0, z.w, 28.0), "Trascina qui un file, una cartella o un link", 17.0, 600, th.text, Align::Center);
         self.ui.text(r(z.x, m - 22.0, z.w, 22.0), "Ti mostro subito cosa ci puoi fare", 14.0, 400, th.muted, Align::Center);
@@ -589,7 +641,7 @@ impl App {
         } else if self.ui.button(id("tidy", 0), at, &label, None) { self.tidy = true; }
         y += 38.0;
         let w = (b.w - 36.0) / 4.0;
-        let h = ((b.bottom() - y) / rows - 10.0).clamp(56.0, 84.0);
+        let h = ((b.bottom() - y) / rows - 10.0).clamp(56.0, 120.0);
         let all = tools();
         let slots: Vec<(usize, R)> = shown.iter().enumerate().map(|(k, t)| (t.page, r(b.x + (k % 4) as f32 * (w + 12.0), y + (k / 4) as f32 * (h + 10.0), w, h))).collect();
         let held = self.carry(&slots, false);
@@ -668,24 +720,28 @@ impl App {
 
     fn sidebar(&mut self, h: f32) {
         // In cima il logo, che è anche il pulsante della Home
-        const LOGO: R = R { x: 10.0, y: 10.0, w: SIDE - 20.0, h: 52.0 };
-        const TOP: f32 = 64.0;
-        const HEAD: f32 = 32.0;
-        const FOOT: f32 = 62.0;
+        const LOGO: R = R { x: 10.0, y: 10.0, w: SIDE - 20.0, h: 46.0 };
+        const FOOT: f32 = 44.0;
         let th = self.ui.th;
         self.ui.fill(r(0.0, 0.0, SIDE, h), th.side);
         let all = tools();
         let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on).copied().collect();
         let groups = (0..GROUPS.len()).filter(|&g| shown.iter().any(|t| t.group == g)).count();
-        // Con la finestra bassa le righe si stringono, così ci stanno sempre tutte
-        let step = ((h - TOP - FOOT - HEAD * groups as f32) / shown.len() as f32).clamp(26.0, 36.0);
-        let row = |y: f32| r(10.0, y, SIDE - 20.0, step - 1.0);
-        let mut y = TOP;
-        let mut slots = vec![];
+        // Ogni titolo sta vicino alle sue voci e lontano da quelle sopra. Righe, titoli e stacchi crescono insieme
+        // con la finestra, a pixel interi: mezzi pixel qua e là farebbero sembrare un gruppo più stretto di un altro
+        let (n, g, s) = (shown.len() as f32, groups as f32, self.ui.s);
+        let (tight, wide) = ((30.0, 20.0, 18.0), (34.0, 22.0, 24.0));
+        let need = |(row, title, gap): (f32, f32, f32)| n * row + g * (title + gap) + gap + 6.0;
+        let k = ((h - LOGO.bottom() - FOOT - need(tight)) / (need(wide) - need(tight))).clamp(-1.0, 1.0);
+        let size = |a: f32, b: f32| ((a + (b - a) * k) * s).floor() / s;
+        let (step, title, gap) = (size(tight.0, wide.0), size(tight.1, wide.1), size(tight.2, wide.2));
+        let row = |y: f32| r(10.0, y, SIDE - 20.0, step - 2.0);
+        let mut y = LOGO.bottom();
+        let (mut slots, mut heads) = (vec![], vec![]);
         for (k, t) in shown.iter().enumerate() {
             if k == 0 || shown[k - 1].group != t.group {
-                self.ui.text(r(22.0, y + 11.0, SIDE - 32.0, 18.0), GROUPS[t.group], 12.0, 600, th.muted, Align::Left);
-                y += HEAD;
+                heads.push((GROUPS[t.group], r(22.0, y + gap, SIDE - 32.0, title - 2.0)));
+                y += gap + title;
             }
             slots.push((t.page, row(y)));
             y += step;
@@ -693,10 +749,22 @@ impl App {
         let held = self.carry(&slots, true);
         let mut places: Vec<(usize, R)> = vec![(HOME, LOGO)];
         for (n, a) in slots { places.push((n, self.glide(n, a, true))); }
-        self.ui.fill(r(22.0, h - 56.0, SIDE - 44.0, 1.0), th.line);
-        places.push((SETTINGS, r(10.0, h - 46.0, SIDE - 20.0, 35.0)));
+        // Il separatore sta a metà dello stacco, così non pesa sull'ultimo gruppo
+        self.ui.fill(r(22.0, h - 10.0 - step - (gap + 6.0) / 2.0, SIDE - 44.0, 1.0), th.line);
+        places.push((SETTINGS, row(h - 10.0 - step)));
+        // Quello in mano si disegna per ultimo, sopra gli altri
+        places.sort_by_key(|p| held == Some(p.0));
+        let sheet = self.ask.is_some();
+        // Prima gli sfondi del mouse: l'evidenziatore ci passa sopra, o la riga appena scelta lo coprirebbe
+        let mut under = vec![];
+        for &(n, a) in &places {
+            let i = id("nav", n);
+            let (over, _, click) = self.ui.hit(i, a);
+            let hv = self.ui.hover(i, over && !(self.page == n && !sheet) && held.is_none());
+            if hv > 0.01 && held != Some(n) { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
+            under.push((hv, click));
+        }
         // L'evidenziatore scorre fino alla voce scelta
-        let sheet = self.ask.is_some() || self.drag.is_some();
         if let Some(&(_, a)) = places.iter().find(|p| p.0 == self.page) {
             if held.is_some() { self.ui.set_anim(id("nav-qui", 0), a.y); }
             let y = self.ui.anim(id("nav-qui", 0), a.y, 190.0);
@@ -706,23 +774,19 @@ impl App {
             let v = self.ui.anim(id("nav-qui", 1), !sheet as u32 as f32, 150.0);
             if v > 0.01 { self.ui.round(r(a.x, y, a.w, a.h), 8.0, Some(mix(th.side, soft, v)), None); }
         }
+        for (t, a) in heads { self.ui.text(a, t, 12.0, 600, th.muted, Align::Left); }
         let fresh = self.news.lock().unwrap().next.is_some();
-        // Quello in mano si disegna per ultimo, sopra gli altri
-        places.sort_by_key(|p| held == Some(p.0));
-        for (n, a) in places {
+        for ((n, a), (hv, click)) in places.into_iter().zip(under) {
             let t = &all[n];
             let i = id("nav", n);
-            let (over, _, click) = self.ui.hit(i, a);
             let on = self.page == n && !sheet;
-            let mine = held == Some(n);
-            let hv = self.ui.hover(i, over && !on && held.is_none());
-            if mine { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
-            else if hv > 0.01 { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
+            if held == Some(n) { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
             let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
             if n == HOME {
-                self.ui.app_icon(a.x + 9.0, a.y + 10.0, 32.0, self.icon);
-                self.ui.text(r(a.x + 52.0, a.y + 6.0, a.w - 60.0, 22.0), "Multi-Tool", 16.0, 600, th.text, Align::Left);
-                self.ui.text(r(a.x + 52.0, a.y + 27.0, a.w - 60.0, 18.0), t.name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
+                // Logo e nome incolonnati con le icone e le scritte sotto
+                self.ui.app_icon(a.x + 6.0, a.y + 8.0, 30.0, self.icon);
+                self.ui.text(r(a.x + 42.0, a.y + 4.0, a.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
+                self.ui.text(r(a.x + 42.0, a.y + 24.0, a.w - 50.0, 17.0), t.name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
             } else {
                 self.ui.icon(t.icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.muted, th.acc_text, v));
                 self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), t.name, 14.0, 400, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), Align::Left);
@@ -1124,7 +1188,8 @@ impl App {
             if win::is_url(&t) && self.btn(id("qr-t", 1), x + 10.0, a.bottom() + 12.0, 40.0, "Apri il link", Some(ic::EXTERNAL_LINK)).0 { self.cmds.push(Cmd::OpenUrl(t)); }
             return;
         }
-        let lw = b.w - 270.0;
+        let side = (b.h - 170.0).min(b.w * 0.4).clamp(246.0, 380.0);
+        let lw = b.w - side - 24.0;
         let text = if self.qr_mode == 0 {
             self.ui.edit(id("qr-text", 0), r(b.x, b.y + 54.0, lw, 120.0), "Scrivi o incolla qui", true)
         } else {
@@ -1135,14 +1200,15 @@ impl App {
             self.ui.para(r(b.x, b.y + 214.0, lw, 40.0), "Chi lo inquadra si collega senza scrivere nulla.", 13.0, th.muted);
             qr::wifi(&n, &p)
         };
-        let q = r(b.right() - 246.0, b.y + 54.0, 246.0, 246.0);
+        let q = r(b.right() - side, b.y + 54.0, side, side);
+        let half = (side - 10.0) / 2.0;
         let code = qr::make(&text);
         let e = self.ui.appear(id("qr-on", 0), code.is_some(), 200.0);
         match code {
             Some(code) => {
                 self.ui.qr(q, code.size() as usize, |x, y| code.get_module(x as i32, y as i32));
-                if self.ui.button(id("qr-cp", 0), r(q.x, q.bottom() + 12.0, 118.0, 40.0), "Copia", Some(ic::COPY)) { self.cmds.push(Cmd::QrCopy(text.clone())); }
-                if self.ui.button(id("qr-sv", 0), r(q.x + 128.0, q.bottom() + 12.0, 118.0, 40.0), "Salva", Some(ic::SAVE)) { self.cmds.push(Cmd::QrSave(text)); }
+                if self.ui.button(id("qr-cp", 0), r(q.x, q.bottom() + 12.0, half, 40.0), "Copia", Some(ic::COPY)) { self.cmds.push(Cmd::QrCopy(text.clone())); }
+                if self.ui.button(id("qr-sv", 0), r(q.x + half + 10.0, q.bottom() + 12.0, half, 40.0), "Salva", Some(ic::SAVE)) { self.cmds.push(Cmd::QrSave(text)); }
                 self.ui.veil(r(q.x - 2.0, q.y - 2.0, q.w + 4.0, q.h + 56.0), th.bg, 1.0 - e);
             }
             None => {
@@ -1156,20 +1222,23 @@ impl App {
     fn locks(&mut self, b: R) {
         let th = self.ui.th;
         let st = self.jobs[LOCK].state();
-        let drop = r(b.x, b.y, b.w, 112.0);
+        // Finché è vuota la zona riempie la pagina, come negli altri strumenti
+        let big = if self.lock_target.is_none() && !st.running { (b.h - 280.0).clamp(0.0, 340.0) } else { 0.0 };
+        let drop = r(b.x, b.y, b.w, 112.0 + big);
+        let mid = drop.y + big / 2.0;
         self.ui.card(drop);
         let t = self.lock_target.as_ref().map(|p| p.display().to_string());
         match &t {
-            None => self.ui.text(r(drop.x, drop.y + 14.0, drop.w, 28.0), "Trascina qui il file o la cartella", 16.0, 600, th.text, Align::Center),
+            None => self.ui.text(r(drop.x, mid + 14.0, drop.w, 28.0), "Trascina qui il file o la cartella", 16.0, 600, th.text, Align::Center),
             Some(t) => self.ui.path_text(r(drop.x + 18.0, drop.y + 14.0, drop.w - 36.0, 28.0), t, 14.0, th.text),
         }
         let bx = if t.is_some() { drop.x + 18.0 } else { drop.x + drop.w / 2.0 - 153.0 };
-        if self.ui.button(id("lk-file", 0), r(bx, drop.y + 56.0, 140.0, 38.0), "Scegli file", Some(ic::FILE)) { self.cmds.push(Cmd::PickLockFile); }
-        if self.ui.button(id("lk-dir", 0), r(bx + 150.0, drop.y + 56.0, 156.0, 38.0), "Scegli cartella", Some(ic::FOLDER)) { self.cmds.push(Cmd::PickLockFolder); }
+        if self.ui.button(id("lk-file", 0), r(bx, mid + 56.0, 140.0, 38.0), "Scegli file", Some(ic::FILE)) { self.cmds.push(Cmd::PickLockFile); }
+        if self.ui.button(id("lk-dir", 0), r(bx + 150.0, mid + 56.0, 156.0, 38.0), "Scegli cartella", Some(ic::FOLDER)) { self.cmds.push(Cmd::PickLockFolder); }
         if t.is_some() && !st.running && self.ui.button(id("lk-again", 0), r(drop.right() - 134.0, drop.y + 56.0, 116.0, 38.0), "Ricontrolla", None) { self.cmds.push(Cmd::LockAgain); }
         if st.running { self.action(r(b.x, b.y + 128.0, b.w, 60.0), "", ic::SEARCH, false); return; }
-        self.ui.para(r(b.x, b.y + 124.0, b.w, 64.0), &st.text, 14.0, if st.error { th.err } else { th.text });
-        if t.is_none() { self.ui.para(r(b.x, b.y + 124.0, b.w, 64.0), "Ti dico quale programma lo tiene aperto e te lo faccio chiudere, senza riavviare il PC.", 14.0, th.muted); }
+        self.ui.para(r(b.x, b.y + 124.0 + big, b.w, 64.0), &st.text, 14.0, if st.error { th.err } else { th.text });
+        if t.is_none() { self.ui.para(r(b.x, b.y + 124.0 + big, b.w, 64.0), "Ti dico quale programma lo tiene aperto e te lo faccio chiudere, senza riavviare il PC.", 14.0, th.muted); }
         let h = self.holders.lock().unwrap().clone().unwrap_or_default();
         if h.is_empty() { return; }
         let a = r(b.x, b.y + 162.0, b.w, (h.len() as f32 * 52.0 + 12.0).min(b.h - 162.0));
@@ -1285,9 +1354,9 @@ impl App {
         let mut d = shared.lock().unwrap();
         let running = self.jobs[CUT].running();
         if d.file.is_none() {
-            let a = r(b.x, b.y, b.w, 250.0);
+            let a = r(b.x, b.y, b.w, (b.h - 160.0).clamp(250.0, 460.0));
             self.ui.card(a);
-            let m = a.y + 125.0;
+            let m = a.y + a.h / 2.0;
             self.ui.icon(ic::SCISSORS, a.x + a.w / 2.0 - 14.0, m - 74.0, 28.0, th.muted);
             self.ui.text(r(a.x, m - 38.0, a.w, 26.0), "Trascina qui un video o un audio", 16.0, 600, th.text, Align::Center);
             if !running && self.ui.button(id("cut-pick", 0), r(a.x + a.w / 2.0 - 72.0, m + 2.0, 144.0, 38.0), "Scegli file", Some(ic::FOLDER_OPEN)) { self.cmds.push(Cmd::PickCut); }
@@ -1301,6 +1370,8 @@ impl App {
         if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 286.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
         if !running && self.ui.icon_button(id("cut-drop", 0), r(b.right() - 324.0, b.y - 4.0, 34.0, 34.0), ic::X, true) { self.cmds.push(Cmd::DropCut); }
         let playing = play::on();
+        // Qui e non con un comando: quelli nati ridisegnando la finestra aspettano il prossimo clic
+        if !running { if let Some(f) = &d.file { play::prepare(f); } }
         if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, b.y - 4.0, 160.0, 34.0), if playing { "Ferma" } else if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" }, Some(if playing { ic::SQUARE } else { ic::PLAY })) { self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         let mut y = b.y + 42.0;
         if d.video {
@@ -1831,6 +1902,14 @@ mod tests {
         step_tool(&mut t, 0, false);
         step_tool(&mut t, 0, false);
         assert_eq!(write_tools(&t), "0|4,5,6,7,1,2,11,3|13,8,9");
+    }
+
+    #[test]
+    fn ingrandimento() {
+        // Finestra minima e iniziale: nessuno. Poi cresce, ma non senza fine
+        assert_eq!((zoom(884.0, 601.0), zoom(904.0, 681.0)), (1.0, 1.0));
+        assert!(zoom(1400.0, 830.0) > 1.0 && zoom(1920.0, 1010.0) < 1.35);
+        assert_eq!(zoom(3840.0, 2100.0), 1.6);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! Riproduce un pezzo di video o audio con il lettore già incluso in Windows.
 //!
 //! Il lettore carica decine di MB di decodificatori che poi Windows non restituisce più. Per questo gira in
-//! una copia usa e getta del programma: quando la riproduzione finisce sparisce, e con lei tutto il suo peso.
+//! una copia usa e getta del programma, che apre il file in anticipo e sparisce, con tutto il suo peso, quando
+//! si cambia file o schermata o si chiude la finestra.
 use crate::job::{wake, MAIN};
 use crate::win::wide;
 use std::cell::{Cell, RefCell};
-use std::path::Path;
-use std::process::{Child, Command};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use windows::core::{implement, w, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -15,49 +17,118 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const ARG: &str = "--riproduci";
-/// wparam 1 = il file non si può riprodurre
+/// Pezzo finito: wparam dice di quale partenza. Con lparam 1 il file non si può riprodurre
 pub const WM_PLAY_END: u32 = WM_APP + 5;
-/// lparam = a che punto siamo, in millesimi
+/// lparam = a che punto siamo, in millesimi; wparam come sopra
 pub const WM_PLAY_AT: u32 = WM_APP + 6;
 
+struct Run { child: Child, file: PathBuf, /** Sta riproducendo: prima è solo pronto, nascosto e fermo */ going: bool, /** Quante volte è partito */ turn: usize }
+
 thread_local! {
-    static NOW: RefCell<Option<Child>> = const { RefCell::new(None) };
+    static NOW: RefCell<Option<Run>> = const { RefCell::new(None) };
     static AT: Cell<Option<f64>> = const { Cell::new(None) };
+    /// File che non si è lasciato aprire: non ci si riprova finché non si preme il pulsante
+    static BAD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-pub fn on() -> bool { NOW.with(|n| n.borrow().is_some()) }
-/// A che punto del file siamo, in secondi.
+pub fn on() -> bool { NOW.with(|n| n.borrow().as_ref().is_some_and(|r| r.going)) }
+/// A che punto del file siamo, in secondi. Vuoto finché il video non si muove.
 pub fn at() -> Option<f64> { AT.with(|a| a.get()) }
-pub fn moved(ms: isize) { if on() { AT.with(|a| a.set(Some(ms as f64 / 1000.0))); } }
+/// Un avviso rimasto in coda da una riproduzione già fermata non conta
+pub fn current(turn: usize) -> bool { NOW.with(|n| n.borrow().as_ref().is_some_and(|r| r.going && r.turn == turn)) }
+pub fn moved(turn: usize, ms: isize) { if current(turn) { AT.with(|a| a.set(Some(ms as f64 / 1000.0))); } }
 
+/// Ferma il video e lo nasconde. Il lettore resta aperto, così la volta dopo parte subito.
 pub fn stop() {
     AT.with(|a| a.set(None));
-    if let Some(mut c) = NOW.with(|n| n.borrow_mut().take()) {
-        let _ = c.kill();
-        let _ = c.wait();
+    let was = NOW.with(|n| n.borrow_mut().as_mut().is_some_and(|r| std::mem::take(&mut r.going)));
+    if was {
+        if !say("\n") { close(); }
         wake(false, crate::pages::CUT);
     }
 }
 
+/// Chiude il lettore e libera la sua memoria.
+pub fn close() {
+    AT.with(|a| a.set(None));
+    if let Some(mut r) = NOW.with(|n| n.borrow_mut().take()) {
+        let _ = r.child.kill();
+        let _ = r.child.wait();
+        if r.going { wake(false, crate::pages::CUT); }
+    }
+}
+
+/// Il lettore non ce l'ha fatta. true se qualcuno lo stava guardando, e quindi va detto.
+pub fn failed() -> bool {
+    let seen = on();
+    BAD.with(|b| *b.borrow_mut() = NOW.with(|n| n.borrow().as_ref().map(|r| r.file.clone())));
+    close();
+    seen
+}
+
+fn say(t: &str) -> bool { NOW.with(|n| n.borrow_mut().as_mut().and_then(|r| r.child.stdin.as_mut()).is_some_and(|i| i.write_all(t.as_bytes()).is_ok())) }
+
+fn open_for(file: &Path) {
+    if NOW.with(|n| n.borrow().as_ref().is_some_and(|r| r.file == file)) { return; }
+    close();
+    let c = std::env::current_exe().and_then(|e| Command::new(e).arg(ARG).arg(MAIN.load(Relaxed).to_string()).arg(file).stdin(Stdio::piped()).spawn());
+    if let Ok(child) = c { NOW.with(|n| *n.borrow_mut() = Some(Run { child, file: file.into(), going: false, turn: 0 })); }
+}
+
+/// Serve ancora aprire il lettore per questo file?
+fn wanted(file: &Path) -> bool { NOW.with(|n| n.borrow().as_ref().is_none_or(|r| r.file != file)) && BAD.with(|b| b.borrow().as_deref() != Some(file)) }
+
+/// Apre il file in anticipo: può volerci qualche secondo, e così al clic il video parte subito.
+pub fn prepare(file: &Path) { if wanted(file) { open_for(file); if NOW.with(|n| n.borrow().is_none()) { BAD.with(|b| *b.borrow_mut() = Some(file.into())); } } }
+
 /// `at`: dove far vedere il video, in pixel della finestra. Vuoto per i soli audio.
 pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>) -> bool {
     stop();
+    open_for(file);
+    let turn = NOW.with(|n| n.borrow_mut().as_mut().map_or(0, |r| { r.turn += 1; r.going = true; r.turn }));
     let r = at.unwrap_or_default();
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let c = Command::new(exe).arg(ARG).arg(MAIN.load(Relaxed).to_string()).args([r.left, r.top, r.right - r.left, r.bottom - r.top].map(|v| v.to_string())).args([from, to].map(|v| v.to_string())).arg(file).spawn();
-    let Ok(c) = c else { return false };
-    NOW.with(|n| *n.borrow_mut() = Some(c));
-    true
+    // L'ordine resta in coda anche se il lettore sta ancora aprendo il file
+    let ok = say(&format!("{turn} {from} {to} {} {} {} {}\n", r.left, r.top, r.right - r.left, r.bottom - r.top));
+    if !ok { close(); }
+    ok
 }
 
 // ---------- La copia usa e getta ----------
 
-thread_local! { static PLAYER: RefCell<Option<IMFPMediaPlayer>> = const { RefCell::new(None) }; }
+/// Messaggio a noi stessi: un ordine dal programma, None per fermarsi
+const ORDER: u32 = WM_APP + 1;
+#[derive(Clone, Copy)]
+struct Order { turn: usize, from: f64, to: f64, place: [i32; 4] }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step { Still, Seeking, Playing, Shown }
+
+thread_local! {
+    static PLAYER: RefCell<Option<IMFPMediaPlayer>> = const { RefCell::new(None) };
+    static TODO: Cell<Option<Order>> = const { Cell::new(None) };
+    static STEP: Cell<Step> = const { Cell::new(Step::Still) };
+    static OPEN: Cell<bool> = const { Cell::new(false) };
+}
 static HOME: AtomicIsize = AtomicIsize::new(0);
 fn tell(m: u32, a: usize, b: isize) { unsafe { let _ = PostMessageW(Some(HWND(HOME.load(Relaxed) as *mut _)), m, WPARAM(a), LPARAM(b)); } }
+fn player() -> Option<IMFPMediaPlayer> { PLAYER.with(|p| p.borrow().clone()) }
+
+/// Solo se sta andando: da fermo il lettore risponde con un errore.
+unsafe fn pause(p: &IMFPMediaPlayer) { if p.GetState().is_ok_and(|s| s == MFP_MEDIAPLAYER_STATE_PLAYING) { let _ = p.Pause(); } }
+
+/// Va all'inizio del pezzo; il via vero arriva quando c'è (vedi `Events`).
+fn seek() {
+    let (Some(p), Some(o)) = (player(), TODO.with(|t| t.get())) else { return };
+    STEP.with(|s| s.set(Step::Seeking));
+    unsafe {
+        pause(&p);
+        if p.SetPosition(&GUID::zeroed(), &PROPVARIANT::from((o.from * 1e7) as i64)).is_err() { tell(WM_PLAY_END, 0, 1); }
+    }
+}
 
 #[implement(IMFPMediaPlayerCallback)]
 struct Events;
@@ -65,45 +136,102 @@ struct Events;
 impl IMFPMediaPlayerCallback_Impl for Events_Impl {
     fn OnMediaPlayerEvent(&self, e: *const MFP_EVENT_HEADER) {
         let Some(e) = (unsafe { e.as_ref() }) else { return };
-        let bad = e.hrEvent.is_err() || e.eEventType == MFP_EVENT_TYPE_ERROR;
-        if !bad && e.eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET {
-            if let Some(p) = e.pMediaPlayer.as_ref() { unsafe { let _ = p.Play(); } }
-        } else if bad || e.eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED { tell(WM_PLAY_END, bad as usize, 0); }
+        // Se non riescono la pausa o il primo fotogramma in anticipo, il video va lo stesso
+        if e.hrEvent.is_err() && matches!(e.eEventType, MFP_EVENT_TYPE_PAUSE | MFP_EVENT_TYPE_FRAME_STEP) { return; }
+        if e.hrEvent.is_err() || e.eEventType == MFP_EVENT_TYPE_ERROR { return tell(WM_PLAY_END, 0, 1); }
+        match e.eEventType {
+            MFP_EVENT_TYPE_MEDIAITEM_SET => {
+                OPEN.with(|o| o.set(true));
+                if TODO.with(|t| t.get()).is_some() { seek(); } else if let Some(p) = player() {
+                    // Decodifica già il primo fotogramma, senza audio: è la parte lenta
+                    unsafe { let _ = p.FrameStep(); }
+                }
+            }
+            MFP_EVENT_TYPE_POSITION_SET if STEP.with(|s| s.get()) == Step::Seeking => {
+                STEP.with(|s| s.set(Step::Playing));
+                if let Some(p) = player() { unsafe { let _ = p.Play(); } }
+            }
+            MFP_EVENT_TYPE_PLAYBACK_ENDED => if let Some(o) = TODO.with(|t| t.get()) { tell(WM_PLAY_END, o.turn, 0); },
+            _ => {}
+        }
     }
 }
 
 type Create = unsafe extern "system" fn(PCWSTR, windows::core::BOOL, i32, *mut std::ffi::c_void, HWND, *mut *mut std::ffi::c_void) -> HRESULT;
 
+fn order(l: &str) -> Option<Order> {
+    let v: Vec<f64> = l.split_whitespace().map_while(|x| x.parse().ok()).collect();
+    (v.len() == 7).then(|| Order { turn: v[0] as usize, from: v[1], to: v[2], place: [3, 4, 5, 6].map(|i| v[i] as i32) })
+}
+
 /// Parte al posto del programma quando il primo argomento è `ARG`.
 pub fn serve() {
     let a: Vec<_> = std::env::args_os().skip(2).collect();
-    let n = |i: usize| a.get(i).and_then(|v| v.to_str()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-    let Some(file) = a.get(7) else { return };
-    let home = a[0].to_str().and_then(|v| v.parse::<isize>().ok()).unwrap_or(0);
+    let (Some(home), Some(file)) = (a.first().and_then(|v| v.to_str()).and_then(|v| v.parse::<isize>().ok()), a.get(1)) else { return };
     HOME.store(home, Relaxed);
     let main = HWND(home as *mut _);
     unsafe {
         if !IsWindow(Some(main)).as_bool() { return; }
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(player) = open(main, Path::new(file), [1, 2, 3, 4].map(|i| n(i) as i32), n(5), n(6)) else { return tell(WM_PLAY_END, 1, 0) };
-        SetTimer(None, 0, 40, None);
+        // La coda dei messaggi deve esistere prima che qualcuno ci scriva
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            if m.message == WM_TIMER && m.hwnd.is_invalid() {
-                // Se il programma si chiude, si chiude anche questo
-                if !IsWindow(Some(main)).as_bool() { break; }
-                // Il numero sta dopo gli 8 byte del tipo
-                if let Some(t) = player.GetPosition(&GUID::zeroed()).ok().map(|v| *(&v as *const PROPVARIANT as *const i64).add(1)) { tell(WM_PLAY_AT, 0, (t / 10_000) as isize); }
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        let me = GetCurrentThreadId();
+        std::thread::spawn(move || {
+            for l in std::io::stdin().lines().map_while(Result::ok) {
+                let _ = PostThreadMessageW(me, ORDER, WPARAM(0), LPARAM(order(&l).map_or(0, |o| Box::into_raw(Box::new(o)) as isize)));
             }
+            // Il programma non c'è più: si chiude anche questo
+            std::process::exit(0);
+        });
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(view) = open(Path::new(file)) else { return tell(WM_PLAY_END, 0, 1) };
+        SetTimer(None, 0, 15, None);
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.hwnd.is_invalid() && m.message == ORDER {
+                let o = (m.lParam.0 != 0).then(|| *Box::from_raw(m.lParam.0 as *mut Order));
+                TODO.with(|t| t.set(o));
+                let _ = ShowWindow(view, SW_HIDE);
+                if o.is_some() { if OPEN.with(|o| o.get()) { seek(); } } else {
+                    STEP.with(|s| s.set(Step::Still));
+                    if let Some(p) = player() { pause(&p); }
+                }
+            }
+            if m.hwnd.is_invalid() && m.message == WM_TIMER { watch(main, view); }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        let _ = player.Shutdown();
     }
 }
 
-/// Il riquadro del video. Non disegna mai uno sfondo suo: finché il lettore non ha un'immagine, e mentre si
-/// chiude, sotto resta il fotogramma fermo. (Un controllo STATIC qui si colorava di bianco.)
+/// Dice al programma a che punto siamo e si ferma alla fine del pezzo.
+unsafe fn watch(main: HWND, view: HWND) {
+    let step = STEP.with(|s| s.get());
+    if step != Step::Playing && step != Step::Shown { return; }
+    let (Some(p), Some(o)) = (player(), TODO.with(|t| t.get())) else { return };
+    // Il numero sta dopo gli 8 byte del tipo
+    let Some(t) = p.GetPosition(&GUID::zeroed()).ok().map(|v| *(&v as *const PROPVARIANT as *const i64).add(1) as f64 / 1e7) else { return };
+    if step == Step::Playing {
+        if t <= o.from { return; }
+        // Compare solo quando il video si muove: fino ad allora si vede il fotogramma fermo del programma.
+        // Entra nella sua finestra adesso e non prima, perché aprendo il file l'avrebbe rallentata.
+        let [x, y, w, h] = o.place;
+        if w > 0 {
+            SetWindowLongPtrW(view, GWL_STYLE, (WS_CHILD | WS_DISABLED).0 as isize);
+            let _ = SetParent(view, Some(main));
+            let _ = SetWindowPos(view, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+            let _ = p.UpdateVideo();
+        }
+        STEP.with(|s| s.set(Step::Shown));
+    }
+    tell(WM_PLAY_AT, o.turn, (t * 1000.0) as isize);
+    if t >= o.to {
+        STEP.with(|s| s.set(Step::Still));
+        let _ = p.Pause();
+        tell(WM_PLAY_END, o.turn, 0);
+    }
+}
+
+/// Il riquadro del video. Non disegna mai uno sfondo suo, che si vedrebbe come un lampo.
 unsafe extern "system" fn screen(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_ERASEBKGND => LRESULT(1),
@@ -111,22 +239,22 @@ unsafe extern "system" fn screen(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(h, &mut ps);
             let _ = EndPaint(h, &ps);
-            // Copiato fuori: il lettore può mandare altri messaggi mentre ridisegna
-            if let Some(p) = PLAYER.with(|p| p.borrow().clone()) { let _ = p.UpdateVideo(); }
+            if OPEN.with(|o| o.get()) { if let Some(p) = player() { let _ = p.UpdateVideo(); } }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, wp, lp),
     }
 }
 
-unsafe fn open(main: HWND, file: &Path, [x, y, wi, he]: [i32; 4], from: f64, to: f64) -> windows::core::Result<IMFPMediaPlayer> {
+/// Apre il file, fermo e nascosto. Ritorna il riquadro.
+unsafe fn open(file: &Path) -> windows::core::Result<HWND> {
     // Caricato a mano: alcune edizioni di Windows non ce l'hanno e il resto deve funzionare lo stesso
     let lib = LoadLibraryExW(w!("mfplay.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
     let f = GetProcAddress(lib, windows::core::s!("MFPCreateMediaPlayer")).ok_or(E_NOTIMPL)?;
     let create: Create = std::mem::transmute(f);
     let wc = WNDCLASSW { lpfnWndProc: Some(screen), lpszClassName: w!("MultiToolVideo"), ..Default::default() };
     RegisterClassW(&wc);
-    let view = CreateWindowExW(WS_EX_NOPARENTNOTIFY, w!("MultiToolVideo"), None, WS_CHILD | WS_DISABLED | if wi > 0 { WS_VISIBLE } else { WINDOW_STYLE(0) }, x, y, wi, he, Some(main), None, None, None)?;
+    let view = CreateWindowExW(WS_EX_NOPARENTNOTIFY | WS_EX_TOOLWINDOW, w!("MultiToolVideo"), None, WS_POPUP | WS_DISABLED, 0, 0, 640, 360, None, None, None, None)?;
     let cb: IMFPMediaPlayerCallback = Events.into();
     let mut raw = std::ptr::null_mut();
     create(PCWSTR::null(), false.into(), 0, cb.as_raw(), view, &mut raw).ok()?;
@@ -134,13 +262,8 @@ unsafe fn open(main: HWND, file: &Path, [x, y, wi, he]: [i32; 4], from: f64, to:
     let w = wide(file);
     let mut item = None;
     player.CreateMediaItemFromURL(PCWSTR(w.as_ptr()), true, 0, Some(&mut item))?;
-    let item = item.ok_or(E_FAIL)?;
-    // Oltre la durata esatta il lettore rifiuta: in quel caso si va fino in fondo
-    let units = GUID::zeroed();
-    let (a, b) = (PROPVARIANT::from((from * 1e7) as i64), PROPVARIANT::from((to * 1e7) as i64));
-    let (u, pa) = if from > 0.0 { (Some(&units as *const GUID), Some(&a as *const PROPVARIANT)) } else { (None, None) };
-    if item.SetStartStopPosition(u, pa, Some(&units), Some(&b)).is_err() { item.SetStartStopPosition(u, pa, None, None)?; }
     PLAYER.with(|p| *p.borrow_mut() = Some(player.clone()));
-    player.SetMediaItem(&item)?;
-    Ok(player)
+    // Il pezzo non si dice al lettore: rifiuta una fine uguale alla durata, e cambiarlo vorrebbe dire riaprire tutto
+    player.SetMediaItem(&item.ok_or(E_FAIL)?)?;
+    Ok(view)
 }

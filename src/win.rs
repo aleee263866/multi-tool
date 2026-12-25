@@ -15,7 +15,8 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, SW_SHOWNORMAL};
 
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
@@ -483,3 +484,12 @@ pub fn windows_dir() -> &'static Path {
     static W: OnceLock<PathBuf> = OnceLock::new();
     W.get_or_init(|| PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())))
 }
+
+/// Il logo, nitido alla misura chiesta.
+pub fn logo(z: i32) -> HICON {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        LoadImageW(Some(inst), PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
+    }
+}
+pub fn free_icon(i: HICON) { if !i.is_invalid() { unsafe { let _ = DestroyIcon(i); } } }
