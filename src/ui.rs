@@ -857,6 +857,8 @@ impl Ui {
         out
     }
 
+    /// Da qui in poi forme e icone si disegnano velate: 1 è pieno. Le scritte no: quelle si sfumano col colore.
+    pub fn fade(&mut self, k: f32) { self.paint.fade = (k.clamp(0.0, 1.0) * 256.0) as u32; }
     pub fn mouse_at(&self) -> (f32, f32) { self.mouse }
     pub fn move_mouse(&mut self, m: (f32, f32)) { self.mouse = m; }
 

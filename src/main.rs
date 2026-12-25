@@ -144,7 +144,7 @@ fn main() {
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
             recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), parts_size: 0, born: std::time::Instant::now(), icon: icon((30.0 * s).round() as i32), carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], news: known, ready: None,
-            drag: None, shown: (u64::MAX, std::time::Instant::now()), area: ui::r(0.0, 0.0, 0.0, 0.0), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            drag: None, invite: Default::default(), shown: (u64::MAX, std::time::Instant::now()), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -548,21 +548,19 @@ fn animate(h: HWND) {
 }
 
 /// Trascinamento sopra la finestra: true se quello che arriva ci interessa.
-fn dragging(h: HWND, m: drag::Move, at: (i32, i32)) -> bool {
+fn dragging(h: HWND, m: drag::Move) -> bool {
     use drag::Move::*;
+    if let Enter(_) = m { play::stop(); }
     let ok = with(|a| {
-        let s = a.ui.s;
-        a.ui.move_mouse((at.0 as f32 / s, at.1 as f32 / s));
+        // Col file in mano non si clicca niente: i pulsanti sotto non devono accendersi
+        a.ui.move_mouse((-1.0, -1.0));
         match m {
-            Enter(l) => { a.drag = Some(l); true }
+            Enter(l) => { a.greet(l); true }
             Over => a.drag.is_some(),
             Leave => { a.drag = None; true }
             Drop => {
                 let Some(l) = a.drag.take() else { return false };
-                match a.dropped_on(&l) {
-                    Some((p, k)) => { a.ask = Some(l); a.cmds.push(Cmd::Do(p, k)); }
-                    None => a.route(l, false),
-                }
+                a.route(l, false);
                 true
             }
         }

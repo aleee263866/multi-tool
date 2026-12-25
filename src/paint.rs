@@ -11,6 +11,8 @@ pub struct Paint {
     h: i32,
     /// Zona dove si può disegnare: sinistra, alto, destra, basso
     clip: [i32; 4],
+    /// Quanto si vede quello che si disegna: 256 pieno, meno mentre compare o sparisce
+    pub fade: u32,
     /// Icone già calcolate: quanto è coperto ogni pixel, da 0 a 256
     icons: HashMap<(usize, u32), (i32, Box<[u16]>)>,
 }
@@ -25,7 +27,7 @@ fn over(a: u32, c: u32, k: u32) -> u32 {
 fn parts(v: f32) -> u32 { (v.clamp(0.0, 1.0) * 256.0 + 0.5) as u32 }
 
 impl Paint {
-    pub fn new() -> Paint { Paint { bits: std::ptr::null_mut(), w: 0, h: 0, clip: [0; 4], icons: HashMap::new() } }
+    pub fn new() -> Paint { Paint { bits: std::ptr::null_mut(), w: 0, h: 0, clip: [0; 4], fade: 256, icons: HashMap::new() } }
 
     /// `bits` deve restare valido, e grande w per h, finché non si chiama di nuovo.
     pub fn target(&mut self, bits: *mut u32, w: i32, h: i32) { (self.bits, self.w, self.h) = (bits, w, h); self.clip(None); }
@@ -47,7 +49,14 @@ impl Paint {
     }
 
     #[inline]
-    fn dot(&mut self, x: i32, y: i32, c: Color, k: u32) { if k > 0 { if let Some(p) = self.row(y, x, x + 1).first_mut() { *p = over(*p, c, k); } } }
+    fn dot(&mut self, x: i32, y: i32, c: Color, k: u32) { let k = k * self.fade >> 8; if k > 0 { if let Some(p) = self.row(y, x, x + 1).first_mut() { *p = over(*p, c, k); } } }
+
+    #[inline]
+    fn span(&mut self, y: i32, l: i32, r: i32, c: Color) {
+        let k = self.fade;
+        let q = self.row(y, l, r);
+        if k >= 256 { q.fill(c); } else { for p in q { *p = over(*p, c, k); } }
+    }
 
     /// Rettangolo, pieno se `alpha` è 256.
     pub fn rect(&mut self, [l, t, r, b]: [i32; 4], c: Color, alpha: u32) {
@@ -69,11 +78,11 @@ impl Paint {
             let dy = (y - t).min(b - 1 - y);
             let edge = dy < lw;
             if dy >= z {
-                if let Some((c, n)) = line { self.row(y, l, l + n).fill(c); self.row(y, r - n, r).fill(c); }
-                if let Some(c) = fill { self.row(y, l + lw, r - lw).fill(c); }
+                if let Some((c, n)) = line { self.span(y, l, l + n, c); self.span(y, r - n, r, c); }
+                if let Some(c) = fill { self.span(y, l + lw, r - lw, c); }
                 continue;
             }
-            if let Some(c) = if edge { line.map(|x| x.0) } else { fill } { self.row(y, l + z, r - z).fill(c); }
+            if let Some(c) = if edge { line.map(|x| x.0) } else { fill } { self.span(y, l + z, r - z, c); }
             for i in 0..z {
                 // Distanza dal bordo tondo: negativa dentro
                 let (ax, ay) = (rad - i as f32 - 0.5, rad - dy as f32 - 0.5);

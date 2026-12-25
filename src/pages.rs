@@ -221,10 +221,10 @@ pub struct App {
     pub ask: Option<Load>,
     /// Quello che si sta trascinando sopra la finestra in questo momento
     pub drag: Option<Load>,
+    /// Cosa dire mentre lo si trascina: l'invito e i nomi. Resta anche dopo, finché sfuma
+    pub invite: (String, String),
     /// Da quando si vede la schermata attuale, per farla entrare morbida
     pub shown: (u64, Instant),
-    /// Dove sta il contenuto, per capire su quale azione si lascia il file
-    pub area: R,
     pub undo: Option<(usize, Vec<PathBuf>)>,
     pub peek: peek::Shared,
     pub typed: (String, Instant),
@@ -310,6 +310,10 @@ fn serves(p: &std::path::Path) -> bool {
     d.contains("\\appdata\\") && !d.contains("\\temp")
 }
 
+fn names(v: &[PathBuf]) -> String {
+    match v { [p] => win::file_name(p), v => format!("{} elementi: {}", v.len(), v.iter().take(3).map(|p| win::file_name(p)).collect::<Vec<_>>().join(", ")) }
+}
+
 /// Posizione dell'azione numero n, su due colonne.
 fn tile_at(c: R, n: usize) -> R {
     let w = (c.w - 12.0) / 2.0;
@@ -360,14 +364,14 @@ impl App {
 
     /// La pagina aperta prende volentieri questi file?
     fn takes(&self, l: &Load) -> bool {
-        let Load::Files(v) = l else { return false };
         if self.ask.is_some() { return false; }
+        let Load::Files(v) = l else { return self.page == YOUTUBE };
         let all = expand(v.clone());
         if all.is_empty() { return false; }
         match self.page {
             CONVERT | COMPRESS | PDF => { let s = self.slot(); all.iter().all(|p| self.fits(s, p, None)) }
             PHONE => true,
-            CUT => all.len() == 1 && matches!(media::kind(&all[0]), Some(Kind::Video | Kind::Audio)),
+            CUT => all.len() == 1 && matches!(media::kind(&all[0]), Some(Kind::Video | Kind::Audio)) && !self.jobs[CUT].running(),
             OCR => all.len() == 1 && media::kind(&all[0]) == Some(Kind::Image) && !self.jobs[OCR].running(),
             LOCK => v.len() == 1,
             DISK => v.len() == 1 && v[0].is_dir() && !self.jobs[DISK].running(),
@@ -378,7 +382,7 @@ impl App {
     /// Qualcosa arrivato da fuori: se la pagina aperta lo vuole lo prende, altrimenti chiede cosa farne.
     pub fn route(&mut self, l: Load, always_ask: bool) {
         if !always_ask && self.takes(&l) {
-            let Load::Files(v) = l else { return };
+            let Load::Files(v) = l else { self.ask = Some(l); self.cmds.push(Cmd::Do(self.page, 0)); return };
             match self.page {
                 PHONE => self.share(expand(v)),
                 CUT | LOCK | OCR | DISK => { self.ask = Some(Load::Files(v)); self.cmds.push(Cmd::Do(self.page, 0)); }
@@ -389,10 +393,33 @@ impl App {
         self.ask = Some(l);
     }
 
-    /// Azione sotto il mouse mentre si trascina: Some(None) è la zona "decido dopo".
-    pub fn dropped_on(&self, l: &Load) -> Option<(usize, usize)> {
-        let m = self.ui.mouse_at();
-        Self::choices(l).iter().enumerate().find(|(n, _)| tile_at(self.area, *n).has(m)).map(|(_, c)| (c.3, c.4))
+    /// Qualcosa è arrivato sopra la finestra: la pagina resta dov'è e un invito dice cosa succede a lasciarlo.
+    pub fn greet(&mut self, l: Load) {
+        let what = match &l { Load::Link(u) => u.clone(), Load::Files(v) => names(v) };
+        let t = if !self.takes(&l) { "Lascia qui, poi scegli cosa farne".to_string() } else { match self.page {
+            YOUTUBE => "Lascia qui per scaricarlo".into(),
+            LOCK => "Lascia qui per vedere chi lo blocca".into(),
+            CUT => "Lascia qui per tagliarlo".into(),
+            OCR => "Lascia qui per leggere il testo".into(),
+            DISK => "Lascia qui per vedere cosa occupa spazio".into(),
+            PHONE => "Lascia qui per mandarlo al telefono".into(),
+            p => format!("Lascia qui per aggiungere a {}", tools()[p].name),
+        } };
+        self.invite = (t, what);
+        self.drag = Some(l);
+    }
+
+    /// L'invito, al centro di `a`. `k`: quanto è comparso, `bg`: il colore che ha sotto.
+    fn invitation(&mut self, a: R, k: f32, bg: Color) {
+        let th = self.ui.th;
+        let (t, what) = self.invite.clone();
+        let m = a.y + a.h / 2.0;
+        // La freccia scende mentre compare: è il gesto da fare
+        self.ui.fade(k);
+        self.ui.icon(ic::DOWNLOAD, a.x + a.w / 2.0 - 14.0, m - 50.0 - (1.0 - k) * 14.0, 28.0, th.acc_text);
+        self.ui.fade(1.0);
+        self.ui.text(r(a.x + 16.0, m - 8.0, a.w - 32.0, 26.0), &t, 17.0, 600, mix(bg, th.text, k), Align::Center);
+        self.ui.text(r(a.x + 24.0, m + 20.0, a.w - 48.0, 20.0), &what, 13.0, 400, mix(bg, th.muted, k), Align::Center);
     }
 
     pub fn share(&mut self, f: Vec<PathBuf>) {
@@ -440,43 +467,23 @@ impl App {
 
     fn sheet(&mut self, c: R) {
         let th = self.ui.th;
-        let dragging = self.drag.is_some();
-        let Some(l) = self.drag.clone().or_else(|| self.ask.clone()) else { return };
-        let here = dragging && self.takes(&l);
+        let Some(l) = self.ask.clone() else { return };
         self.ui.text(r(c.x, 24.0, c.w, 34.0), "Cosa ci faccio?", 23.0, 600, th.text, Align::Left);
         let what = match &l {
             Load::Link(u) => u.clone(),
-            Load::Files(v) => match v.as_slice() { [p] => win::file_name(p), v => format!("{} elementi: {}", v.len(), v.iter().take(3).map(|p| win::file_name(p)).collect::<Vec<_>>().join(", ")) },
+            Load::Files(v) => names(v),
         };
         self.ui.path_text(r(c.x, 57.0, c.w, 22.0), &what, 14.0, th.muted);
         let v = Self::choices(&l);
-        let m = self.ui.mouse_at();
         let start = self.shown.1;
         for (n, (t, sub, icon, page, mode)) in v.iter().enumerate() {
             let a = tile_at(c, n);
             // Entrano uno dopo l'altro, in fretta
             let e = self.ui.since(start, 40.0 + n as f32 * 35.0, 190.0);
-            if self.ui.tile(id("ask", n), a, icon, t, sub, e, dragging && a.has(m)) && !dragging { self.cmds.push(Cmd::Do(*page, *mode)); }
+            if self.ui.tile(id("ask", n), a, icon, t, sub, e, false) { self.cmds.push(Cmd::Do(*page, *mode)); }
         }
         let y = tile_at(c, v.len().div_ceil(2) * 2).y + 6.0;
-        let e = self.ui.since(start, 60.0 + v.len() as f32 * 35.0, 190.0);
-        if dragging {
-            let z = r(c.x, y, c.w, 96.0);
-            let on = z.has(m) || !(0..v.len()).any(|n| tile_at(c, n).has(m));
-            let k = self.ui.anim(id("zona", 0), on as u32 as f32, 130.0);
-            self.ui.round(z, 12.0, Some(mix(th.bg, th.acc_soft, k)), None);
-            self.ui.dashed(z, 12.0, mix(th.line, th.acc_text, k), 2.0);
-            let t = if !here { "Lascia qui e scegli con calma".to_string() } else { match self.page {
-                LOCK => "Lascia qui per vedere chi lo blocca".into(),
-                CUT => "Lascia qui per tagliarlo".into(),
-                OCR => "Lascia qui per leggere il testo".into(),
-                DISK => "Lascia qui per vedere cosa occupa spazio".into(),
-                PHONE => "Lascia qui per mandarlo al telefono".into(),
-                p => format!("Lascia qui per aggiungere a {}", tools()[p].name),
-            } };
-            self.ui.text(z, &t, 15.0, 600, mix(th.muted, th.text, k), Align::Center);
-            self.ui.veil(z.inset(-3.0, -3.0), th.bg, 1.0 - e);
-        } else if self.btn(id("ask-no", 0), c.x, y, 38.0, "Niente, lascia stare", None).0 { self.cmds.push(Cmd::DropAsk); }
+        if self.btn(id("ask-no", 0), c.x, y, 38.0, "Niente, lascia stare", None).0 { self.cmds.push(Cmd::DropAsk); }
     }
 
     /// Aggiunge file trascinati, incollati o scelti, tenendo solo quelli adatti allo strumento.
@@ -515,15 +522,17 @@ impl App {
         self.sidebar(fh);
         let cw = (fw - SIDE - 64.0).min(820.0);
         let c = r(SIDE + 32.0, 0.0, cw, fh);
-        self.area = c;
         let th = self.ui.th;
-        let sheet = self.ask.is_some() || self.drag.is_some();
+        let sheet = self.ask.is_some();
         // Schermata nuova: entra salendo di pochi pixel, in meno di due decimi
         let scan = self.page == DISK && self.scan.lock().unwrap().is_some();
         let key = if sheet { 999 } else { self.page as u64 | (self.set_tab as u64) << 8 | (self.disk_sub as u64) << 16 | (scan as u64) << 40 };
         if key != self.shown.0 { self.shown = (key, self.ui.now); }
         let t = self.ui.since(self.shown.1, 0.0, 190.0);
-        self.ui.hold = t < 1.0;
+        let k = self.ui.anim(id("invito", 0), self.drag.is_some() as u32 as f32, 170.0);
+        // La Home ha già il suo riquadro: risponde quello
+        let cover = k > 0.01 && (sheet || self.page != HOME);
+        self.ui.hold = t < 1.0 || cover;
         self.ui.dy = (1.0 - t) * 10.0;
         if sheet { self.sheet(c); } else {
             let t = &tools()[self.page];
@@ -549,6 +558,17 @@ impl App {
         }
         self.ui.dy = 0.0;
         self.ui.veil(r(SIDE, 0.0, fw - SIDE, fh), th.bg, 1.0 - t);
+        if cover {
+            // La pagina resta al suo posto, appena velata, con l'invito sopra
+            let a = r(SIDE, 0.0, fw - SIDE, fh);
+            self.ui.veil(a, th.bg, 0.72 * k);
+            self.ui.fade(k);
+            self.ui.dashed(a.inset(14.0 + (1.0 - k) * 8.0, 14.0 + (1.0 - k) * 8.0), 14.0, th.acc_text, 2.0);
+            let w = 420.0f32.min(a.w - 60.0);
+            let z = r(a.x + (a.w - w) / 2.0, (fh - 136.0) / 2.0 + (1.0 - k) * 12.0, w, 136.0);
+            self.ui.round(z, 14.0, Some(th.acc_soft), Some((th.acc_text, 1.0)));
+            self.invitation(z, k, th.acc_soft);
+        }
         self.ui.end();
     }
 
@@ -568,6 +588,14 @@ impl App {
         let cx = z.x + z.w / 2.0;
         if self.ui.primary(id("home", 0), r(cx - 146.0, m + 12.0, 146.0, 40.0), "Scegli file", Some(ic::FOLDER_OPEN), true) { self.cmds.push(Cmd::PickAny); }
         if self.ui.button(id("home", 1), r(cx + 10.0, m + 12.0, 136.0, 40.0), "Incolla", Some(ic::CLIPBOARD_PASTE)) { self.cmds.push(Cmd::PasteAny); }
+        // Mentre si trascina qualcosa è il riquadro a rispondere, il resto non si muove
+        let k = self.ui.anim(id("invito", 1), self.drag.is_some() as u32 as f32, 170.0);
+        if k > 0.01 {
+            self.ui.fade(k);
+            self.ui.round(z, 14.0, Some(th.acc_soft), None);
+            self.ui.dashed(z, 14.0, th.acc_text, 2.0);
+            self.invitation(z, k, th.acc_soft);
+        }
         let mut y = z.bottom() + 12.0;
         if self.clip_link.is_some() {
             let a = r(b.x, y, b.w, 56.0);
@@ -679,7 +707,7 @@ impl App {
         // con la finestra, a pixel interi: mezzi pixel qua e là farebbero sembrare un gruppo più stretto di un altro
         let (n, g, s) = (shown.len() as f32, groups as f32, self.ui.s);
         let (tight, wide) = ((30.0, 20.0, 18.0), (34.0, 22.0, 24.0));
-        let need = |(row, title, gap): (f32, f32, f32)| n * row + g * (title + gap) + gap;
+        let need = |(row, title, gap): (f32, f32, f32)| n * row + g * (title + gap) + gap + 6.0;
         let k = ((h - LOGO.bottom() - FOOT - need(tight)) / (need(wide) - need(tight))).clamp(-1.0, 1.0);
         let size = |a: f32, b: f32| ((a + (b - a) * k) * s).floor() / s;
         let (step, title, gap) = (size(tight.0, wide.0), size(tight.1, wide.1), size(tight.2, wide.2));
@@ -697,10 +725,12 @@ impl App {
         let held = self.carry(&slots, true);
         let mut places: Vec<(usize, R)> = vec![(HOME, LOGO)];
         for (n, a) in slots { places.push((n, self.glide(n, a, true))); }
+        // Il separatore sta a metà dello stacco, così non pesa sull'ultimo gruppo
+        self.ui.fill(r(22.0, h - 10.0 - step - (gap + 6.0) / 2.0, SIDE - 44.0, 1.0), th.line);
         places.push((SETTINGS, row(h - 10.0 - step)));
         // Quello in mano si disegna per ultimo, sopra gli altri
         places.sort_by_key(|p| held == Some(p.0));
-        let sheet = self.ask.is_some() || self.drag.is_some();
+        let sheet = self.ask.is_some();
         // Prima gli sfondi del mouse: l'evidenziatore ci passa sopra, o la riga appena scelta lo coprirebbe
         let mut under = vec![];
         for &(n, a) in &places {
