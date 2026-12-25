@@ -22,5 +22,5 @@ Trascina un file sulla finestra e vedi subito cosa ci puoi fare. I dettagli sono
 Rust e API di Windows, senza framework grafici: l'interfaccia è disegnata a mano in `src/ui.rs` e `src/paint.rs`.
 Per compilarlo serve [Rust](https://rustup.rs) su Windows: `cargo build --release`.
 
-Ogni modifica viene compilata e provata da GitHub su un Windows vero. Una versione nuova esce quando si carica
-un'etichetta come `v1.4.0`, uguale al numero in `Cargo.toml`; le novità mostrate nel programma vengono da `NOVITA.txt`.
+Per pubblicare una versione: si aggiorna il numero in `Cargo.toml` e si scrivono le novità in `NOVITA.txt`, poi su GitHub
+**Actions > Release > Run workflow**. GitHub compila, prova e pubblica da solo.
