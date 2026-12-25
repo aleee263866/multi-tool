@@ -1177,10 +1177,10 @@ impl App {
             if win::is_url(&t) && self.btn(id("qr-t", 1), x + 10.0, a.bottom() + 12.0, 40.0, "Apri il link", Some(ic::EXTERNAL_LINK)).0 { self.cmds.push(Cmd::OpenUrl(t)); }
             return;
         }
-        let side = (b.h - 170.0).clamp(246.0, 380.0);
+        let side = (b.h - 170.0).min(b.w * 0.4).clamp(246.0, 380.0);
         let lw = b.w - side - 24.0;
         let text = if self.qr_mode == 0 {
-            self.ui.edit(id("qr-text", 0), r(b.x, b.y + 54.0, lw, (side - 126.0).min(200.0)), "Scrivi o incolla qui", true)
+            self.ui.edit(id("qr-text", 0), r(b.x, b.y + 54.0, lw, 120.0), "Scrivi o incolla qui", true)
         } else {
             self.ui.text(r(b.x, b.y + 54.0, lw, 20.0), "Nome della rete", 14.0, 600, th.text, Align::Left);
             let n = self.ui.edit(id("qr-ssid", 0), r(b.x, b.y + 80.0, lw, 40.0), "Come appare sul telefono", false);
