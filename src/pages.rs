@@ -75,7 +75,7 @@ pub enum Cmd {
     PickLockFile, PickLockFolder, CloseHolder(lock::Holder), LockAgain,
     PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), RemoveComponents, Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
-    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews,
+    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews, Install, NoInstall,
 }
 
 /// Uno strumento al suo posto: pagina, visibile, sezione.
@@ -220,6 +220,8 @@ pub struct Config {
     /// Ultima volta che GitHub ha risposto (secondi dal 1970) e versione nuova trovata allora
     pub checked: u64,
     pub found: String,
+    /// Ha già detto no alla proposta di installarlo
+    pub stay_portable: bool,
 }
 
 fn config_path() -> PathBuf { win::local_data().join("impostazioni.txt") }
@@ -247,6 +249,7 @@ impl Config {
                 "controllo" => c.checked = v.parse().unwrap_or(0),
                 "controllo_automatico" => c.auto_check = v != "0",
                 "versione_nuova" => c.found = v.to_string(),
+                "resta_portatile" => c.stay_portable = v == "1",
                 "avviso_tray" => c.told_tray = v == "1",
                 _ => {}
             }
@@ -271,7 +274,7 @@ impl Config {
         let (tools, names) = write_order(&self.order);
         t += &format!("riservati={}\ntaglio_veloce={}\nstrumenti={tools}\nsezioni={names}\n", self.private as u8, self.fast_cut);
         if let Some(p) = self.place { t += &format!("finestra={}\n", p.map(|x| x.to_string()).join(",")); }
-        t += &format!("controllo={}\ncontrollo_automatico={}\nversione_nuova={}\n", self.checked, self.auto_check as u8, self.found);
+        t += &format!("controllo={}\ncontrollo_automatico={}\nversione_nuova={}\nresta_portatile={}\n", self.checked, self.auto_check as u8, self.found, self.stay_portable as u8);
         for (k, c) in &self.keys { t += &format!("tasto_{k}={}\n", c.save()); }
         let _ = std::fs::create_dir_all(win::local_data());
         // Prima un file nuovo, poi lo scambio: se salta la corrente le impostazioni restano intere
@@ -355,6 +358,8 @@ pub struct App {
     pub set_tab: usize,
     pub autostart: bool,
     pub send_to: bool,
+    /// Gira da un file qualsiasi, e su questo PC non è installato
+    pub loose: bool,
     pub parts_size: u64,
     pub born: Instant,
     pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
@@ -715,7 +720,9 @@ impl App {
         let start = self.shown.1;
         let shown: Vec<Slot> = self.cfg.order.0.iter().filter(|t| t.on || self.tidy).copied().collect();
         let rows = shown.len().div_ceil(4).max(1) as f32;
-        let link = if self.clip_link.is_some() { 68.0 } else { 0.0 };
+        // Un avviso alla volta: il link appena copiato viene prima
+        let offer = self.loose && !self.cfg.stay_portable && self.clip_link.is_none() && !self.tidy;
+        let link = if self.clip_link.is_some() || offer { 68.0 } else { 0.0 };
         let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
@@ -734,8 +741,15 @@ impl App {
             self.ui.text(r(a.x + 52.0, a.y, a.w - 230.0, a.h), "Hai copiato un link di YouTube", 14.0, 400, th.text, Align::Left);
             if self.ui.primary(id("home", 2), r(a.right() - 130.0, a.y + 9.0, 92.0, 38.0), "Scarica", None, true) { if let Some(u) = self.clip_link.take() { self.ask = Some(Load::Link(u)); self.cmds.push(Cmd::Do(YOUTUBE, 0)); } }
             if self.ui.icon_button(id("home", 3), r(a.right() - 34.0, a.y + 13.0, 30.0, 30.0), ic::X, true) { self.clip_link = None; }
-            y += link;
+        } else if offer {
+            let a = r(b.x, y, b.w, 56.0);
+            self.ui.round(a, 10.0, Some(th.acc_soft), None);
+            self.ui.icon(ic::DOWNLOAD, a.x + 18.0, a.y + 18.0, 20.0, th.acc_text);
+            self.ui.text(r(a.x + 52.0, a.y, a.w - 230.0, a.h), "Installalo: lo trovi nel menu Start, con le tue impostazioni", 14.0, 400, th.text, Align::Left);
+            if self.ui.primary(id("home", 4), r(a.right() - 130.0, a.y + 9.0, 92.0, 38.0), "Installa", None, true) { self.cmds.push(Cmd::Install); }
+            if self.ui.icon_button(id("home", 5), r(a.right() - 34.0, a.y + 13.0, 30.0, 30.0), ic::X, true) { self.cmds.push(Cmd::NoInstall); }
         }
+        y += link;
         self.head(b.x, y + 4.0, "Strumenti");
         let hidden = self.cfg.order.0.iter().filter(|t| !t.on).count();
         let label = match (self.tidy, hidden) { (true, _) => "Fatto".to_string(), (_, 0) => "Personalizza".into(), (_, 1) => "Personalizza (1 nascosto)".into(), (_, n) => format!("Personalizza ({n} nascosti)") };
@@ -2066,12 +2080,12 @@ impl App {
 
     fn general(&mut self, area: R) {
         const RH: f32 = 48.0;
-        const TOTAL: f32 = 8.0 * RH + 4.0 * (25.0 + 14.0) + 38.0 + 16.0;
+        let total = (8.0 + self.loose as u8 as f32) * RH + 4.0 * (25.0 + 14.0) + 38.0 + 16.0;
         let th = self.ui.th;
         // Quando scorre arriva fino al bordo della finestra
         let area = r(area.x, area.y, area.w, area.h + 16.0);
-        let off = self.ui.scroll("generali", area, TOTAL, RH, true);
-        let b = r(area.x, area.y - off, area.w - if TOTAL > area.h { 16.0 } else { 0.0 }, area.h);
+        let off = self.ui.scroll("generali", area, total, RH, true);
+        let b = r(area.x, area.y - off, area.w - if total > area.h { 16.0 } else { 0.0 }, area.h);
 
         let (q, y) = self.group(b, b.y, "Aspetto", 2, RH);
         const LOOKS: [&str; 3] = ["Come Windows", "Chiaro", "Scuro"];
@@ -2092,13 +2106,19 @@ impl App {
         }
         self.label(q[1], "Colore", hovered.unwrap_or(ACCENTS[self.cfg.accent]), 190.0);
 
-        let (q, y) = self.group(b, y, "Windows", 3, RH);
+        let (q, y) = self.group(b, y, "Windows", 3 + self.loose as usize, RH);
         let on = self.autostart;
         if self.toggle(q[0], "Parte con Windows", "Si avvia in silenzio, vicino all'orologio", "auto", on) { self.cmds.push(Cmd::Autostart(!on)); }
         let on = self.send_to;
         if self.toggle(q[1], "Menu Invia a", "Tasto destro su un file, Invia a, Multi-Tool", "sendto", on) { self.cmds.push(Cmd::SendTo(!on)); }
         let on = self.cfg.private;
         if self.toggle(q[2], "Appunti riservati", "QR e testi copiati non restano in Win+V", "priv", on) { self.cfg.private = !on; self.cmds.push(Cmd::SaveConfig); }
+
+        if self.loose {
+            let (w, click) = self.at_end(q[3], id("install", 0), "Installa", false);
+            self.label(q[3], "Installa su questo PC", "Lo trovi nel menu Start e si toglie come ogni altra app", w);
+            if click { self.cmds.push(Cmd::Install); }
+        }
 
         let (q, y) = self.group(b, y, "Aggiornamenti", 2, RH);
         let on = self.cfg.auto_check;
@@ -2124,7 +2144,7 @@ impl App {
         let (c, x) = self.btn(id("quit", 0), b.x, y, 38.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));
         if c { self.cmds.push(Cmd::Quit); }
         self.ui.text(r(x + 16.0, y, b.right() - x - 18.0, 38.0), "Icone Lucide, licenza ISC", 12.5, 400, th.muted, Align::Right);
-        self.ui.scrolled("generali", area, TOTAL);
+        self.ui.scrolled("generali", area, total);
     }
 
     /// Riga degli aggiornamenti: a che punto siamo, e il pulsante che serve adesso. Le novità stanno nel riquadro della barra.

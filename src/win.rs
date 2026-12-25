@@ -37,15 +37,15 @@ pub fn home() -> PathBuf {
 
 pub fn downloads() -> PathBuf { known(&FOLDERID_Downloads, "Downloads") }
 
-fn known(id: &windows::core::GUID, name: &str) -> PathBuf {
+fn known(id: &windows::core::GUID, name: &str) -> PathBuf { shell_folder(id).unwrap_or_else(|| home().join(name)) }
+
+fn shell_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe {
-        if let Ok(p) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
-            let path = PathBuf::from(OsString::from_wide(p.as_wide()));
-            CoTaskMemFree(Some(p.0 as *const c_void));
-            return path;
-        }
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = PathBuf::from(OsString::from_wide(p.as_wide()));
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        Some(path)
     }
-    home().join(name)
 }
 
 // ---------- Crittografia (quella di Windows) ----------
@@ -358,33 +358,32 @@ pub fn bin_size() -> (u64, u64) {
 /// La conferma la chiede Windows.
 pub fn empty_bin(owner: HWND) { unsafe { let _ = SHEmptyRecycleBinW(Some(owner), None, SHERB_NOSOUND); } }
 
-// ---------- Menu "Invia a" ----------
+// ---------- Collegamenti: menu "Invia a" e menu Start ----------
 
-fn send_to_link() -> Option<PathBuf> {
-    unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_SendTo, KF_FLAG_DEFAULT, None).ok()?;
-        let path = PathBuf::from(OsString::from_wide(p.as_wide()));
-        CoTaskMemFree(Some(p.0 as *const c_void));
-        Some(path.join("Multi-Tool.lnk"))
-    }
-}
+fn send_to_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_SendTo)?.join("Multi-Tool.lnk")) }
+fn start_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_Programs)?.join("Multi-Tool.lnk")) }
 
 pub fn send_to() -> bool { send_to_link().is_some_and(|p| p.exists()) }
 
-pub fn set_send_to(on: bool) {
-    let Some(link) = send_to_link() else { return };
-    if !on { let _ = std::fs::remove_file(link); return; }
-    let Ok(exe) = std::env::current_exe() else { return };
-    let (e, l) = (wide(&exe), wide(&link));
+/// Il collegamento a `exe` nel menu "Invia a", o niente.
+pub fn set_send_to(exe: Option<&Path>) -> bool { set_link(send_to_link(), exe, "Converti, comprimi o unisci con Multi-Tool") }
+
+/// Lo stesso nel menu Start.
+pub fn set_start(exe: Option<&Path>) -> bool { set_link(start_link(), exe, "I tuoi strumenti, sempre a portata di mano") }
+
+fn set_link(link: Option<PathBuf>, exe: Option<&Path>, about: &str) -> bool {
+    let Some(link) = link else { return false };
+    let Some(exe) = exe else { return !link.exists() || std::fs::remove_file(link).is_ok() };
+    let (e, l, a) = (wide(exe), wide(&link), wide(about));
     unsafe {
         let run = || -> windows::core::Result<()> {
             let s: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             s.SetPath(PCWSTR(e.as_ptr()))?;
-            s.SetDescription(w!("Converti, comprimi o unisci con Multi-Tool"))?;
+            s.SetDescription(PCWSTR(a.as_ptr()))?;
             let f: IPersistFile = s.cast()?;
             f.Save(PCWSTR(l.as_ptr()), true)
         };
-        let _ = run();
+        run().is_ok()
     }
 }
 
@@ -396,16 +395,45 @@ pub fn autostart() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
-pub fn set_autostart(on: bool) {
-    unsafe {
-        if on {
-            let Ok(exe) = std::env::current_exe() else { return };
-            let v = wide(format!("\"{}\" --tray", exe.display()));
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"), REG_SZ.0, Some(v.as_ptr() as *const c_void), (v.len() * 2) as u32);
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"));
-        }
+/// Fa partire `exe` insieme a Windows, o niente.
+pub fn set_autostart(exe: Option<&Path>) {
+    match exe {
+        Some(exe) => { set_text(RUN, "Multi-Tool", &format!("\"{}\" --tray", exe.display())); }
+        None => unsafe { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool")); },
     }
+}
+
+fn set_text(key: PCWSTR, name: &str, v: &str) -> bool {
+    let (n, v) = (wide(name), wide(v));
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, PCWSTR(n.as_ptr()), REG_SZ.0, Some(v.as_ptr() as *const c_void), (v.len() * 2) as u32).is_ok() }
+}
+
+fn set_number(key: PCWSTR, name: &str, v: u32) -> bool {
+    let n = wide(name);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, PCWSTR(n.as_ptr()), REG_DWORD.0, Some(&v as *const u32 as *const c_void), 4).is_ok() }
+}
+
+/// La voce in Impostazioni di Windows, App installate.
+const ENTRY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Multi-Tool");
+
+/// Scrive o aggiorna quella voce. `size` in byte.
+pub fn set_entry(exe: &Path, version: &str, size: u64, remove: &str, quiet: &str) -> bool {
+    let e = exe.display();
+    let dir = exe.parent().unwrap_or(exe).display().to_string();
+    let texts = [
+        ("DisplayName", "Multi-Tool".to_string()), ("DisplayVersion", version.into()), ("Publisher", "Multi-Tool".into()), ("DisplayIcon", e.to_string()), ("InstallLocation", dir),
+        ("UninstallString", format!("\"{e}\" {remove}")), ("QuietUninstallString", format!("\"{e}\" {remove} {quiet}")), ("URLInfoAbout", "https://github.com/aleee263866/multi-tool".into()),
+    ];
+    texts.iter().all(|(n, v)| set_text(ENTRY, n, v)) && [("EstimatedSize", (size / 1024) as u32), ("NoModify", 1), ("NoRepair", 1)].iter().all(|&(n, v)| set_number(ENTRY, n, v))
+}
+
+pub fn drop_entry() { unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, ENTRY); } }
+
+/// La versione scritta in quella voce.
+pub fn entry_version() -> Option<String> {
+    let mut b = [0u16; 64];
+    let mut n = std::mem::size_of_val(&b) as u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, ENTRY, w!("DisplayVersion"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut c_void), Some(&mut n)).is_ok().then(|| from_wide(&b)) }
 }
 
 pub fn system_is_dark() -> bool {
@@ -489,6 +517,8 @@ pub fn windows_dir() -> &'static Path {
 pub fn logo(z: i32) -> HICON {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        // Rimpicciolisce la misura più grande con cura; l'altra strada a volte seghetta i bordi
+        if let Ok(i) = windows::Win32::UI::Controls::LoadIconWithScaleDown(Some(inst), PCWSTR(1 as _), z, z) { return i; }
         LoadImageW(Some(inst), PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
     }
 }
