@@ -270,6 +270,7 @@ pub struct App {
     pub send_to: bool,
     pub parts_size: u64,
     pub born: Instant,
+    pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     /// Strumento che si sta spostando, e quando se n'è posato uno l'ultima volta
     pub carry: Option<Carry>,
     pub landed: Instant,
@@ -663,7 +664,9 @@ impl App {
     }
 
     fn sidebar(&mut self, h: f32) {
-        const TOP: f32 = 12.0;
+        // In cima il logo, che è anche il pulsante della Home
+        const LOGO: R = R { x: 10.0, y: 10.0, w: SIDE - 20.0, h: 52.0 };
+        const TOP: f32 = 64.0;
         const HEAD: f32 = 32.0;
         const FOOT: f32 = 62.0;
         let th = self.ui.th;
@@ -672,9 +675,9 @@ impl App {
         let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on).copied().collect();
         let groups = (0..GROUPS.len()).filter(|&g| shown.iter().any(|t| t.group == g)).count();
         // Con la finestra bassa le righe si stringono, così ci stanno sempre tutte
-        let step = ((h - TOP - FOOT - HEAD * groups as f32) / (shown.len() + 1) as f32).clamp(26.0, 36.0);
+        let step = ((h - TOP - FOOT - HEAD * groups as f32) / shown.len() as f32).clamp(26.0, 36.0);
         let row = |y: f32| r(10.0, y, SIDE - 20.0, step - 1.0);
-        let mut y = TOP + step;
+        let mut y = TOP;
         let mut slots = vec![];
         for (k, t) in shown.iter().enumerate() {
             if k == 0 || shown[k - 1].group != t.group {
@@ -685,7 +688,7 @@ impl App {
             y += step;
         }
         let held = self.carry(&slots, true);
-        let mut places: Vec<(usize, R)> = vec![(HOME, row(TOP))];
+        let mut places: Vec<(usize, R)> = vec![(HOME, LOGO)];
         for (n, a) in slots { places.push((n, self.glide(n, a, true))); }
         self.ui.fill(r(22.0, h - 56.0, SIDE - 44.0, 1.0), th.line);
         places.push((SETTINGS, r(10.0, h - 46.0, SIDE - 20.0, 35.0)));
@@ -694,8 +697,11 @@ impl App {
         if let Some(&(_, a)) = places.iter().find(|p| p.0 == self.page) {
             if held.is_some() { self.ui.set_anim(id("nav-qui", 0), a.y); }
             let y = self.ui.anim(id("nav-qui", 0), a.y, 190.0);
+            let a = r(a.x, a.y, a.w, self.ui.anim(id("nav-qui", 2), a.h, 190.0));
+            // Sotto il logo un grigio: sul rosso il coltellino si perderebbe
+            let soft = mix(th.acc_soft, th.hover, self.ui.anim(id("nav-qui", 3), (self.page == HOME) as u32 as f32, 190.0));
             let v = self.ui.anim(id("nav-qui", 1), !sheet as u32 as f32, 150.0);
-            if v > 0.01 { self.ui.round(r(a.x, y, a.w, a.h), 8.0, Some(mix(th.side, th.acc_soft, v)), None); }
+            if v > 0.01 { self.ui.round(r(a.x, y, a.w, a.h), 8.0, Some(mix(th.side, soft, v)), None); }
         }
         let fresh = self.news.lock().unwrap().next.is_some();
         // Quello in mano si disegna per ultimo, sopra gli altri
@@ -710,8 +716,14 @@ impl App {
             if mine { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
             else if hv > 0.01 { self.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
             let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
-            self.ui.icon(t.icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.muted, th.acc_text, v));
-            self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), t.name, 14.0, 400, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), Align::Left);
+            if n == HOME {
+                self.ui.app_icon(a.x + 9.0, a.y + 10.0, 32.0, self.icon);
+                self.ui.text(r(a.x + 52.0, a.y + 6.0, a.w - 60.0, 22.0), "Multi-Tool", 16.0, 600, th.text, Align::Left);
+                self.ui.text(r(a.x + 52.0, a.y + 27.0, a.w - 60.0, 18.0), t.name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
+            } else {
+                self.ui.icon(t.icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.muted, th.acc_text, v));
+                self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), t.name, 14.0, 400, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), Align::Left);
+            }
             if self.jobs[n].running() || (n == PHONE && self.srv.is_some()) || (n == SETTINGS && fresh) { self.ui.round(r(a.right() - 18.0, a.y + a.h / 2.0 - 4.0, 8.0, 8.0), 4.0, Some(th.acc_text), None); }
             if self.ui.show_focus && self.ui.focus == i { self.ui.round(a, 8.0, None, Some((th.text, 2.0))); }
             if click && held.is_none() { self.cmds.push(Cmd::GoTo(n)); }
