@@ -274,6 +274,8 @@ pub struct App {
     pub parts_size: u64,
     pub born: Instant,
     pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    /// Ingrandimento scelto in Windows: 1 al 100%. Quello del disegno (`ui.s`) cresce anche con la finestra
+    pub dpi: f32,
     /// Strumento che si sta spostando, e quando se n'è posato uno l'ultima volta
     pub carry: Option<Carry>,
     pub landed: Instant,
@@ -308,6 +310,12 @@ fn parse_color(t: &str) -> Option<Color> {
 fn serves(p: &std::path::Path) -> bool {
     let d = p.parent().map(|d| d.display().to_string().to_lowercase()).unwrap_or_default();
     d.contains("\\appdata\\") && !d.contains("\\temp")
+}
+
+/// Con la finestra grande cresce tutto insieme, a passi del 5%: più leggibile e senza mezzo schermo vuoto.
+fn zoom(w: f32, h: f32) -> f32 {
+    let k = (w / 1000.0).min(h / 680.0);
+    ((1.0 + (k - 1.0) * 0.6).clamp(1.0, 1.6) * 20.0).floor() / 20.0
 }
 
 fn names(v: &[PathBuf]) -> String {
@@ -515,13 +523,18 @@ impl App {
     }
 
     pub fn frame(&mut self, w: i32, h: i32, input: Input) {
+        let s = self.dpi * zoom(w as f32 / self.dpi, h as f32 / self.dpi);
+        if (s - self.ui.s).abs() > 0.001 || self.icon.is_invalid() {
+            self.ui.set_scale(s);
+            win::free_icon(std::mem::replace(&mut self.icon, win::logo((30.0 * s).round() as i32)));
+        }
         self.ui.begin(w, h, input);
         self.spin = false;
         self.spots.clear();
         let (fw, fh) = (w as f32 / self.ui.s, h as f32 / self.ui.s);
         self.sidebar(fh);
-        let cw = (fw - SIDE - 64.0).min(820.0);
-        let c = r(SIDE + 32.0, 0.0, cw, fh);
+        let cw = (fw - SIDE - 64.0).min(1240.0);
+        let c = r(SIDE + (fw - SIDE - cw) / 2.0, 0.0, cw, fh);
         let th = self.ui.th;
         let sheet = self.ask.is_some();
         // Schermata nuova: entra salendo di pochi pixel, in meno di due decimi
@@ -553,7 +566,7 @@ impl App {
                 DISK => self.disk(body),
                 CUT => self.cutter(body),
                 PHONE => self.phone(body),
-                _ => self.settings(body),
+                _ => self.settings(r(body.x, body.y, body.w.min(900.0), body.h)),
             }
         }
         self.ui.dy = 0.0;
@@ -578,7 +591,7 @@ impl App {
         let shown: Vec<Slot> = self.cfg.tools.iter().filter(|t| t.on || self.tidy).copied().collect();
         let rows = shown.len().div_ceil(4).max(1) as f32;
         let link = if self.clip_link.is_some() { 68.0 } else { 0.0 };
-        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0);
+        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
         self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0);
@@ -617,7 +630,7 @@ impl App {
         } else if self.ui.button(id("tidy", 0), at, &label, None) { self.tidy = true; }
         y += 38.0;
         let w = (b.w - 36.0) / 4.0;
-        let h = ((b.bottom() - y) / rows - 10.0).clamp(56.0, 84.0);
+        let h = ((b.bottom() - y) / rows - 10.0).clamp(56.0, 120.0);
         let all = tools();
         let slots: Vec<(usize, R)> = shown.iter().enumerate().map(|(k, t)| (t.page, r(b.x + (k % 4) as f32 * (w + 12.0), y + (k / 4) as f32 * (h + 10.0), w, h))).collect();
         let held = self.carry(&slots, false);
@@ -1196,20 +1209,23 @@ impl App {
     fn locks(&mut self, b: R) {
         let th = self.ui.th;
         let st = self.jobs[LOCK].state();
-        let drop = r(b.x, b.y, b.w, 112.0);
+        // Finché è vuota la zona riempie la pagina, come negli altri strumenti
+        let big = if self.lock_target.is_none() && !st.running { (b.h - 280.0).clamp(0.0, 340.0) } else { 0.0 };
+        let drop = r(b.x, b.y, b.w, 112.0 + big);
+        let mid = drop.y + big / 2.0;
         self.ui.card(drop);
         let t = self.lock_target.as_ref().map(|p| p.display().to_string());
         match &t {
-            None => self.ui.text(r(drop.x, drop.y + 14.0, drop.w, 28.0), "Trascina qui il file o la cartella", 16.0, 600, th.text, Align::Center),
+            None => self.ui.text(r(drop.x, mid + 14.0, drop.w, 28.0), "Trascina qui il file o la cartella", 16.0, 600, th.text, Align::Center),
             Some(t) => self.ui.path_text(r(drop.x + 18.0, drop.y + 14.0, drop.w - 36.0, 28.0), t, 14.0, th.text),
         }
         let bx = if t.is_some() { drop.x + 18.0 } else { drop.x + drop.w / 2.0 - 153.0 };
-        if self.ui.button(id("lk-file", 0), r(bx, drop.y + 56.0, 140.0, 38.0), "Scegli file", Some(ic::FILE)) { self.cmds.push(Cmd::PickLockFile); }
-        if self.ui.button(id("lk-dir", 0), r(bx + 150.0, drop.y + 56.0, 156.0, 38.0), "Scegli cartella", Some(ic::FOLDER)) { self.cmds.push(Cmd::PickLockFolder); }
+        if self.ui.button(id("lk-file", 0), r(bx, mid + 56.0, 140.0, 38.0), "Scegli file", Some(ic::FILE)) { self.cmds.push(Cmd::PickLockFile); }
+        if self.ui.button(id("lk-dir", 0), r(bx + 150.0, mid + 56.0, 156.0, 38.0), "Scegli cartella", Some(ic::FOLDER)) { self.cmds.push(Cmd::PickLockFolder); }
         if t.is_some() && !st.running && self.ui.button(id("lk-again", 0), r(drop.right() - 134.0, drop.y + 56.0, 116.0, 38.0), "Ricontrolla", None) { self.cmds.push(Cmd::LockAgain); }
         if st.running { self.action(r(b.x, b.y + 128.0, b.w, 60.0), "", ic::SEARCH, false); return; }
-        self.ui.para(r(b.x, b.y + 124.0, b.w, 64.0), &st.text, 14.0, if st.error { th.err } else { th.text });
-        if t.is_none() { self.ui.para(r(b.x, b.y + 124.0, b.w, 64.0), "Ti dico quale programma lo tiene aperto e te lo faccio chiudere, senza riavviare il PC.", 14.0, th.muted); }
+        self.ui.para(r(b.x, b.y + 124.0 + big, b.w, 64.0), &st.text, 14.0, if st.error { th.err } else { th.text });
+        if t.is_none() { self.ui.para(r(b.x, b.y + 124.0 + big, b.w, 64.0), "Ti dico quale programma lo tiene aperto e te lo faccio chiudere, senza riavviare il PC.", 14.0, th.muted); }
         let h = self.holders.lock().unwrap().clone().unwrap_or_default();
         if h.is_empty() { return; }
         let a = r(b.x, b.y + 162.0, b.w, (h.len() as f32 * 52.0 + 12.0).min(b.h - 162.0));
@@ -1325,9 +1341,9 @@ impl App {
         let mut d = shared.lock().unwrap();
         let running = self.jobs[CUT].running();
         if d.file.is_none() {
-            let a = r(b.x, b.y, b.w, 250.0);
+            let a = r(b.x, b.y, b.w, (b.h - 160.0).clamp(250.0, 460.0));
             self.ui.card(a);
-            let m = a.y + 125.0;
+            let m = a.y + a.h / 2.0;
             self.ui.icon(ic::SCISSORS, a.x + a.w / 2.0 - 14.0, m - 74.0, 28.0, th.muted);
             self.ui.text(r(a.x, m - 38.0, a.w, 26.0), "Trascina qui un video o un audio", 16.0, 600, th.text, Align::Center);
             if !running && self.ui.button(id("cut-pick", 0), r(a.x + a.w / 2.0 - 72.0, m + 2.0, 144.0, 38.0), "Scegli file", Some(ic::FOLDER_OPEN)) { self.cmds.push(Cmd::PickCut); }
@@ -1871,6 +1887,14 @@ mod tests {
         step_tool(&mut t, 0, false);
         step_tool(&mut t, 0, false);
         assert_eq!(write_tools(&t), "0|4,5,6,7,1,2,11,3|13,8,9");
+    }
+
+    #[test]
+    fn ingrandimento() {
+        // Finestra minima e iniziale: nessuno. Poi cresce, ma non senza fine
+        assert_eq!((zoom(884.0, 601.0), zoom(904.0, 681.0)), (1.0, 1.0));
+        assert!(zoom(1400.0, 830.0) > 1.0 && zoom(1920.0, 1010.0) < 1.35);
+        assert_eq!(zoom(3840.0, 2100.0), 1.6);
     }
 
     #[test]
