@@ -217,15 +217,21 @@ impl Reader {
             let (a, b) = (p.turned(1), p.turned(3));
             let (qa, qb) = (self.find(&a)?, self.find(&b)?);
             (p, quads) = if self.taste(&a, &qa)? >= self.taste(&b, &qb)? { (a, qa) } else { (b, qb) };
-        } else if quads.len() >= 2 && self.taste(&p, &quads)? < 0.75 {
-            let a = p.turned(2);
-            let qa = self.find(&a)?;
-            if self.taste(&a, &qa)? > 0.85 { (p, quads) = (a, qa); }
+        } else if quads.len() >= 2 {
+            // Capovolta certe parole sembrano leggersi lo stesso: nel dubbio si confrontano i due versi
+            let now = self.taste(&p, &quads)?;
+            if now < 0.9 {
+                let a = p.turned(2);
+                let qa = self.find(&a)?;
+                if self.taste(&a, &qa)? > now.max(0.85) { (p, quads) = (a, qa); }
+            }
         }
+        let k = slope(&quads);
         let mut lines = vec![];
         for q in quads {
             let (text, sure) = self.line(&p, &q)?;
             if sure < 0.5 || text.trim().is_empty() { continue; }
+            let q = q.map(|v| level(v, k));
             let xs = q.map(|v| v.0);
             let ys = q.map(|v| v.1);
             let min = |v: &[f32; 4]| v.iter().copied().fold(f32::MAX, f32::min);
@@ -292,9 +298,15 @@ impl Reader {
                 let n = d.last().copied().unwrap_or(1).max(1) as usize;
                 let read = |only: bool| {
                     let (mut t, mut last, mut sum, mut cnt) = (String::new(), 0usize, 0.0, 0);
+                    // Quanto la rete ha creduto a uno spazio dall'ultima lettera in qua
+                    let mut gap = 0f32;
                     for row in m.chunks_exact(n) {
                         let mut best = 0;
                         for (i, &s) in row.iter().enumerate() { if s > row[best] && (!only || self.latin.get(i) == Some(&true)) { best = i; } }
+                        if best == 0 { gap = gap.max(row[n - 1]); } else {
+                            if best != n - 1 && best != last && gap > 0.1 && missed(&t, &self.chars[best.min(self.chars.len() - 1)]) { t.push(' '); }
+                            gap = 0.0;
+                        }
                         if best != 0 && best != last { t.push_str(self.chars.get(best).map_or("", |s| s)); sum += row[best]; cnt += 1; }
                         last = best;
                     }
@@ -309,6 +321,28 @@ impl Reader {
             })
         }
     }
+}
+
+/// Gli spazi stretti la rete li vede ma spesso ci crede poco. Dentro i numeri (24,90) restano fuori.
+fn missed(before: &str, next: &str) -> bool {
+    let Some(p) = before.chars().last() else { return false };
+    p != ' ' && !(matches!(p, ',' | '.' | ':') && next.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Quanto pende il foglio: la pendenza di mezzo tra quelle delle righe abbastanza lunghe.
+fn slope(q: &[Quad]) -> f32 {
+    let mut k: Vec<f32> = q.iter().filter(|q| len(sub(q[1], q[0])) > 3.0 * len(sub(q[3], q[0]))).map(|q| {
+        let (a, b) = (sub(q[1], q[0]), sub(q[2], q[3]));
+        (a.1 + b.1) / (a.0 + b.0).max(1.0)
+    }).collect();
+    k.sort_by(f32::total_cmp);
+    k.get(k.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// Il punto come se il foglio fosse dritto: così prodotto e prezzo tornano sulla stessa riga.
+fn level(v: V, k: f32) -> V {
+    let c = 1.0 / (1.0 + k * k).sqrt();
+    ((v.0 + v.1 * k) * c, (v.1 - v.0 * k) * c)
 }
 
 /// Le macchie della mappa diventano rettangoli, anche inclinati.
@@ -444,5 +478,36 @@ fn split(mut lines: Vec<Line>, mid: f32, out: &mut Vec<(f32, String)>) {
     for mut r in rows {
         r.sort_by(|a, b| a.l.total_cmp(&b.l));
         out.push((r[0].l, r.iter().map(|l| l.text.trim()).collect::<Vec<_>>().join(" ")));
+    }
+}
+
+#[cfg(test)]
+mod prove {
+    use super::*;
+
+    /// Uno scontrino inclinato: tre prodotti a sinistra, i prezzi lontani a destra.
+    #[test]
+    fn scontrino_storto() {
+        for k in [-0.18f32, -0.09, 0.0, 0.09, 0.18] {
+            let c = 1.0 / (1.0 + k * k).sqrt();
+            let put = |x: f32, y: f32| ((x - y * k) * c, (y + x * k) * c);
+            let mut quads: Vec<Quad> = vec![];
+            for i in 0..3 {
+                let y = i as f32 * 60.0;
+                for (l, r) in [(0.0, 200.0), (500.0, 600.0)] { quads.push([put(l, y), put(r, y), put(r, y + 28.0), put(l, y + 28.0)]); }
+            }
+            let k = slope(&quads);
+            let lines = quads.iter().zip(["caffè", "1,10", "tè", "1,50", "acqua", "0,90"]).map(|(q, t)| {
+                let q = q.map(|v| level(v, k));
+                Line { l: q[0].0, t: q[0].1, r: q[2].0, b: q[2].1, text: t.into() }
+            }).collect();
+            assert_eq!(compose(lines), "caffè 1,10\ntè 1,50\nacqua 0,90");
+        }
+    }
+
+    #[test]
+    fn spazi_stretti() {
+        assert!(missed("M350", "1") && missed("Domande?", "S"));
+        assert!(!missed("24,", "9") && !missed("08:", "4") && !missed("", "a") && !missed("a ", "b"));
     }
 }

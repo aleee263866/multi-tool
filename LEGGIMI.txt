@@ -1,4 +1,4 @@
-MULTI-TOOL 1.4
+MULTI-TOOL 1.4.1
 
 Un solo file, niente installazione: apri Multi-Tool.exe. Se hai una versione vecchia aperta, chiudila
 prima (tasto destro sull'icona vicino all'orologio) e metti questa al suo posto. Le impostazioni restano.
