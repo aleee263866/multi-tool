@@ -1,3 +1,2 @@
-Animazioni più morbide ovunque: pagine, schede, tema, elenchi, menu e avvisi.
-Quando la disinstalli scegli tu: tenere impostazioni e componenti, o eliminare tutto.
-Impostazioni, File sul PC: vedi dove sta ogni file dell'app, quanto pesa, e togli quello che non ti serve.
+Barra a sinistra: la voce che scegli si accende subito al suo posto. L'evidenziazione non attraversa più le altre.
+Lo stesso nelle schede delle Impostazioni e in tutte le scelte a pulsanti.

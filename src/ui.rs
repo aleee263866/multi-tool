@@ -411,8 +411,6 @@ impl Ui {
         *v
     }
 
-    pub fn value(&self, i: u32) -> Option<f32> { self.anims.get(&i).copied() }
-
     /// Mette il valore `i` già arrivato a `v`.
     pub fn set_anim(&mut self, i: u32, v: f32) { self.anims.insert(i, v); }
 
@@ -768,33 +766,24 @@ impl Ui {
         let total: f32 = ws.iter().sum::<f32>() + 6.0;
         self.round(r(x, y, total, 36.0), 9.0, Some(th.card), Some((th.line, 1.0)));
         self.alive(id(name, 9001), r(x, y, total, 36.0));
-        // La pastiglia scivola da una scelta all'altra
-        let at = (*sel).min(items.len() - 1);
-        let (px, pw) = (ws[..at].iter().sum::<f32>(), ws[at]);
-        let (px, pw) = (self.anim(id(name, 9001), px, 170.0), self.anim(id(name, 9002), pw, 170.0));
         let mut cx = x + 3.0;
-        let mut changed = false;
-        // Prima gli sfondi del mouse: la pastiglia ci passa sopra, o la scelta appena fatta la coprirebbe
-        let mut places = vec![];
+        let mut picked = None;
+        // Il grigio del mouse diventa il colore della scelta sul posto, senza passare sopra alle altre
         for (n, w) in ws.iter().enumerate() {
             let a = r(cx, y + 3.0, *w, 30.0);
             let i = id(name, n);
             let (over, _, click) = self.hit(i, a);
-            let h = self.hover(i, over && *sel != n);
-            if h > 0.01 { self.round(a, 6.0, Some(mix(th.card, th.hover, h)), None); }
-            places.push((a, click));
+            let on = *sel == n;
+            let h = self.hover(i, over);
+            let c = self.anim(i ^ 0x77, on as u32 as f32, if on { 90.0 } else { 160.0 });
+            if h.max(c) > 0.01 { self.round(a, 6.0, Some(mix(mix(th.card, th.hover, h), th.acc_soft, c)), None); }
+            self.text(a, items[n], 14.0, 400, mix(th.text, th.acc_text, c), Align::Center);
+            self.ring(i, a, 6.0);
+            if click && !on { picked = Some(n); }
             cx += w;
         }
-        self.round(r(x + 3.0 + px, y + 3.0, pw, 30.0), 6.0, Some(th.acc_soft), None);
-        for (n, (t, (a, click))) in items.iter().zip(places).enumerate() {
-            let i = id(name, n);
-            let on = *sel == n;
-            let c = self.anim(i ^ 0x77, on as u32 as f32, 170.0);
-            self.text(a, t, 14.0, 400, mix(th.text, th.acc_text, c), Align::Center);
-            self.ring(i, a, 6.0);
-            if click && !on { *sel = n; changed = true; }
-        }
-        changed
+        if let Some(n) = picked { *sel = n; }
+        picked.is_some()
     }
 
     pub fn choice_width(&mut self, items: &[&str]) -> f32 { items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0).sum::<f32>() + 6.0 }

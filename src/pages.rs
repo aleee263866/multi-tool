@@ -389,7 +389,6 @@ pub struct App {
     /// Com'erano strumenti e sezioni prima di Ripristina
     pub before_reset: Option<Order>,
     /// Di quanto è scesa la barra laterale, se le sezioni non ci stanno tutte
-    pub bar_off: f32,
     /// Il pulsante degli aggiornamenti: il riquadro si apre lì sopra
     pub news_at: R,
     /// Nome del pulsante sotto il mouse, con il posto e da quando
@@ -1120,35 +1119,26 @@ impl App {
         let sheet = self.ask.is_some();
         let free = held.is_none();
 
-        // Prima gli sfondi del mouse: l'evidenziatore ci passa sopra, o la riga appena scelta lo coprirebbe
+        // Ogni voce si accende e si spegne al suo posto: il grigio del mouse diventa il colore della scelta. Un
+        // evidenziatore che scorre passerebbe sopra a titoli e voci che non c'entrano, e quella premuta resterebbe
+        // spenta finché non arriva
         let touch = |me: &mut App, n: usize, a: R, up: bool| {
             let i = id("nav", n);
             let (over, _, click) = me.ui.hit(i, a);
-            let lit = (over && free) || me.marked == Some(Thing::Tool(n));
-            let hv = me.ui.hover(i, lit && !(me.page == n && !sheet));
-            if hv > 0.01 && !up { me.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
-            if click && free { me.cmds.push(Cmd::GoTo(n)); }
-            hv
+            let on = me.page == n && !sheet;
+            let hv = me.ui.hover(i, (over && free) || me.marked == Some(Thing::Tool(n)));
+            let v = me.ui.anim(i ^ 0x44, on as u32 as f32, if on { 90.0 } else { 160.0 });
+            // Sotto il logo un grigio: sul rosso il coltellino si perderebbe
+            let soft = if n == HOME { th.hover } else { th.acc_soft };
+            if hv.max(v) > 0.01 && !up { me.ui.round(a, 8.0, Some(mix(mix(th.side, th.hover, hv), soft, v)), None); }
+            (hv, v, over && free, click && free)
         };
-        let warm: Vec<f32> = tiles.iter().map(|&(n, a, up)| touch(self, n, a, up)).collect();
-
-        // L'evidenziatore scorre fino alla voce scelta. Se non si vedeva compare già lì, senza attraversare la barra
-        let (qx, qy, qw, qh, qv) = (id("nav-qui", 4), id("nav-qui", 0), id("nav-qui", 5), id("nav-qui", 2), id("nav-qui", 1));
-        let inner = tiles.iter().find(|t| t.0 == self.page).map(|t| t.1);
-        let goal = inner.or(match self.page { HOME => Some(LOGO), SETTINGS => Some(foot(0)), _ => None });
-        let hidden = self.ui.value(qv).unwrap_or(0.0) < 0.05;
-        let v = self.ui.anim(qv, (goal.is_some() && !sheet) as u32 as f32, 150.0);
-        let mark = goal.map(|a| {
-            if hidden { for (i, x) in [(qx, a.x), (qw, a.w), (qh, a.h)] { self.ui.set_anim(i, x); } }
-            // Mentre si sposta o si scorre sta incollato alla sua voce
-            if hidden || !free { self.ui.set_anim(qy, a.y); } else if inner.is_some() && off != self.bar_off { let y = self.ui.value(qy).unwrap_or(a.y); self.ui.set_anim(qy, y + self.bar_off - off); }
-            r(self.ui.anim(qx, a.x, 190.0), self.ui.anim(qy, a.y, 190.0), self.ui.anim(qw, a.w, 190.0), self.ui.anim(qh, a.h, 190.0))
-        });
-        self.bar_off = off;
-        // Sotto il logo un grigio: sul rosso il coltellino si perderebbe
-        let soft = mix(th.acc_soft, th.hover, self.ui.anim(id("nav-qui", 3), (self.page == HOME) as u32 as f32, 190.0));
-        let glow = |ui: &mut Ui| if let Some(a) = mark.filter(|_| v > 0.01) { ui.round(a, 8.0, Some(mix(th.side, soft, v)), None); };
-        if inner.is_some() { glow(&mut self.ui); }
+        let mut warm = vec![];
+        for &(n, a, up) in &tiles {
+            let t = touch(self, n, a, up);
+            if t.3 { self.cmds.push(Cmd::GoTo(n)); }
+            warm.push(t);
+        }
 
         // Quello in mano si disegna per ultimo, sopra gli altri
         for top in [false, true] {
@@ -1169,11 +1159,10 @@ impl App {
                     self.ui.text(q, "Trascina qui", 12.0, 400, th.muted, Align::Center);
                 }
             }
-            for (&(n, a, up), &hv) in tiles.iter().zip(&warm).filter(|t| t.0 .2 == top) {
+            for (&(n, a, up), &(hv, v, ..)) in tiles.iter().zip(&warm).filter(|t| t.0 .2 == top) {
                 let i = id("nav", n);
                 let on = self.page == n && !sheet;
                 if up && lifted.is_none() { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
-                let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
                 let here = self.ui.anim(id("c'è", n), 1.0, 220.0);
                 self.ui.icon(all[n].icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.side, mix(th.muted, th.acc_text, v), here));
                 self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), all[n].name, 14.0, 400, mix(th.side, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), here), Align::Left);
@@ -1186,34 +1175,23 @@ impl App {
         self.ui.fill(r(22.0, h - FOOT - ((gap + 6.0) / 2.0).round(), SIDE - 44.0, 1.0), th.line);
 
         // Logo e nome incolonnati con le icone e le scritte sotto
-        let touch = |me: &mut App, n: usize, a: R| {
-            let i = id("nav", n);
-            let (over, _, click) = me.ui.hit(i, a);
-            let hv = me.ui.hover(i, over && free && !(me.page == n && !sheet));
-            if hv > 0.01 { me.ui.round(a, 8.0, Some(mix(th.side, th.hover, hv)), None); }
-            (hv, click && free, over && free)
-        };
-        let logo = touch(self, HOME, LOGO);
-        let keys: Vec<_> = [SETTINGS, 101, 102].iter().enumerate().map(|(k, &n)| touch(self, n, foot(k))).collect();
-        if inner.is_none() { glow(&mut self.ui); }
-        let v = self.ui.anim(id("nav", HOME) ^ 0x44, (self.page == HOME && !sheet) as u32 as f32, 150.0);
+        let (_, v, _, home) = touch(self, HOME, LOGO, false);
+        let keys: Vec<_> = [SETTINGS, 101, 102].iter().enumerate().map(|(k, &n)| touch(self, n, foot(k), false)).collect();
         self.ui.app_icon(LOGO.x + 6.0, LOGO.y + 8.0, 30.0, self.icon);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 24.0, LOGO.w - 50.0, 17.0), all[HOME].name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
         self.ui.outline(id("nav", HOME), LOGO, 8.0);
-        if logo.1 { self.cmds.push(Cmd::GoTo(HOME)); }
+        if home { self.cmds.push(Cmd::GoTo(HOME)); }
 
         let look = self.news_now();
         let out = match &look { float::News::Out(v, ..) => Some(v.clone()), _ => None };
         let turning = matches!(look, float::News::Asking | float::News::Busy(..));
         let icons = [ic::SETTINGS, if th.dark { ic::SUN } else { ic::MOON }, ic::REFRESH_CW];
         let names = ["Impostazioni".to_string(), if th.dark { "Tema chiaro" } else { "Tema scuro" }.into(), out.as_ref().map_or("Aggiornamenti".into(), |v| format!("È uscita la {v}"))];
-        for (k, ((hv, _, over), name)) in keys.iter().zip(names).enumerate() {
+        for (k, ((hv, v, over, _), name)) in keys.iter().zip(names).enumerate() {
             let a = foot(k);
             let i = id("nav", [SETTINGS, 101, 102][k]);
-            let on = k == 0 && self.page == SETTINGS && !sheet;
-            let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
-            let c = mix(mix(th.muted, th.text, *hv), th.acc_text, v);
+            let c = mix(mix(th.muted, th.text, *hv), th.acc_text, *v);
             let (x, y) = (a.x + 12.0, a.y + 7.0);
             if k == 2 && turning { let t = self.ui.clock(self.born); self.ui.icon_turned(icons[k], x, y, 18.0, th.acc_text, t * 0.9); } else { self.ui.icon(icons[k], x, y, 18.0, c); }
             let on = (k == 0 && self.jobs[SETTINGS].running()) || (k == 2 && out.is_some());
@@ -1226,9 +1204,9 @@ impl App {
             }
         }
         self.news_at = foot(2);
-        if keys[0].1 { self.cmds.push(Cmd::GoTo(SETTINGS)); }
-        if keys[1].1 { self.cfg.theme = if th.dark { 1 } else { 2 }; self.cmds.push(Cmd::Theme); }
-        if keys[2].1 { self.cmds.push(Cmd::ShowNews); }
+        if keys[0].3 { self.cmds.push(Cmd::GoTo(SETTINGS)); }
+        if keys[1].3 { self.cfg.theme = if th.dark { 1 } else { 2 }; self.cmds.push(Cmd::Theme); }
+        if keys[2].3 { self.cmds.push(Cmd::ShowNews); }
     }
 
     /// Il pallino di "qui c'è qualcosa": cresce quando serve e si richiude.
