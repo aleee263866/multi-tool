@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.5
+MULTI-TOOL 1.5.6
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -30,6 +30,7 @@ Lì c'è anche "Ripristina", che rimette tutto come all'inizio.
 TRASCRIZIONE DEI VIDEO YOUTUBE
 YouTube, incolla il link, "Trascrizione". Prende i sottotitoli scritti dall'autore; se non ci sono, quelli automatici
 di YouTube, ripuliti da ripetizioni e righe spezzate. "Segna i minuti" mette l'orario davanti a ogni capoverso.
+Il testo esce nella lingua parlata nel video. Se ci sono anche altre lingue, "Lingua" in basso a destra la cambia.
 Se un video non ha sottotitoli te lo dice: senza quelli non può trascriverlo.
 
 IL COLORE

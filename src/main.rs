@@ -717,6 +717,7 @@ fn exec(h: HWND, c: Cmd) {
             start(YOUTUBE, move |j| job::youtube(j, urls, v));
         }
         Cmd::Minutes => { with(|a| a.cfg.save()); show_script(h); }
+        Cmd::Langs(a) => lang_menu(h, a),
         Cmd::ClearYt => { with(|a| a.jobs[YOUTUBE].clear()); }
         Cmd::SaveText(t) => {
             let name = with(|a| match &a.script.lock().unwrap().v[..] { [one] => win::safe_name(&one.title), _ => "trascrizioni".into() }).unwrap_or_default();
@@ -1111,6 +1112,25 @@ fn show_script(h: HWND) {
         if let Some(o) = old { with(|a| a.page = o); }
     }
     set_text(script_edit(), &t);
+}
+
+/// Le lingue in cui si può avere la trascrizione, sotto al loro pulsante.
+fn lang_menu(h: HWND, a: ui::R) {
+    let Some((items, s, th, accent, keys)) = with(|w| {
+        w.ui.move_mouse((-1.0, -1.0));
+        let items = w.script.lock().unwrap().v.first().map(|v| v.langs.iter().enumerate().map(|(n, l)| {
+            float::Item { key: if l.original { "originale".into() } else { String::new() }, ..float::item(n as u32 + 1, l.name(), if n == v.at { icons::CHECK } else { icons::CAPTIONS }) }
+        }).collect::<Vec<_>>()).unwrap_or_default();
+        (items, w.ui.s, w.ui.th, w.cfg.accent, w.ui.show_focus)
+    }) else { return };
+    let mut p = POINT { x: (a.x * s) as i32, y: ((a.bottom() + 4.0) * s) as i32 };
+    unsafe { let _ = ClientToScreen(h, &mut p); }
+    float::menu(h, s, th, accent, items, p, keys, |h, c| {
+        let Some(n) = (c as usize).checked_sub(1) else { return };
+        let Some(out) = with(|a| a.script.clone()) else { return };
+        if out.lock().unwrap().v.first().is_some_and(|v| v.at != n) { start(YOUTUBE, move |j| script::switch(j, n, out)); }
+        refresh(h);
+    });
 }
 
 /// Tasto destro sull'icona vicino all'orologio.

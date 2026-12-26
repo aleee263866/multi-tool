@@ -1,2 +1,2 @@
-Niente più scritte sullo schermo per gli aggiornamenti: quando esce una versione nuova si accende un pallino sull'icona vicino all'orologio.
-Per aggiornare apri l'app e premi le due frecce, in basso a sinistra.
+La trascrizione di YouTube esce nella lingua parlata nel video: prima, con certi video doppiati da YouTube, usciva quella del doppiaggio.
+Se un video ha sottotitoli in più lingue, "Lingua" sotto al testo ti fa scegliere quale.

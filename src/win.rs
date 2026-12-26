@@ -115,6 +115,19 @@ pub fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
+/// Il nome di una lingua come lo scrive Windows: "Inglese (Stati Uniti)". YouTube a volte allunga il codice con una sigla sua.
+pub fn language(code: &str) -> String {
+    let mut parts = code.split('-');
+    let mut tag = match parts.next().unwrap_or("") { "iw" => "he".to_string(), l => l.to_string() };
+    if let Some(p) = parts.next().filter(|p| (matches!(p.len(), 2 | 4) && p.chars().all(|c| c.is_ascii_alphabetic())) || (p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))) { tag = format!("{tag}-{p}"); }
+    let w = wide(&tag);
+    let mut b = [0u16; 128];
+    let n = unsafe { windows::Win32::Globalization::GetLocaleInfoEx(PCWSTR(w.as_ptr()), windows::Win32::Globalization::LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut b)) };
+    let t = String::from_utf16_lossy(&b[..(n.max(1) - 1) as usize]);
+    let mut c = t.chars();
+    c.next().map_or(code.to_string(), |f| f.to_uppercase().chain(c).collect())
+}
+
 /// Un titolo diventato nome di file: via quello che Windows non accetta.
 pub fn safe_name(t: &str) -> String {
     let t: String = t.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
