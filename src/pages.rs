@@ -2331,7 +2331,9 @@ impl App {
         // Quando scorre arriva fino al bordo della finestra
         let area = r(area.x, area.y, area.w, area.h + 16.0);
         let off = self.ui.scroll("generali", area, total, RH, true);
-        let b = r(area.x, area.y - off, area.w - if total > area.h { 16.0 } else { 0.0 }, area.h);
+        // Il posto per la barra di scorrimento si apre insieme alla tavolozza, senza spostare tutto di colpo
+        let bar = self.ui.glide(id("generali", 1), if total > area.h { 16.0 } else { 0.0 }, 220.0).0;
+        let b = r(area.x, area.y - off, area.w - bar, area.h);
 
         let (q, y) = self.group_with(b, b.y, "Aspetto", 2, RH, more);
         const LOOKS: [&str; 3] = ["Come Windows", "Chiaro", "Scuro"];
