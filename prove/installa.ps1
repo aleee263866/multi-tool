@@ -86,11 +86,12 @@ Start-Sleep 1
 Start-Sleep -Milliseconds 500
 Foto 'disinstalla-tutto'
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-Deve (Aspetta { -not (Test-Path (Split-Path $mio)) }) 'il programma è andato via'
-Start-Sleep 3
+Deve (Aspetta { -not (Test-Path $dati) }) 'impostazioni e componenti sono andati via'
+Start-Sleep 2
 Foto 'disinstallata'
+# Il programma può cancellarsi solo quando la finestrella si chiude
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-[void](Aspetta { (Accesi).Count -eq 0 })
+Deve (Aspetta { -not (Test-Path (Split-Path $mio)) }) 'chiusa la finestrella va via anche il programma'
 Deve ((Accesi).Count -eq 0) 'non resta niente di acceso'
 foreach ($x in $dati, $start, $invia, $voce) { Deve (-not (Test-Path $x)) "non resta $x" }
 Deve (-not (Get-ItemProperty $run).'Multi-Tool') 'non parte più con Windows'
