@@ -119,7 +119,7 @@ export function risultato(main, titolo, { file = [], testo, nome, nota }, daCapo
     if (file.length === 1) {
       const [, base, coda] = /^(.*?)(\.[^.]+)?$/.exec(file[0].name);
       const c = campo('Nome', { value: base, enterkeyhint: 'done', onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }, peso(file[0].size));
-      c.input.onchange = () => { const n = c.input.value.replace(PULITO, ' ').trim() || base; c.input.value = n; pronti = [new File([file[0]], n + (coda ?? ''), { type: file[0].type })]; };
+      c.input.onchange = () => { const n = c.input.value.replace(PULITO, ' ').replace(/\s+/g, ' ').trim() || base; c.input.value = n; pronti = [new File([file[0]], n + (coda ?? ''), { type: file[0].type })]; };
       pezzi.push(c.nodo);
     } else {
       pezzi.push(h('p.nota', null, `${quanti(file.length, 'file', 'file')}, ${peso(file.reduce((s, f) => s + f.size, 0))} in tutto`),

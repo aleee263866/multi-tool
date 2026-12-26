@@ -15,9 +15,9 @@ let sito, browser, ctx, p, fuori;
 before(async () => { sito = await servi(); browser = await playwright[motore].launch(); });
 after(async () => { await browser?.close(); sito?.chiudi(); });
 
-async function apri(dove = '') {
+async function apri(dove = '', altro) {
   await ctx?.close();
-  ctx = await browser.newContext({ ...iphone, acceptDownloads: true, colorScheme: 'dark' });
+  ctx = await browser.newContext({ ...iphone, acceptDownloads: true, colorScheme: 'dark', ...altro });
   fuori = [];
   p = await ctx.newPage();
   p.setDefaultTimeout(15000);
@@ -37,7 +37,8 @@ async function scegli(chi, file) {
 async function salva(nome = 'Salva o condividi') {
   await tasto(nome).waitFor({ timeout: 60000 });
   const [d] = await Promise.all([p.waitForEvent('download'), tasto(nome).click()]);
-  return { nome: d.suggestedFilename(), dati: await readFile(await d.path()) };
+  // Il WebKit di Playwright scrive _ al posto degli spazi
+  return { nome: d.suggestedFilename().replaceAll('_', ' '), dati: await readFile(await d.path()) };
 }
 const leggi = async (dati, password) => {
   const d = await pdfjs.getDocument({ data: new Uint8Array(dati), password, verbosity: 0 }).promise, v = [];
@@ -76,7 +77,7 @@ test('la home propone gli strumenti giusti e unisce due PDF nell\'ordine scelto'
   await p.getByLabel('Nome').fill('Esame: storia');
   await p.getByLabel('Nome').press('Enter');
   const r = await salva();
-  assert.equal(r.nome, 'Esame  storia.pdf');
+  assert.equal(r.nome, 'Esame storia.pdf');
   assert.deepEqual(testi(await leggi(r.dati)), ['due 1', 'uno 1', 'uno 2']);
   await p.getByRole('button', { name: 'Usa in un altro strumento' }).click();
   await p.getByRole('heading', { name: 'Cosa ci facciamo?' }).waitFor();
@@ -245,11 +246,14 @@ test('il colore scelto resta, e parte dal rosa', async () => {
 });
 
 test('a 320 punti di larghezza non si esce dallo schermo', async () => {
-  await apri();
-  await p.setViewportSize({ width: 320, height: 640 });
+  await apri('', { viewport: { width: 320, height: 640 }, screen: { width: 320, height: 640 } });
   for (const s of ['', 'impostazioni', 'qr', 'testo', 'password']) {
     await p.goto(`${sito.url}#/${s}`);
-    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), s);
+    await p.locator('h1').waitFor();
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= 320), `/${s} mentre entra`);
+    await p.waitForTimeout(400); // la schermata entra scorrendo di lato
+    const m = await p.evaluate(() => ({ larga: document.documentElement.scrollWidth, schermo: document.documentElement.clientWidth, fuori: [...document.querySelectorAll('main *')].filter((e) => e.getBoundingClientRect().right > document.documentElement.clientWidth + 1).map((e) => e.outerHTML.slice(0, 80)) }));
+    assert.ok(m.schermo === 320 && m.larga <= 320 && !m.fuori.length, `/${s} ${JSON.stringify(m)}`);
   }
 });
 
