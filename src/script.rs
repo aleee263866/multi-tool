@@ -120,6 +120,30 @@ pub fn text(v: &[Script], minutes: bool) -> String {
     o.join("\r\n\r\n")
 }
 
+/// La lingua in cui si parla davvero, dall'elenco delle tracce audio in json. Un video doppiato da YouTube ne ha più
+/// d'una: yt-dlp dà 10 a quella originale e 5 a quella di partenza. Vuoto se non lo sa.
+fn original(formats: &str) -> &str {
+    let value = |f: &str, key: &str| f.find(key).map(|i| i + key.len());
+    let mut best = (4, "");
+    for f in formats.split('}') {
+        let Some(lang) = value(f, "\"language\":").and_then(|i| f[i..].trim_start().strip_prefix('"')).and_then(|t| t.split('"').next()) else { continue };
+        let rank = value(f, "\"language_preference\":").and_then(|i| f[i..].trim_start().split(|c: char| c != '-' && !c.is_ascii_digit()).next()).and_then(|n| n.parse::<i32>().ok()).unwrap_or(-1);
+        if rank > best.0 && !lang.is_empty() { best = (rank, lang); }
+    }
+    best.1
+}
+
+/// La lingua parlata. `guess` è quella del formato scelto da yt-dlp: se il formato non la dice, lui ci mette la prima dei
+/// sottotitoli automatici, che può essere il doppiaggio. Perciò contano di più le tracce audio e, se tacciono anche loro,
+/// il codice: nel video visto il doppiaggio era "en-US" e il parlato vero un "it" senza paese.
+fn spoken<'a>(formats: &'a str, guess: &'a str, auto: &[&'a str]) -> &'a str {
+    let sure = original(formats);
+    if !sure.is_empty() { return sure; }
+    let heard: Vec<&str> = auto.iter().filter_map(|l| l.strip_suffix("-orig")).collect();
+    let mut plain = heard.iter().filter(|l| !l.contains('-'));
+    match (heard.len() > 1, plain.next(), plain.next()) { (true, Some(l), None) => l, _ => guess }
+}
+
 /// Quali sottotitoli prendere: (lingua, sono automatici). Prima quelli scritti dall'autore nella lingua del video,
 /// poi quelli automatici, che sono comunque nella lingua in cui si parla. Una traduzione solo se non c'è altro.
 fn choose(spoken: &str, own: &[&str], auto: &[&str]) -> Option<(String, bool)> {
@@ -163,10 +187,12 @@ fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<(Script, bool)>, String> {
     let base = |c: &mut std::process::Command| { c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "--skip-download", "--no-simulate", "--ignore-no-formats-error", "--no-write-playlist-metafiles", "-o", "%(id)s.%(ext)s", "-P"]).arg(&work.0); };
     let mut c = job::tool("yt-dlp.exe");
     base(&mut c);
+    // missing_pot: fa elencare anche le tracce che non si potrebbero scaricare. Qui serve solo sapere che lingua hanno.
+    c.args(["--extractor-args", "youtube:formats=missing_pot"]);
     // Le informazioni si salvano: così il secondo passo non deve richiedere tutto a YouTube
-    c.args(["--write-info-json", "--print", "@S|%(id)s|%(language|)s|%(subtitles|)l|%(automatic_captions|)l|%(title)s", "--"]).arg(url);
+    c.args(["--write-info-json", "--print", "@S|%(id)s|%(language|)s|%(subtitles|)l|%(automatic_captions|)l|%(formats.:.{language,language_preference}|)j|%(title)s", "--"]).arg(url);
     let mut found = vec![];
-    let (_, err) = job::run(job, &mut c, |l| if let Some(l) = l.strip_prefix("@S|") { let p: Vec<String> = l.splitn(5, '|').map(String::from).collect(); if p.len() == 5 { found.push(p); } })?;
+    let (_, err) = job::run(job, &mut c, |l| if let Some(l) = l.strip_prefix("@S|") { let p: Vec<String> = l.splitn(6, '|').map(String::from).collect(); if p.len() == 6 { found.push(p); } })?;
     if found.is_empty() { return Err(job::explain(&err)); }
     let mut v = vec![];
     let mut why = String::new();
@@ -174,8 +200,9 @@ fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<(Script, bool)>, String> {
     for (i, p) in found.iter().enumerate() {
         job.check()?;
         job.set(-1.0, if many > 1 { format!("{tag}Scarico il testo {} di {many}...", i + 1) } else { format!("{tag}Scarico il testo...") });
-        let [id, spoken, own, auto, title] = &p[..] else { continue };
-        let Some((lang, robot)) = choose(spoken, &list(own), &list(auto)) else {
+        let [id, guess, own, auto, formats, title] = &p[..] else { continue };
+        let auto = list(auto);
+        let Some((lang, robot)) = choose(spoken(formats, guess, &auto), &list(own), &auto) else {
             why = missing(&err);
             continue;
         };
@@ -267,6 +294,23 @@ mod tests {
         assert_eq!(c("it", &["live_chat"], &[]), None);
         assert_eq!(list("it, en"), ["it", "en"]);
         assert!(list("").is_empty());
+    }
+
+    #[test]
+    fn doppiato() {
+        // Video italiano col doppiaggio automatico inglese: il formato 18 non dice la lingua e yt-dlp gli dà la prima, en-US
+        let f = r#"[{}, {"language": "en-US", "language_preference": -1}, {"language": "it", "language_preference": 10}, {"language": "it-desc", "language_preference": -10}, {"language_preference": -1}]"#;
+        assert_eq!(original(f), "it");
+        let auto = ["en-US-orig", "en-US", "en", "it-orig", "it"];
+        assert_eq!(choose(original(f), &[], &auto), Some(("it-orig".into(), true)));
+        // Le tracce tacciono: "en-US" è solo la prima della lista
+        assert_eq!(spoken(r#"[{"language": "en-US", "language_preference": -1}]"#, "en-US", &auto), "it");
+        assert_eq!([spoken("[]", "en", &["en-orig", "en"]), spoken("[]", "de", &["de-orig", "en-orig"]), spoken(f, "en-US", &auto)], ["en", "de", "it"]);
+        // Così usciva in inglese
+        assert_eq!(choose("en-US", &[], &auto), Some(("en-US-orig".into(), true)));
+        assert_eq!(original(r#"[{"language": "en", "language_preference": 5}, {"language": "de", "language_preference": -1}]"#), "en");
+        // Una lingua sola: resta quella che dice yt-dlp
+        assert_eq!([original(r#"[{"language": "en", "language_preference": -1}, {"language": "en"}]"#), original("[]"), original("")], [""; 3]);
     }
 
     #[test]
