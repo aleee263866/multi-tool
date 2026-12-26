@@ -14,6 +14,7 @@ use crate::phone;
 use crate::pin;
 use crate::places::{self, Group};
 use crate::qr;
+use crate::script;
 use crate::ui::*;
 use crate::update;
 use crate::play;
@@ -48,6 +49,8 @@ pub const NAME: usize = 24;
 const ORDER: [(usize, usize); 12] = [(YOUTUBE, 0), (CONVERT, 0), (COMPRESS, 0), (CUT, 0), (PDF, 0), (COLOR, 1), (OCR, 1), (PIN, 1), (QR, 1), (PHONE, 2), (LOCK, 2), (DISK, 2)];
 /// Le immagini da mettere in un PDF hanno un elenco loro
 pub const PICS: usize = 4;
+/// Il terzo formato di YouTube: la trascrizione
+pub const TEXT: usize = 2;
 
 struct Tool { name: &'static str, icon: &'static [P], title: &'static str, sub: &'static str }
 fn tools() -> [Tool; PAGES] {
@@ -78,6 +81,8 @@ pub enum Cmd {
     PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), Place(PathBuf), DropPlaces(Vec<PathBuf>), Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews, Install, NoInstall,
+    /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
+    Tint(Color), TintDone, Minutes, SaveText(String), ClearYt,
 }
 
 /// Uno strumento al suo posto: pagina, visibile, sezione.
@@ -210,7 +215,7 @@ pub struct Rename { pub key: usize, pub new: bool, pub ready: bool }
 
 #[derive(Default)]
 pub struct Config {
-    pub theme: usize, pub accent: usize, pub yt_audio: usize, pub yt_quality: usize, pub yt_folder: Option<PathBuf>, pub colors: Vec<Color>,
+    pub theme: usize, pub accent: Color, pub yt_audio: usize, pub yt_quality: usize, pub yt_folder: Option<PathBuf>, pub colors: Vec<Color>,
     pub told_tray: bool, pub join_lines: bool, pub private: bool, pub fast_cut: usize,
     /// Strumenti nella barra laterale e nella Home, sempre in ordine di sezione
     pub order: Order,
@@ -224,19 +229,30 @@ pub struct Config {
     pub found: String,
     /// Ha già detto no alla proposta di installarlo
     pub stay_portable: bool,
+    /// La trascrizione dice a che minuto è ogni capoverso
+    pub minutes: bool,
+    /// L'ultima versione che ha già tolto i resti di quelle prima
+    pub swept: String,
+}
+
+/// Il colore scelto. Fino alla 1.5.2 era il numero di uno dei cinque pronti.
+fn read_accent(v: &str) -> Color {
+    const OLD: [Color; 5] = [0xCF2C31, 0x2563C9, 0x1F7A4A, 0x7A3FC2, 0xB4530A];
+    if v.len() == 6 { if let Ok(c) = u32::from_str_radix(v, 16) { return c; } }
+    v.parse().ok().and_then(|n: usize| OLD.get(n).copied()).unwrap_or(OLD[0])
 }
 
 fn config_path() -> PathBuf { win::local_data().join("impostazioni.txt") }
 
 impl Config {
     pub fn load() -> Config {
-        let mut c = Config { yt_quality: 1, private: true, auto_check: true, ..Default::default() };
+        let mut c = Config { accent: ACCENTS[0].1, yt_quality: 1, private: true, auto_check: true, ..Default::default() };
         let (mut tools, mut names) = (String::new(), None);
         for l in std::fs::read_to_string(config_path()).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             match k {
                 "tema" => c.theme = v.parse().unwrap_or(0).min(2),
-                "colore" => c.accent = v.parse().unwrap_or(0).min(4),
+                "colore" => c.accent = read_accent(v),
                 "riservati" => c.private = v == "1",
                 "taglio_veloce" => c.fast_cut = v.parse().unwrap_or(0).min(1),
                 "strumenti" => tools = v.to_string(),
@@ -244,7 +260,7 @@ impl Config {
                 "unisci_righe" => c.join_lines = v == "1",
                 "finestra" => c.place = v.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<i32>>().try_into().ok(),
                 _ if k.starts_with("tasto_") => if let Some(x) = Combo::load(v) { c.keys.push((k[6..].to_string(), x)) },
-                "yt_audio" => c.yt_audio = v.parse().unwrap_or(0).min(1),
+                "yt_audio" => c.yt_audio = v.parse().unwrap_or(0).min(TEXT),
                 "yt_qualita" => c.yt_quality = v.parse().unwrap_or(1).min(3),
                 "yt_cartella" if !v.is_empty() => c.yt_folder = Some(v.into()),
                 "colori" => c.colors = v.split(',').filter_map(|h| u32::from_str_radix(h, 16).ok()).take(12).collect(),
@@ -252,6 +268,8 @@ impl Config {
                 "controllo_automatico" => c.auto_check = v != "0",
                 "versione_nuova" => c.found = v.to_string(),
                 "resta_portatile" => c.stay_portable = v == "1",
+                "minuti" => c.minutes = v == "1",
+                "resti_tolti" => c.swept = v.to_string(),
                 "avviso_tray" => c.told_tray = v == "1",
                 _ => {}
             }
@@ -272,11 +290,11 @@ impl Config {
     pub fn save(&self) {
         let cols: Vec<String> = self.colors.iter().map(|c| format!("{c:06X}")).collect();
         let f = self.yt_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        let mut t = format!("tema={}\ncolore={}\nunisci_righe={}\nyt_audio={}\nyt_qualita={}\nyt_cartella={f}\ncolori={}\navviso_tray={}\n", self.theme, self.accent, self.join_lines as u8, self.yt_audio, self.yt_quality, cols.join(","), self.told_tray as u8);
+        let mut t = format!("tema={}\ncolore={:06X}\nunisci_righe={}\nyt_audio={}\nyt_qualita={}\nyt_cartella={f}\ncolori={}\navviso_tray={}\n", self.theme, self.accent, self.join_lines as u8, self.yt_audio, self.yt_quality, cols.join(","), self.told_tray as u8);
         let (tools, names) = write_order(&self.order);
         t += &format!("riservati={}\ntaglio_veloce={}\nstrumenti={tools}\nsezioni={names}\n", self.private as u8, self.fast_cut);
         if let Some(p) = self.place { t += &format!("finestra={}\n", p.map(|x| x.to_string()).join(",")); }
-        t += &format!("controllo={}\ncontrollo_automatico={}\nversione_nuova={}\nresta_portatile={}\n", self.checked, self.auto_check as u8, self.found, self.stay_portable as u8);
+        t += &format!("controllo={}\ncontrollo_automatico={}\nversione_nuova={}\nresta_portatile={}\nminuti={}\nresti_tolti={}\n", self.checked, self.auto_check as u8, self.found, self.stay_portable as u8, self.minutes as u8, self.swept);
         for (k, c) in &self.keys { t += &format!("tasto_{k}={}\n", c.save()); }
         let _ = std::fs::create_dir_all(win::local_data());
         // Prima un file nuovo, poi lo scambio: se salta la corrente le impostazioni restano intere
@@ -374,6 +392,10 @@ pub struct App {
     pub places: Vec<places::Place>,
     pub born: Instant,
     pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    /// Misura e colore del logo già pronto
+    pub icon_as: (i32, Color),
+    pub tint: Tint,
+    pub script: script::Shared,
     /// Ingrandimento scelto in Windows: 1 al 100%. Quello del disegno (`ui.s`) cresce anche con la finestra
     pub dpi: f32,
     /// Strumento che si sta spostando, e quando se n'è posato uno l'ultima volta
@@ -411,9 +433,18 @@ pub struct Scene {
 
 impl Scene { pub fn none() -> Scene { Scene { page: usize::MAX, tab: Default::default(), rest: 0, look: (false, 0) } } }
 
+/// La tavolozza: aperta o no, il punto scelto, e il colore scritto nella casella del codice.
+#[derive(Default)]
+pub struct Tint { open: bool, hsv: (f32, f32, f32), said: Option<Color> }
+
+pub fn script_edit() -> u32 { id("yt-testo", 0) }
+fn tint_edit() -> u32 { id("tinta-codice", 0) }
+
 pub fn rename_edit() -> u32 { id("sezione", 0) }
 
 pub const SIDE: f32 = 212.0;
+/// Quanto spazio prende la tavolozza aperta
+const PALETTE: f32 = 182.0;
 pub const MB: [u32; 4] = [10, 25, 50, 100];
 pub const SIDES: [u32; 4] = [0, 1920, 1280, 800];
 
@@ -569,7 +600,7 @@ impl App {
         }
         self.ui.fade(k);
         self.ui.round(disc(40.0), 40.0, Some(th.acc), None);
-        self.ui.icon(tool, cx - 17.0, cy - 17.0, 34.0, 0xFFFFFF);
+        self.ui.icon(tool, cx - 17.0, cy - 17.0, 34.0, th.on_acc);
         self.ui.text(r(z.x + 20.0, cy + 74.0, z.w - 40.0, 32.0), &say, 21.0, 600, mix(bg, th.text, k), Align::Center);
         // Cosa si ha in mano
         let w = (self.ui.width(&what, 14.0, 400).ceil() + 58.0).min(z.w - 60.0);
@@ -587,11 +618,12 @@ impl App {
     /// Le azioni sensate per quello che è arrivato: (titolo, spiegazione, icona, pagina, modalità).
     fn choices(l: &Load) -> Vec<(&'static str, &'static str, &'static [P], usize, usize)> {
         let list = match l {
-            Load::Link(u) => return vec![
+            Load::Link(u) => return [
                 if peek::is_youtube(u) { ("Scarica il video", "MP4 o MP3, anche solo un pezzo", ic::CIRCLE_PLAY, YOUTUBE, 0) } else { ("Prova a scaricarlo", "Funziona con molti siti di video", ic::DOWNLOAD, YOUTUBE, 0) },
+                ("Trascrivi il video", "Il testo di quello che dicono", ic::CAPTIONS, YOUTUBE, TEXT),
                 ("Crea un codice QR", "Da stampare o far inquadrare", ic::QR_CODE, QR, 0),
                 ("Manda al telefono", "Lo apri lì inquadrando un QR", ic::SMARTPHONE, PHONE, 1),
-            ],
+            ].into_iter().filter(|c| c.4 != TEXT || peek::is_youtube(u)).collect(),
             Load::Files(v) => v,
         };
         let f = expand(list.clone());
@@ -672,6 +704,9 @@ impl App {
         }
     }
 
+    /// Il colore è cambiato sotto la mano: non è una scena nuova, e non deve sfumare.
+    pub fn look_is(&mut self, t: Theme) { self.scene.look = (t.dark, t.acc); }
+
     fn scene(&self) -> Scene {
         let page = if self.ask.is_some() { 999 } else { self.page };
         let mut h = DefaultHasher::new();
@@ -680,7 +715,7 @@ impl App {
         if page < self.jobs.len() { job(&mut h, page); }
         match page {
             HOME => (self.tidy, self.before_reset.is_some(), self.tidy && self.cfg.untouched()).hash(&mut h),
-            YOUTUBE => { (self.yt_cut, self.cfg.yt_audio).hash(&mut h); let p = self.peek.lock().unwrap(); (p.done, &p.url).hash(&mut h); }
+            YOUTUBE => { (self.yt_cut, self.cfg.yt_audio).hash(&mut h); let p = self.peek.lock().unwrap(); (p.done, &p.url, self.script.lock().unwrap().v.is_empty()).hash(&mut h); }
             CONVERT | COMPRESS | PDF => {
                 let f = &self.files[self.slot()];
                 (self.pdf_mode, self.pw_mode, self.pw_show, self.mb == 4, f.v.is_empty(), &f.note, self.common_kind(page).map(|k| k as usize), self.undo.is_some()).hash(&mut h);
@@ -742,9 +777,12 @@ impl App {
         if look { self.ui.together(); }
         if moved { self.turn(&scene); }
         let s = self.dpi * zoom(w as f32 / self.dpi, h as f32 / self.dpi);
-        if (s - self.ui.s).abs() > 0.001 || self.icon.is_invalid() {
-            self.ui.set_scale(s);
-            win::free_icon(std::mem::replace(&mut self.icon, win::logo((30.0 * s).round() as i32)));
+        if (s - self.ui.s).abs() > 0.001 || self.icon.is_invalid() { self.ui.set_scale(s); }
+        // Il logo si rifà solo quando cambia misura o colore
+        let icon_as = ((30.0 * s).round() as i32, self.cfg.accent);
+        if self.icon_as != icon_as || self.icon.is_invalid() {
+            win::free_icon(std::mem::replace(&mut self.icon, win::logo(icon_as.0, icon_as.1)));
+            self.icon_as = icon_as;
         }
         self.ui.begin(w, h, input);
         self.spin = false;
@@ -1319,6 +1357,7 @@ impl App {
 
     fn youtube(&mut self, b: R) {
         let th = self.ui.th;
+        let text = self.cfg.yt_audio == TEXT;
         self.head(b.x, b.y, "Link del video");
         let url = self.ui.edit(url_edit(), r(b.x, b.y + 24.0, b.w - 112.0, 52.0), "Copia il link dal browser e incollalo qui. Vanno bene anche più link insieme.", true);
         if self.ui.button(id("paste", 0), r(b.right() - 102.0, b.y + 24.0, 102.0, 40.0), "Incolla", Some(ic::CLIPBOARD_PASTE)) { self.cmds.push(Cmd::PasteUrl); }
@@ -1342,20 +1381,21 @@ impl App {
                 self.ui.text(r(a.right() + 16.0, y + 33.0, b.right() - a.right() - 16.0, 22.0), sub, 13.0, 400, th.muted, Align::Left);
             } else { self.ui.text(r(a.right() + 16.0, y, 300.0, 64.0), "Guardo che video è...", 14.0, 400, th.muted, Align::Left); }
         } else {
-            let t = if links.len() > 1 { format!("{} link: li scarico uno dopo l'altro.", links.len()) } else if !job::has_youtube() { "La prima volta scarico anche i programmi che servono, circa 160 MB. Poi restano sul PC e parte subito.".to_string() } else { "Va bene anche il link di una playlist, o di molti altri siti di video.".to_string() };
+            let t = if links.len() > 1 { format!("{} link: li faccio uno dopo l'altro.", links.len()) } else if text && !job::has_captions() { "La prima volta scarico anche i programmi che servono, circa 70 MB. Poi restano sul PC e parte subito.".to_string() } else if !text && !job::has_youtube() { "La prima volta scarico anche i programmi che servono, circa 160 MB. Poi restano sul PC e parte subito.".to_string() } else if text { "Prendo i sottotitoli scritti dall'autore. Se non ci sono, quelli automatici di YouTube ripuliti.".to_string() } else { "Va bene anche il link di una playlist, o di molti altri siti di video.".to_string() };
             self.ui.para(r(b.x, y + 4.0, b.w, 44.0), &t, 13.0, th.muted);
         }
         let mut ch = false;
         let y = b.y + 164.0;
         self.head(b.x, y, "Formato");
-        let f = ["Video MP4", "Audio MP3"];
-        ch |= self.ui.choice("yt-fmt", b.x, y + 24.0, &f, &mut self.cfg.yt_audio);
+        let f = ["Video MP4", "Audio MP3", "Trascrizione"];
+        if self.ui.choice("yt-fmt", b.x, y + 24.0, &f, &mut self.cfg.yt_audio) { ch = true; self.cmds.push(Cmd::ClearYt); }
         if self.cfg.yt_audio == 0 {
             let x = b.x + self.ui.choice_width(&f) + 28.0;
             self.head(x, y, "Qualità");
             ch |= self.ui.choice("yt-q", x, y + 24.0, &["Massima", "1080p", "720p", "480p"], &mut self.cfg.yt_quality);
         }
         if ch { self.cmds.push(Cmd::SaveConfig); }
+        if text { let n = links.len(); return self.transcript(b, url, n); }
         let y = b.y + 234.0;
         let on = self.yt_cut;
         if self.ui.switch(id("cut", 0), b.x, y + 6.0, on) { self.yt_cut = !on; }
@@ -1375,6 +1415,39 @@ impl App {
         let n = links.len();
         let label = if n > 1 { format!("Scarica {n} video") } else if self.cfg.yt_audio == 1 { "Scarica l'audio".to_string() } else { "Scarica il video".to_string() };
         if self.action(r(b.x, b.y + 326.0, b.w, 146.0), &label, ic::DOWNLOAD, n > 0) { self.cmds.push(Cmd::Youtube(url)); }
+    }
+
+    /// Sotto al formato, quando si vuole il testo del video invece del video.
+    fn transcript(&mut self, b: R, url: String, n: usize) {
+        let th = self.ui.th;
+        // A destra del formato, dove per i video c'è la qualità
+        let on = self.cfg.minutes;
+        let x = b.right() - 150.0;
+        if self.ui.switch(id("yt-min", 0), x, b.y + 194.0, on) { self.cfg.minutes = !on; self.cmds.push(Cmd::Minutes); }
+        self.ui.text(r(x + 54.0, b.y + 188.0, 96.0, 36.0), "Segna i minuti", 14.0, 400, th.text, Align::Left);
+        let y = b.y + 238.0;
+        let st = self.jobs[YOUTUBE].state();
+        if st.running { self.action(r(b.x, y, b.w, 60.0), "", ic::CAPTIONS, false); } else {
+            let label = if n > 1 { format!("Trascrivi {n} video") } else { "Trascrivi il video".to_string() };
+            let w = self.ui.width(&label, 14.0, 600).ceil() + 64.0;
+            if self.ui.primary(id("yt-tr", 0), r(b.x, y, w, 42.0), &label, Some(ic::CAPTIONS), n > 0) { self.cmds.push(Cmd::Youtube(url)); }
+            let e = self.ui.appear(id("esito", 100), !st.text.is_empty(), 420.0);
+            if !st.text.is_empty() {
+                let (icon, c) = if st.error { (ic::TRIANGLE_ALERT, th.err) } else if st.text == job::CANCELLED { (ic::X, th.muted) } else { (ic::CHECK, th.ok) };
+                let q = r(b.x + w + 42.0, y, b.w - w - 42.0, 42.0);
+                let h = self.ui.para_height(q.w, &st.text, 13.0).min(q.h);
+                self.ui.icon_drawn(icon, q.x - 24.0, y + 12.0, 18.0, c, e);
+                self.ui.para(r(q.x, y + (42.0 - h) / 2.0, q.w, h), &st.text, 13.0, th.text);
+            }
+        }
+        let title = { let s = self.script.lock().unwrap(); match &s.v[..] { [] => return, [one] => one.title.clone(), _ => "Trascrizioni".into() } };
+        let t = self.ui.edit(script_edit(), r(b.x, b.y + 294.0, b.w, b.h - 294.0 - 50.0), "", true);
+        let y = b.bottom() - 40.0;
+        let (c, x) = self.btn(id("yt-copia", 0), b.x, y, 40.0, "Copia tutto", Some(ic::COPY));
+        if c { self.cmds.push(Cmd::Copy(t.clone())); }
+        let (c, x) = self.btn(id("yt-salva", 0), x + 10.0, y, 40.0, "Salva", Some(ic::SAVE));
+        if c { self.cmds.push(Cmd::SaveText(t)); }
+        self.ui.text(r(x + 16.0, y, b.right() - x - 16.0, 40.0), &title, 13.0, 400, th.muted, Align::Left);
     }
 
     /// Elenco dei file, o invito a trascinarli.
@@ -2147,10 +2220,13 @@ impl App {
     }
 
     /// Riquadro con un titolo sopra e `n` righe alte `rh` divise da un filo. Ritorna le righe e dove finisce.
-    fn group(&mut self, b: R, y: f32, title: &str, n: usize, rh: f32) -> (Vec<R>, f32) {
+    fn group(&mut self, b: R, y: f32, title: &str, n: usize, rh: f32) -> (Vec<R>, f32) { self.group_with(b, y, title, n, rh, 0.0) }
+
+    /// Come `group`, con altro spazio sotto l'ultima riga.
+    fn group_with(&mut self, b: R, y: f32, title: &str, n: usize, rh: f32, more: f32) -> (Vec<R>, f32) {
         let th = self.ui.th;
         self.ui.text(r(b.x + 2.0, y, b.w - 4.0, 18.0), title, 13.0, 600, th.muted, Align::Left);
-        let a = r(b.x, y + 25.0, b.w, n as f32 * rh);
+        let a = r(b.x, y + 25.0, b.w, n as f32 * rh + more);
         self.ui.card(a);
         for i in 1..n { self.ui.fill(r(a.x + 16.0, a.y + i as f32 * rh, a.w - 32.0, 1.0), mix(th.card, th.line, 0.7)); }
         ((0..n).map(|i| r(a.x + 16.0, a.y + i as f32 * rh, a.w - 32.0, rh)).collect(), a.bottom() + 14.0)
@@ -2179,33 +2255,50 @@ impl App {
 
     fn general(&mut self, area: R) {
         const RH: f32 = 48.0;
-        let total = (7.0 + self.loose as u8 as f32) * RH + 3.0 * (25.0 + 14.0) + 38.0 + 16.0;
+        let more = PALETTE * self.ui.anim(id("tavolozza", 0), self.tint.open as u32 as f32, 170.0);
+        let total = (7.0 + self.loose as u8 as f32) * RH + 3.0 * (25.0 + 14.0) + 38.0 + 16.0 + more;
         let th = self.ui.th;
         // Quando scorre arriva fino al bordo della finestra
         let area = r(area.x, area.y, area.w, area.h + 16.0);
         let off = self.ui.scroll("generali", area, total, RH, true);
         let b = r(area.x, area.y - off, area.w - if total > area.h { 16.0 } else { 0.0 }, area.h);
 
-        let (q, y) = self.group(b, b.y, "Aspetto", 2, RH);
+        let (q, y) = self.group_with(b, b.y, "Aspetto", 2, RH, more);
         const LOOKS: [&str; 3] = ["Come Windows", "Chiaro", "Scuro"];
         let w = self.ui.choice_width(&LOOKS);
         self.label(q[0], "Tema", "Lo cambi anche dalla barra, in basso", w);
         if self.ui.choice("theme", q[0].right() - w, q[0].y + (RH - 36.0) / 2.0, &LOOKS, &mut self.cfg.theme) { self.cmds.push(Cmd::Theme); }
         let mut hovered = None;
-        for (n, name) in ACCENTS.iter().enumerate() {
-            let a = r(q[1].right() - (ACCENTS.len() - n) as f32 * 38.0 + 10.0, q[1].y + (RH - 28.0) / 2.0, 28.0, 28.0);
+        let accent = self.cfg.accent;
+        let own = ACCENTS.iter().all(|a| a.1 != accent);
+        let count = ACCENTS.len() + 1;
+        for n in 0..count {
+            let a = r(q[1].right() - (count - n) as f32 * 38.0 + 10.0, q[1].y + (RH - 28.0) / 2.0, 28.0, 28.0);
             let i = id("acc", n);
             let (over, _, click) = self.ui.hit(i, a);
-            let on = self.cfg.accent == n;
-            self.ui.round(a, 14.0, Some(accent_sample(n)), None);
+            let ready = ACCENTS.get(n);
+            let on = ready.map_or(own, |c| c.1 == accent);
             let k = self.ui.anim(i ^ 0x66, on as u32 as f32, 180.0);
-            if k > 0.02 { self.ui.icon_drawn(ic::CHECK, a.x + 6.0, a.y + 6.0, 16.0, 0xFFFFFF, k); }
-            let near = over || (self.ui.show_focus && self.ui.focus == i);
+            let c = ready.map_or(accent, |c| c.1);
+            if ready.is_some() { self.ui.round(a, 14.0, Some(c), None); } else {
+                // L'ultimo è la tavolozza: tutti i colori in giro, e in mezzo quello scelto se non è tra i pronti
+                self.ui.field(a, 14.0, |x, y| { let (x, y) = (x - 0.5, y - 0.5); hsv(y.atan2(x) / std::f32::consts::TAU + 0.5, (x.hypot(y) * 2.6).min(0.85), 1.0) });
+                if k > 0.02 { let z = 4.0 + 10.0 * (1.0 - k); self.ui.round(a.inset(z, z), 14.0, Some(c), Some((th.card, 1.5))); }
+            }
+            if k > 0.02 { let z = if ready.is_some() { 16.0 } else { 12.0 }; self.ui.icon_drawn(ic::CHECK, a.x + (28.0 - z) / 2.0, a.y + (28.0 - z) / 2.0, z, ink(c), k); }
+            let near = over || (self.ui.show_focus && self.ui.focus == i) || (ready.is_none() && self.tint.open);
             self.ui.halo(i, a.inset(-3.0, -3.0), 17.0, th.muted, near);
-            if over { hovered = Some(*name); }
-            if click && !on { self.cfg.accent = n; self.cmds.push(Cmd::Theme); }
+            if over { hovered = Some(ready.map_or("Tutti gli altri colori".to_string(), |c| c.0.to_string())); }
+            if click {
+                match ready { Some(c) => if !on { self.cfg.accent = c.1; self.cmds.push(Cmd::Theme); }, None => { self.tint.open ^= true; self.tint.said = None; } }
+            }
         }
-        self.label(q[1], "Colore", hovered.unwrap_or(ACCENTS[self.cfg.accent]), 190.0);
+        let name = hovered.unwrap_or_else(|| ACCENTS.iter().find(|a| a.1 == accent).map_or(format!("Il tuo: #{accent:06X}"), |a| a.0.to_string()));
+        self.label(q[1], "Colore", &name, count as f32 * 38.0);
+        // Mentre si apre c'è solo lo spazio: quello che ci va dentro sfuma quando è arrivato
+        let full = more >= PALETTE - 0.5;
+        let e = self.ui.appear(id("tavolozza", 1), full, 150.0);
+        if full { self.palette(r(q[1].x, q[1].bottom(), q[1].w, PALETTE - 16.0), area, e); }
 
         let (q, y) = self.group(b, y, "Windows", 3 + self.loose as usize, RH);
         let on = self.autostart;
@@ -2230,6 +2323,57 @@ impl App {
         if c { self.cmds.push(Cmd::Quit); }
         self.ui.text(r(x + 16.0, y, b.right() - x - 18.0, 38.0), "Icone Lucide, licenza ISC", 12.5, 400, th.muted, Align::Right);
         self.ui.scrolled("generali", area, total);
+    }
+
+    /// Il quadro con forza e luce, la striscia delle tinte e il codice. Il colore cambia in tutta l'app mentre si trascina.
+    fn palette(&mut self, q: R, area: R, e: f32) {
+        let th = self.ui.th;
+        let accent = self.cfg.accent;
+        let (h, s, v) = self.tint.hsv;
+        // Scelto da un'altra parte: il punto lo segue. La tinta si tiene anche quando il colore diventa grigio
+        if hsv(h, s, v) != accent { let n = to_hsv(accent); self.tint.hsv = (if n.1 == 0.0 { h } else { n.0 }, n.1, n.2); }
+        let (mut h, mut s, mut v) = self.tint.hsv;
+        const SIDE: f32 = 150.0;
+        let box_ = r(q.x, q.y, q.w - SIDE - 18.0, q.h - 28.0);
+        let strip = r(box_.x, box_.bottom() + 12.0, box_.w, 16.0);
+        let (at, end) = self.ui.pad(id("tinta-quadro", 0), box_);
+        if let Some(p) = at { (s, v) = (p.0, 1.0 - p.1); }
+        let (go, stop) = self.ui.pad(id("tinta-striscia", 0), strip);
+        // Il fondo della striscia è di nuovo rosso, come l'inizio
+        if let Some(p) = go { h = p.0.min(0.9999); }
+        self.ui.field(box_, 8.0, |x, y| hsv(h, x, 1.0 - y));
+        self.ui.field(strip, 8.0, |x, _| hsv(x.min(0.9999), 0.9, 1.0));
+        let c = hsv(h, s, v);
+        // Un anello bianco con un filo scuro intorno si vede su qualsiasi colore
+        let mut ring = |x: f32, y: f32, c: Color| {
+            self.ui.round(r(x - 9.0, y - 9.0, 18.0, 18.0), 9.0, Some(0x1E1C20), None);
+            self.ui.round(r(x - 8.0, y - 8.0, 16.0, 16.0), 8.0, Some(c), Some((0xFFFFFF, 2.5)));
+        };
+        ring((box_.x + s * box_.w).clamp(box_.x + 8.0, box_.right() - 8.0), (box_.y + (1.0 - v) * box_.h).clamp(box_.y + 8.0, box_.bottom() - 8.0), c);
+        ring((strip.x + h * strip.w).clamp(strip.x + 8.0, strip.right() - 8.0), strip.y + 8.0, hsv(h, 0.9, 1.0));
+        self.tint.hsv = (h, s, v);
+        if c != accent && (at.is_some() || go.is_some()) { self.cmds.push(Cmd::Tint(c)); }
+        if end || stop { self.cmds.push(Cmd::TintDone); }
+
+        let x = q.right() - SIDE;
+        self.ui.round(r(x, q.y, SIDE, q.h - 72.0), 8.0, Some(c), Some((th.line, 1.0)));
+        self.ui.text(r(x, q.bottom() - 62.0, SIDE, 20.0), "Codice", 13.0, 600, th.muted, Align::Left);
+        // La casella è di Windows e non si taglia: fuori dalla zona che scorre non va disegnata
+        let code = r(x, q.bottom() - 38.0, SIDE, 36.0);
+        if code.y >= area.y && code.bottom() <= area.bottom() {
+            let t = self.ui.edit(tint_edit(), code, "#FF66AA", false);
+            let c = hsv(self.tint.hsv.0, self.tint.hsv.1, self.tint.hsv.2);
+            if self.tint.said != Some(c) && (self.tint.said.is_none() || at.is_some() || go.is_some() || parse_color(&t) == self.tint.said) {
+                if let Some(h) = self.ui.edit_handle(tint_edit()) { set_edit_text(h, &format!("#{c:06X}")); }
+                self.tint.said = Some(c);
+            } else if let Some(n) = parse_color(&t).filter(|n| Some(*n) != self.tint.said) {
+                self.tint.said = Some(n);
+                self.tint.hsv = to_hsv(n);
+                self.cmds.push(Cmd::Tint(n));
+                self.cmds.push(Cmd::TintDone);
+            }
+        }
+        self.ui.veil(r(q.x - 4.0, q.y, q.w + 8.0, q.h + 6.0), th.card, 1.0 - e);
     }
 
     /// Dove sono tutti i file del programma, quanto pesano, e quali si possono togliere.
@@ -2497,6 +2641,13 @@ mod tests {
         drop_section(&mut t, 1);
         drop_section(&mut t, 0);
         assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7,13,8,9".into(), "Mia".into()));
+    }
+
+    #[test]
+    fn colore_salvato() {
+        // Chi aveva scelto il blu nella 1.5.2 lo ritrova
+        assert_eq!([read_accent("0"), read_accent("1"), read_accent("4")], [0xCF2C31, 0x2563C9, 0xB4530A]);
+        assert_eq!([read_accent("D73384"), read_accent("000001"), read_accent("9"), read_accent("")], [0xD73384, 1, 0xCF2C31, 0xCF2C31]);
     }
 
     #[test]

@@ -115,6 +115,14 @@ pub fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
+/// Un titolo diventato nome di file: via quello che Windows non accetta.
+pub fn safe_name(t: &str) -> String {
+    let t: String = t.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+    let t = t.trim_end_matches(['.', ' ']);
+    if t.is_empty() { "trascrizione".into() } else { t.to_string() }
+}
+
 pub fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -513,13 +521,113 @@ pub fn windows_dir() -> &'static Path {
     W.get_or_init(|| PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())))
 }
 
-/// Il logo, nitido alla misura chiesta.
-pub fn logo(z: i32) -> HICON {
+/// Il logo, nitido alla misura chiesta e col manico del colore scelto.
+pub fn logo(z: i32, accent: u32) -> HICON {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         // Rimpicciolisce la misura più grande con cura; l'altra strada a volte seghetta i bordi
-        if let Ok(i) = windows::Win32::UI::Controls::LoadIconWithScaleDown(Some(inst), PCWSTR(1 as _), z, z) { return i; }
-        LoadImageW(Some(inst), PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
+        let i = windows::Win32::UI::Controls::LoadIconWithScaleDown(Some(inst), PCWSTR(1 as _), z, z)
+            .or_else(|_| LoadImageW(Some(inst), PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0))).unwrap_or_default();
+        if accent == HANDLE_RED || i.is_invalid() { return i; }
+        match recolored(i, accent) { Some(n) => { free_icon(i); n } None => i }
     }
 }
+
+/// Il rosso del manico nel disegno (tools/genera_logo.py)
+const HANDLE_RED: u32 = 0xCF2C31;
+const DRAWN_RED: [f32; 3] = [212.0, 43.0, 48.0];
+
+unsafe fn recolored(i: HICON, accent: u32) -> Option<HICON> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, GetIconInfo, ICONINFO};
+    let mut info = ICONINFO::default();
+    GetIconInfo(i, &mut info).ok()?;
+    let mut bm = BITMAP::default();
+    GetObjectW(info.hbmColor.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
+    let (w, h) = (bm.bmWidth, bm.bmHeight);
+    let mut out = None;
+    if w > 0 && h > 0 && w <= 512 && h <= 512 {
+        let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut px = vec![0u32; (w * h) as usize];
+        let dc = GetDC(None);
+        let got = GetDIBits(dc, info.hbmColor, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        // Senza trasparenza non è il nostro disegno: meglio lasciarlo com'è
+        if got == h && px.iter().any(|p| p >> 24 != 0) {
+            tint(&mut px, w as usize, accent);
+            let mut bits = std::ptr::null_mut();
+            if let Ok(color) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+                out = CreateIconIndirect(&ICONINFO { hbmColor: color, ..info }).ok();
+                let _ = DeleteObject(color.into());
+            }
+        }
+    }
+    let _ = DeleteObject(info.hbmColor.into());
+    let _ = DeleteObject(info.hbmMask.into());
+    out
+}
+
+/// Dove c'è il rosso del manico mette `accent`, anche dove è mischiato a una lama o al perno: contano solo quanto
+/// rosso c'è in ogni punto. Con un colore che si perderebbe su uno dei due temi aggiunge un bordino dentro la forma.
+fn tint(px: &mut [u32], w: usize, accent: u32) {
+    use crate::ui::{contrast, light, mix};
+    let red = |p: u32| (((p >> 16 & 255) as f32 - (p >> 8 & 255) as f32) / (DRAWN_RED[0] - DRAWN_RED[1])).clamp(0.0, 1.0);
+    let h = px.len() / w;
+    // Quanto manico c'è in ogni punto, contando la trasparenza
+    let part: Vec<f32> = px.iter().map(|&p| red(p) * (p >> 24) as f32 / 255.0).collect();
+    let lost = contrast(accent, 0x151417) < 1.8 || contrast(accent, 0xF2F0F1) < 1.6;
+    let rim = mix(accent, if light(accent) < 0.2 { 0xFFFFFF } else { 0x000000 }, 0.5);
+    let wide = (w as f32 / 26.0).max(1.0);
+    let reach = wide.ceil() as isize;
+    // Quanto manco è vicino il bordo: 1 proprio lì, 0 nel mezzo
+    let edge = |i: usize| {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        let mut low = 1.0f32;
+        for dy in -reach..=reach { for dx in -reach..=reach {
+            let near = (wide + 1.0 - (dx as f32).hypot(dy as f32)).clamp(0.0, 1.0);
+            let (a, b) = (x + dx, y + dy);
+            let there = if a < 0 || b < 0 || a >= w as isize || b >= h as isize { 0.0 } else { part[b as usize * w + a as usize] };
+            low = low.min(1.0 - near * (1.0 - there));
+        } }
+        1.0 - low
+    };
+    for i in 0..px.len() {
+        let (p, t) = (px[i], red(px[i]));
+        if p >> 24 == 0 || t == 0.0 { continue; }
+        let to = if lost { mix(accent, rim, edge(i)) } else { accent };
+        let ch = |s: u32, n: usize| ((p >> s & 255) as f32 + t * ((to >> s & 255) as f32 - DRAWN_RED[n])).round().clamp(0.0, 255.0) as u32;
+        px[i] = p & 0xFF00_0000 | ch(16, 0) << 16 | ch(8, 1) << 8 | ch(0, 2);
+    }
+}
+
 pub fn free_icon(i: HICON) { if !i.is_invalid() { unsafe { let _ = DestroyIcon(i); } } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cambia_solo_il_manico() {
+        let (blade, pivot, handle, half) = (0xFFA8A9B0u32, 0xFFFFEDEB, 0xFFD42B30, 0x80D42B30);
+        let mut px = vec![blade, pivot, handle, half, 0, blade, handle, handle, handle];
+        tint(&mut px, 3, 0x2563C9);
+        assert_eq!([px[0], px[2], px[3], px[4]], [blade, 0xFF2563C9, 0x802563C9, 0]);
+        // Il perno resta quasi bianco
+        assert!(px[1] >> 8 & 255 > 230 && px[1] & 255 > 230);
+        // Nero e bianco hanno il bordino, e il mezzo resta del colore scelto
+        for c in [0x000000, 0xFFFFFF] {
+            let mut px = vec![handle; 81];
+            tint(&mut px, 9, c);
+            assert_eq!(px[40] & 0xFFFFFF, c);
+            assert!(crate::ui::contrast(px[0] & 0xFFFFFF, c) > 2.0);
+        }
+    }
+
+    #[test]
+    fn nome_per_un_file() {
+        assert_eq!(safe_name("AC/DC: \"Live\"?  <2020>\n"), "AC DC Live 2020");
+        assert_eq!(safe_name("???"), "trascrizione");
+        assert_eq!(safe_name(&"a".repeat(300)).len(), 120);
+    }
+}

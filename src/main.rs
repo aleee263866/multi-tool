@@ -22,6 +22,7 @@ mod places;
 mod play;
 mod qr;
 mod reader;
+mod script;
 mod setup;
 mod ui;
 mod update;
@@ -49,10 +50,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_SHOW_ME: u32 = WM_APP + 3;
 const WM_PICK: u32 = WM_APP + 4;
+const WM_SWEPT: u32 = WM_APP + 8;
 const T_ANIM: usize = 1;
 const T_BORN: usize = 9;
 const T_PICK: usize = 2;
 const T_TRIM: usize = 3;
+const T_SWEEP: usize = 4;
 
 /// Cosa fare dell'area scelta sullo schermo.
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +65,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// Scelta dallo schermo in corso: (cosa, la finestra era visibile)
     static PICKING: Cell<Option<(Want, bool)>> = const { Cell::new(None) };
+    /// Icone della finestra e il colore che hanno: quelle date a Windows vanno liberate da noi
+    static DRESS: Cell<(ui::Color, [HICON; 2])> = const { Cell::new((ui::ACCENTS[0].1, [HICON(std::ptr::null_mut()); 2])) };
     /// Da ingrandire alla prima apertura
     static BIG: Cell<bool> = const { Cell::new(false) };
     /// Quando è stata nascosta l'ultima volta
@@ -150,7 +155,7 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, news_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
             drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
@@ -158,7 +163,9 @@ fn main() {
         place(hwnd, s, spot);
         DragAcceptFiles(hwnd, true);
         paint_frame(hwnd, th);
+        dress(hwnd);
         tray(hwnd, NIM_ADD);
+        if with(|a| a.cfg.swept != update::MINE) == Some(true) { SetTimer(Some(hwnd), T_SWEEP, 6000, None); }
         if !files.is_empty() { with(|a| a.route(Load::Files(files), true)); }
         if quiet { SetTimer(Some(hwnd), T_TRIM, 3000, None); } else {
             show(hwnd);
@@ -272,12 +279,12 @@ fn adopt_old_components() {
     }
 }
 
-fn theme(c: &Config) -> &'static Theme {
+fn theme(c: &Config) -> Theme {
     ui::theme(match c.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, c.accent)
 }
 
 /// Barra del titolo dello stesso colore della finestra (Windows 11) o almeno chiara/scura (Windows 10).
-fn paint_frame(h: HWND, th: &Theme) {
+fn paint_frame(h: HWND, th: Theme) {
     unsafe {
         let d = windows::core::BOOL(th.dark as i32);
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
@@ -365,11 +372,24 @@ fn save_keys() {
 fn tray(h: HWND, action: NOTIFY_ICON_MESSAGE) {
     unsafe {
         let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
-        let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let z = GetSystemMetrics(SM_CXSMICON);
-        d.hIcon = LoadImageW(Some(inst), windows::core::PCWSTR(1 as _), IMAGE_ICON, z, z, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
+        d.hIcon = win::logo(GetSystemMetrics(SM_CXSMICON), DRESS.with(|d| d.get().0));
         for (a, b) in d.szTip.iter_mut().zip(win::wide("Multi-Tool")) { *a = b; }
         let _ = Shell_NotifyIconW(action, &d);
+        // Windows se ne fa una copia
+        win::free_icon(d.hIcon);
+    }
+}
+
+/// Il logo nella barra delle applicazioni e vicino all'orologio prende il colore scelto. Lavora solo se è cambiato.
+fn dress(h: HWND) {
+    let Some(c) = with(|a| a.cfg.accent) else { return };
+    let (was, old) = DRESS.with(|d| d.get());
+    if was == c { return; }
+    unsafe {
+        let new = [win::logo(64, c), win::logo(GetSystemMetrics(SM_CXSMICON), c)];
+        for (i, kind) in new.iter().zip([ICON_BIG, ICON_SMALL]) { SendMessageW(h, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(i.0 as isize))); }
+        DRESS.with(|d| d.set((c, new)));
+        for i in old { win::free_icon(i); }
     }
 }
 
@@ -649,9 +669,14 @@ fn exec(h: HWND, c: Cmd) {
         Cmd::Youtube(u) => {
             let Some(j) = with(|a| a.jobs[YOUTUBE].clone()) else { return };
             if j.running() { return; }
+            let text = with(|a| a.cfg.yt_audio) == Some(TEXT);
             let urls: Vec<String> = u.split_whitespace().map(|u| if !u.contains("://") && u.contains('.') { format!("https://{u}") } else { u.to_string() }).collect();
             if let Some(bad) = urls.iter().find(|u| !win::is_url(u)) {
                 return j.fail(&format!("\"{}\" non sembra un link. Copialo dalla barra del browser e incollalo qui.", bad.chars().take(60).collect::<String>()));
+            }
+            if text {
+                let Some(out) = with(|a| { *a.script.lock().unwrap() = Default::default(); a.script.clone() }) else { return };
+                return start(YOUTUBE, move |j| script::get(j, urls, out));
             }
             let read = |n: &str| with(|a| a.ui.edit_handle(ui::id(n, 0))).flatten().map(text_of).unwrap_or_default();
             let (mut from, mut to) = (None, None);
@@ -666,6 +691,17 @@ fn exec(h: HWND, c: Cmd) {
             let Some(v) = with(|a| job::Video { audio: a.cfg.yt_audio == 1, height: [0, 1080, 720, 480][a.cfg.yt_quality], folder: a.cfg.folder(), from, to }) else { return };
             start(YOUTUBE, move |j| job::youtube(j, urls, v));
         }
+        Cmd::Minutes => { with(|a| a.cfg.save()); show_script(h); }
+        Cmd::ClearYt => { with(|a| a.jobs[YOUTUBE].clear()); }
+        Cmd::SaveText(t) => {
+            let name = with(|a| match &a.script.lock().unwrap().v[..] { [one] => win::safe_name(&one.title), _ => "trascrizioni".into() }).unwrap_or_default();
+            if let Some(p) = win::pick_save(h, &name, "Testo", "txt") {
+                overlay::toast(&match std::fs::write(&p, t) { Ok(()) => "Trascrizione salvata".to_string(), Err(e) => format!("Non salvata: {e}") }, None);
+            }
+        }
+        // Tutta l'app segue la tavolozza senza dissolvenze; icone fuori dalla finestra e file aspettano che si lasci
+        Cmd::Tint(c) => { with(|a| { a.cfg.accent = c; let t = theme(&a.cfg); a.ui.set_theme(t); a.look_is(t); }); }
+        Cmd::TintDone => { with(|a| a.cfg.save()); redress(h); }
         Cmd::Convert => {
             let Some((v, f, side)) = with(|a| { let (f, k) = a.formats(); (a.files[CONVERT].v.clone(), f[a.fmt[k].min(f.len() - 1)], SIDES[a.side]) }) else { return };
             start(CONVERT, move |j| media::convert(j, v, f, side));
@@ -784,8 +820,8 @@ fn exec(h: HWND, c: Cmd) {
         }
         Cmd::PhoneOn => {
             if with(|a| a.srv.is_some()) == Some(true) { return; }
-            let Some((f, acc)) = with(|a| (std::mem::take(&mut a.outbox), a.ui.th.acc)) else { return };
-            match phone::start(f.clone(), PHONE, acc) {
+            let Some((f, acc)) = with(|a| (std::mem::take(&mut a.outbox), a.ui.th)) else { return };
+            match phone::start(f.clone(), PHONE, acc.acc, acc.on_acc) {
                 Ok(s) => { with(|a| { s.st().inbox = std::mem::take(&mut a.arrived); a.srv = Some(s); a.nets = phone::addresses(); a.net = 0; }); }
                 Err(e) => { with(|a| a.outbox = f); overlay::toast(&e, None); }
             }
@@ -874,6 +910,7 @@ fn act(h: HWND, page: usize, mode: usize) {
             go(h, page);
             if page == PHONE { exec(h, Cmd::PhoneOn); }
             if page == QR { with(|a| a.qr_mode = 0); }
+            if page == YOUTUBE { with(|a| if (a.cfg.yt_audio == TEXT) != (mode == TEXT) { a.cfg.yt_audio = mode; a.jobs[YOUTUBE].clear(); a.cfg.save(); }); }
             // La casella nasce al primo disegno
             input(h, Input::default());
             set_text(match page { YOUTUBE => url_edit(), QR => ui::id("qr-text", 0), _ => ui::id("ph-text", 0) }, &u);
@@ -940,8 +977,16 @@ fn phone_news(h: HWND) {
 }
 
 fn retheme(h: HWND) {
-    if let Some(t) = with(|a| { let t = theme(&a.cfg); if !std::ptr::eq(t, a.ui.th) { a.ui.snap(); } a.ui.set_theme(t); t }) { paint_frame(h, t); }
+    if let Some(t) = with(|a| { let t = theme(&a.cfg); if t != a.ui.th { a.ui.snap(); } a.ui.set_theme(t); t }) { paint_frame(h, t); }
+    redress(h);
     refresh(h);
+}
+
+/// Dopo un cambio di colore: anche l'icona vicino all'orologio, che c'è già.
+fn redress(h: HWND) {
+    let was = DRESS.with(|d| d.get().0);
+    dress(h);
+    if DRESS.with(|d| d.get().0) != was { tray(h, NIM_MODIFY); }
 }
 
 fn check_lock(p: PathBuf) {
@@ -1031,6 +1076,18 @@ fn ocr_done(h: HWND) {
     j.done(if ocr::BACKUP.load(Ordering::Relaxed) { format!("{msg}. Ha letto il lettore di Windows, meno preciso: l'altro non si è scaricato.") } else { format!("{msg}. Se vuoi, correggi qui sotto.") });
 }
 
+/// La trascrizione appena arrivata, o la stessa con e senza minuti, va nella sua casella.
+fn show_script(h: HWND) {
+    let Some(t) = with(|a| { let mut s = a.script.lock().unwrap(); s.fresh = false; script::text(&s.v, a.cfg.minutes) }).filter(|t| !t.is_empty()) else { return };
+    // La casella nasce al primo disegno della pagina
+    if with(|a| a.ui.edit_handle(script_edit()).is_none()) == Some(true) {
+        let old = with(|a| std::mem::replace(&mut a.page, YOUTUBE));
+        draw(h, Input::default());
+        if let Some(o) = old { with(|a| a.page = o); }
+    }
+    set_text(script_edit(), &t);
+}
+
 /// Tasto destro sull'icona vicino all'orologio.
 unsafe fn tray_menu(h: HWND) {
     let mut p = POINT::default();
@@ -1043,8 +1100,8 @@ unsafe fn tray_menu(h: HWND) {
             .map(|(n, &(t, i, k))| float::Item { key: key(k), ..float::item(n as u32 + 1, t, i) })
             .chain([float::Item { line: true, ..float::item(9, "Chiudi Multi-Tool", icons::LOG_OUT) }]).collect::<Vec<_>>()
     }) else { return };
-    let Some(th) = with(|a| a.ui.th) else { return };
-    float::menu(h, x as f32 / 96.0, th, items, p, false, |h, c| match c { 1 => show(h), 2 => pick(h, Want::Color), 3 => pick(h, Want::Text), 4 => pick(h, Want::Qr), 9 => exec(h, Cmd::Quit), _ => {} });
+    let Some((th, accent)) = with(|a| (a.ui.th, a.cfg.accent)) else { return };
+    float::menu(h, x as f32 / 96.0, th, accent, items, p, false, |h, c| match c { 1 => show(h), 2 => pick(h, Want::Color), 3 => pick(h, Want::Text), 4 => pick(h, Want::Qr), 9 => exec(h, Cmd::Quit), _ => {} });
 }
 
 /// Tasto destro su uno strumento, sul titolo di una sezione o su un punto vuoto della barra.
@@ -1072,15 +1129,15 @@ unsafe fn tool_menu(h: HWND, keys: bool) {
         };
         a.marked = spot.map(|s| s.0);
         a.ui.move_mouse((-1.0, -1.0));
-        Some((items, spot, a.ui.s, a.ui.th))
+        Some((items, spot, a.ui.s, a.ui.th, a.cfg.accent))
     }).flatten();
-    let Some((items, spot, s, th)) = found else { return };
+    let Some((items, spot, s, th, accent)) = found else { return };
     if let Some((_, a)) = spot.filter(|_| keys) {
         p = POINT { x: ((a.x + 24.0) * s) as i32, y: (a.bottom() * s) as i32 };
         let _ = ClientToScreen(h, &mut p);
     }
     refresh(h);
-    float::menu(h, s, th, items, p, keys, |h, c| {
+    float::menu(h, s, th, accent, items, p, keys, |h, c| {
         let what = with(|a| a.marked.take()).flatten();
         match (c, what) {
             (1, Some(Thing::Tool(n))) => {
@@ -1113,6 +1170,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 DRAWN.with(|c| c.set(true));
             }
             let _ = EndPaint(h, &ps);
+            // Un codice scritto in una casella diventa un comando qui, senza clic né tasti che lo portino avanti
+            if with(|a| !a.cmds.is_empty()) == Some(true) { flush(h); }
         }
         WM_ERASEBKGND => return LRESULT(1),
         // Qui si prende solo nota: il fotogramma lo fa `run`, una volta sola
@@ -1215,6 +1274,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             // Un passo di animazione: il disegno decide se ne serve un altro
             T_ANIM => { let _ = KillTimer(Some(h), T_ANIM); flush(h); }
+            // Partita da un po': via i resti delle versioni vecchie, una volta sola per versione
+            T_SWEEP => {
+                let _ = KillTimer(Some(h), T_SWEEP);
+                let dirs = with(|a| [a.cfg.folder(), win::downloads()]).unwrap_or_default();
+                // I file più nuovi dell'avvio sono di un lavoro di adesso
+                let before = std::time::SystemTime::now() - with(|a| a.born.elapsed()).unwrap_or_default() - std::time::Duration::from_secs(5);
+                std::thread::spawn(move || { let z = places::sweep(&dirs, before); let _ = PostMessageW(Some(HWND(job::MAIN.load(Ordering::Relaxed) as *mut _)), WM_SWEPT, WPARAM(z as usize), LPARAM(0)); });
+            }
             T_PICK => {
                 let _ = KillTimer(Some(h), T_PICK);
                 let _ = PostMessageW(Some(h), WM_PICK, WPARAM(0), LPARAM(0));
@@ -1226,6 +1293,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             _ => {}
         },
+        WM_SWEPT => {
+            with(|a| { a.cfg.swept = update::MINE.into(); a.cfg.save(); });
+            if wp.0 > 0 {
+                overlay::toast(&format!("Tolti i resti delle versioni vecchie: liberati {}", win::size(wp.0 as u64)), None);
+                if with(|a| a.page) == Some(SETTINGS) { go(h, SETTINGS); }
+            }
+        }
         WM_PICK => if let Some((w, _)) = PICKING.with(|p| p.get()) { overlay::open(if w == Want::Color { overlay::Mode::Color } else { overlay::Mode::Area }, picked); },
         job::WM_JOB => {
             if lp.0 as usize == PHONE { phone_news(h); }
@@ -1237,6 +1311,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if wp.0 == 1 {
                 let id = lp.0 as usize;
                 if id == SETTINGS && with(|a| a.page) == Some(SETTINGS) { go(h, SETTINGS); }
+                if id == YOUTUBE && with(|a| a.script.lock().unwrap().fresh) == Some(true) { show_script(h); }
                 if id == OCR { ocr_done(h); } else if !IsWindowVisible(h).as_bool() && [YOUTUBE, CONVERT, COMPRESS, PDF, CUT].contains(&id) {
                     // Finito mentre la finestra era chiusa: un avviso basta
                     if let Some(s) = with(|a| a.jobs[id].state()) { if s.text != job::CANCELLED && !s.text.is_empty() { overlay::toast(&s.text, None); } }

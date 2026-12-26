@@ -16,7 +16,11 @@ pub fn is_youtube(u: &str) -> bool {
 /// Il valore di una chiave di testo in un JSON piatto.
 fn field(j: &str, key: &str) -> Option<String> {
     let at = j.find(&format!("\"{key}\""))? + key.len() + 2;
-    let rest = j[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    unquote(j[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?)
+}
+
+/// Un testo JSON, da dopo la virgoletta che lo apre a quella che lo chiude. Gli a capo diventano spazi.
+pub fn unquote(rest: &str) -> Option<String> {
     let mut o = vec![];
     let mut it = rest.chars();
     let u16s = |v: &mut Vec<u16>, c: char| { let mut b = [0u16; 2]; v.extend_from_slice(c.encode_utf16(&mut b)); };

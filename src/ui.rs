@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub use crate::paint::Color;
 use crate::paint::Paint;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
     pub bg: Color,
@@ -26,6 +26,8 @@ pub struct Theme {
     pub muted: Color,
     /// Colore scelto dall'utente: pieno, al passaggio del mouse, per scritte e icone, tenue
     pub acc: Color,
+    /// Scritte e icone sopra al colore pieno
+    pub on_acc: Color,
     pub acc_hover: Color,
     pub acc_text: Color,
     pub acc_soft: Color,
@@ -33,28 +35,67 @@ pub struct Theme {
     pub ok: Color,
 }
 
-pub const ACCENTS: [&str; 5] = ["Rosso", "Blu", "Verde", "Viola", "Arancio"];
-// pieno, [passaggio, scritte, tenue] sullo scuro, poi sul chiaro
-const TINTS: [(Color, [Color; 3], [Color; 3]); 5] = [
-    (0xCF2C31, [0xDC3B40, 0xFF8583, 0x43232A], [0xB31D23, 0xB31D23, 0xFBE3E3]),
-    (0x2563C9, [0x3574DB, 0x8AB8FF, 0x22304A], [0x1D52AB, 0x1D52AB, 0xE2ECFB]),
-    (0x1F7A4A, [0x268F58, 0x6FD39B, 0x1E3A2C], [0x186239, 0x186239, 0xDFF3E7]),
-    (0x7A3FC2, [0x8A50D2, 0xC4A1F7, 0x35264B], [0x6531A6, 0x6531A6, 0xEFE5FA]),
-    (0xB4530A, [0xC25C0C, 0xFFB27A, 0x45301F], [0x96440A, 0x96440A, 0xFBE9DB]),
+/// I colori pronti. Chi ne vuole un altro lo sceglie dalla tavolozza.
+pub const ACCENTS: [(&str, Color); 6] = [("Rosso", 0xCF2C31), ("Rosa", 0xD73384), ("Arancio", 0xB4530A), ("Verde", 0x1F7A4A), ("Blu", 0x2563C9), ("Viola", 0x7A3FC2)];
+// [passaggio, scritte, tenue] sullo scuro, poi sul chiaro, scelti a occhio uno per uno
+const TINTS: [([Color; 3], [Color; 3]); 6] = [
+    ([0xDC3B40, 0xFF8583, 0x43232A], [0xB31D23, 0xB31D23, 0xFBE3E3]),
+    ([0xE34795, 0xFF8FC4, 0x472338], [0xB3226A, 0xB3226A, 0xFCE3EF]),
+    ([0xC25C0C, 0xFFB27A, 0x45301F], [0x96440A, 0x96440A, 0xFBE9DB]),
+    ([0x268F58, 0x6FD39B, 0x1E3A2C], [0x186239, 0x186239, 0xDFF3E7]),
+    ([0x3574DB, 0x8AB8FF, 0x22304A], [0x1D52AB, 0x1D52AB, 0xE2ECFB]),
+    ([0x8A50D2, 0xC4A1F7, 0x35264B], [0x6531A6, 0x6531A6, 0xEFE5FA]),
 ];
 
-pub fn theme(dark: bool, accent: usize) -> &'static Theme {
-    static ALL: std::sync::OnceLock<Vec<Theme>> = std::sync::OnceLock::new();
-    let all = ALL.get_or_init(|| TINTS.iter().flat_map(|&(acc, d, l)| [
-        Theme { dark: true, bg: 0x1C1B1E, side: 0x151417, card: 0x272529, hover: 0x333036, line: 0x3B383F, text: 0xF3F1F4, muted: 0xABA6B0,
-            acc, acc_hover: d[0], acc_text: d[1], acc_soft: d[2], err: 0xFF8583, ok: 0x6CCB94 },
-        Theme { dark: false, bg: 0xFCFBFB, side: 0xF2F0F1, card: 0xFFFFFF, hover: 0xEAE7E9, line: 0xDAD6D9, text: 0x1E1C20, muted: 0x67626B,
-            acc, acc_hover: l[0], acc_text: l[1], acc_soft: l[2], err: 0xB31D23, ok: 0x1B7A45 },
-    ]).collect());
-    &all[accent.min(4) * 2 + !dark as usize]
+/// Quanta luce fa un colore, da 0 a 1, come la vede l'occhio.
+pub fn light(c: Color) -> f32 {
+    let p = |s: u32| { let v = (c >> s & 255) as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+    0.2126 * p(16) + 0.7152 * p(8) + 0.0722 * p(0)
 }
 
-pub fn accent_sample(n: usize) -> Color { TINTS[n].0 }
+/// Quanto si distinguono due colori: 1 per niente, 21 nero su bianco. Una scritta si legge bene da 4.5 in su.
+pub fn contrast(a: Color, b: Color) -> f32 { let (a, b) = (light(a) + 0.05, light(b) + 0.05); a.max(b) / a.min(b) }
+
+/// Bianco o quasi nero: quello che si legge meglio sopra `c`. A parità quasi vince il bianco.
+pub fn ink(c: Color) -> Color { if contrast(c, 0xFFFFFF) >= 3.4 { 0xFFFFFF } else { 0x1E1C20 } }
+
+pub fn theme(dark: bool, accent: Color) -> Theme {
+    let base = if dark {
+        Theme { dark, bg: 0x1C1B1E, side: 0x151417, card: 0x272529, hover: 0x333036, line: 0x3B383F, text: 0xF3F1F4, muted: 0xABA6B0, acc: accent, on_acc: ink(accent), acc_hover: 0, acc_text: 0, acc_soft: 0, err: 0xFF8583, ok: 0x6CCB94 }
+    } else {
+        Theme { dark, bg: 0xFCFBFB, side: 0xF2F0F1, card: 0xFFFFFF, hover: 0xEAE7E9, line: 0xDAD6D9, text: 0x1E1C20, muted: 0x67626B, acc: accent, on_acc: ink(accent), acc_hover: 0, acc_text: 0, acc_soft: 0, err: 0xB31D23, ok: 0x1B7A45 }
+    };
+    if let Some(n) = ACCENTS.iter().position(|a| a.1 == accent) {
+        let [acc_hover, acc_text, acc_soft] = if dark { TINTS[n].0 } else { TINTS[n].1 };
+        return Theme { acc_hover, acc_text, acc_soft, ..base };
+    }
+    // Un colore qualsiasi: resta quello scelto, ma i pulsanti devono staccarsi dallo sfondo e le scritte leggersi
+    let away = if dark { 0xFFFFFF } else { 0x000000 };
+    let until = |c: Color, ok: &dyn Fn(Color) -> bool| (0..=32).map(|n| mix(c, away, n as f32 / 32.0)).find(|c| ok(*c)).unwrap_or(away);
+    let acc = until(accent, &|c| contrast(c, base.bg).min(contrast(c, base.card)) >= 1.45);
+    let l = light(acc);
+    let acc_hover = mix(acc, if l > 0.5 || (!dark && l > 0.03) { 0x000000 } else { 0xFFFFFF }, 0.12);
+    let acc_soft = mix(base.card, acc, if dark { 0.2 } else { 0.13 });
+    // Un grigio a metà sembrerebbe una voce spenta: meno c'è colore, più la scritta deve staccare
+    let [r, g, b] = [16, 8, 0].map(|s| (acc >> s & 255) as f32 / 255.0);
+    let pale = (1.0 - (r.max(g).max(b) - r.min(g).min(b)) * 4.0).max(0.0);
+    let acc_text = until(acc, &|c| contrast(c, acc_soft).min(contrast(c, base.hover)) >= 4.5 + 5.0 * pale);
+    Theme { acc, on_acc: ink(acc), acc_hover, acc_text, acc_soft, ..base }
+}
+
+/// Tinta, forza e luce, tutte da 0 a 1.
+pub fn hsv(h: f32, s: f32, v: f32) -> Color {
+    let p = |n: f32| { let k = (n + h * 6.0) % 6.0; ((v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0 + 0.5) as u32 };
+    p(5.0) << 16 | p(3.0) << 8 | p(1.0)
+}
+
+pub fn to_hsv(c: Color) -> (f32, f32, f32) {
+    let [r, g, b] = [16, 8, 0].map(|s| (c >> s & 255) as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    let h = if d == 0.0 { 0.0 } else if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    (h / 6.0, if max == 0.0 { 0.0 } else { d / max }, max)
+}
 
 pub fn colorref(c: Color) -> COLORREF {
     COLORREF((c & 0xFF) << 16 | (c & 0xFF00) | c >> 16)
@@ -108,7 +149,7 @@ thread_local! {
 
 pub struct Ui {
     pub hwnd: HWND,
-    pub th: &'static Theme,
+    pub th: Theme,
     pub s: f32,
     pub input: Input,
     mouse: (f32, f32),
@@ -206,14 +247,14 @@ pub fn make_font(px: i32, weight: u32, mono: bool) -> HFONT {
 }
 
 impl Ui {
-    pub fn new(hwnd: HWND, s: f32, th: &'static Theme) -> Ui {
+    pub fn new(hwnd: HWND, s: f32, th: Theme) -> Ui {
         let mut ui = Ui::bare(hwnd, s, th);
         ui.set_theme(th);
         ui
     }
 
     /// Senza caselle di testo: per i riquadri che si aprono e si chiudono in fretta.
-    pub fn bare(hwnd: HWND, s: f32, th: &'static Theme) -> Ui {
+    pub fn bare(hwnd: HWND, s: f32, th: Theme) -> Ui {
         Ui {
             hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
@@ -222,8 +263,11 @@ impl Ui {
         }
     }
 
-    pub fn set_theme(&mut self, th: &'static Theme) {
+    pub fn set_theme(&mut self, th: Theme) {
+        // Alle caselle di testo il colore scelto non interessa
+        let same = !self.brush.is_invalid() && self.th.dark == th.dark;
         self.th = th;
+        if same { return; }
         unsafe {
             let old = self.brush;
             self.brush = CreateSolidBrush(colorref(th.card));
@@ -717,7 +761,7 @@ impl Ui {
         let on = self.anim(i ^ 0x4400_0000, enabled as u32 as f32, 160.0);
         let c = mix(mix(th.acc, th.acc_hover, h), 0x000000, p * 0.16);
         self.round(a.inset(p, p), 8.0, Some(mix(th.hover, c, on)), None);
-        self.label(a, t, ic, mix(th.muted, 0xFFFFFF, on), 600);
+        self.label(a, t, ic, mix(th.muted, th.on_acc, on), 600);
         self.ring(i, a, 8.0);
         click
     }
@@ -800,7 +844,7 @@ impl Ui {
         self.round(b, 5.0, Some(mix(th.card, th.acc, k)), Some((mix(mix(th.muted, th.text, h), th.acc, k), 1.0)));
         if k > 0.02 {
             // La spunta si disegna da sola, e togliendola torna indietro
-            if all || !some { self.icon_drawn(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, 0xFFFFFF, k); } else { self.round(r(b.x + 4.0, b.y + 8.0, 10.0, 2.0), 1.0, Some(0xFFFFFF), None); }
+            if all || !some { self.icon_drawn(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, th.on_acc, k); } else { self.round(r(b.x + 4.0, b.y + 8.0, 10.0, 2.0), 1.0, Some(th.on_acc), None); }
         }
         self.ring(i, b, 5.0);
         click
@@ -815,7 +859,7 @@ impl Ui {
         self.round(a, 12.0, Some(mix(th.card, mix(th.acc, th.acc_hover, h), v)), Some((mix(mix(th.muted, th.text, h), th.acc, v), 1.0)));
         // Premuto, il pallino si allunga verso dove sta per andare
         let (z, w) = (14.0 + 4.0 * v, 4.0 * p);
-        self.round(r(x + 5.0 + 16.0 * v - w * v, y + 12.0 - z / 2.0, z + w, z), 9.0, Some(mix(mix(th.muted, th.text, h), 0xFFFFFF, v)), None);
+        self.round(r(x + 5.0 + 16.0 * v - w * v, y + 12.0 - z / 2.0, z + w, z), 9.0, Some(mix(mix(th.muted, th.text, h), th.on_acc, v)), None);
         self.ring(i, a, 12.0);
         self.alive(i, a);
         click
@@ -1035,7 +1079,7 @@ impl Ui {
             if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); }
             let lit = self.hover(i, over || self.active == i);
             self.round(h.inset(-lit, -lit), 4.0, Some(mix(th.acc, th.acc_hover, lit)), None);
-            self.fill(r(h.x + 5.0, h.y + h.h / 2.0 - 8.0, 2.0, 16.0), 0xFFFFFF);
+            self.fill(r(h.x + 5.0, h.y + h.h / 2.0 - 8.0, 2.0, 16.0), th.on_acc);
             self.ring(i, h, 4.0);
             let drag = self.active == i && self.input.mouse.is_some();
             // Da tastiera: frecce su e giù
@@ -1046,6 +1090,23 @@ impl Ui {
             }
         }
         out
+    }
+
+    /// Una zona dove si sceglie un punto tenendo premuto: ritorna dove, da 0 a 1 in largo e in alto, e se si è appena lasciato.
+    pub fn pad(&mut self, i: u32, a: R) -> (Option<(f32, f32)>, bool) {
+        let over = a.has(self.mouse) && self.clip.is_none_or(|c| c.has(self.mouse));
+        if over || self.active == i { self.hand = true; }
+        if over && self.input.press { self.active = i; self.show_focus = false; self.set_focus(i); }
+        if self.active != i { return (None, false); }
+        let at = |v: f32, from: f32, long: f32| ((v - from) / long).clamp(0.0, 1.0);
+        (self.input.mouse.map(|m| (at(m.0, a.x, a.w), at(m.1, a.y, a.h))), self.input.release)
+    }
+
+    /// Un riquadro dagli angoli tondi dove ogni punto ha il suo colore: `f` riceve la posizione da 0 a 1.
+    pub fn field(&mut self, a: R, rad: f32, f: impl Fn(f32, f32) -> Color) {
+        self.ready();
+        let (q, s) = (self.sides(a), self.s);
+        self.paint.field(q, rad * s, f);
     }
 
     /// Da qui in poi forme e icone si disegnano velate: 1 è pieno. Le scritte no: quelle si sfumano col colore.
@@ -1157,5 +1218,35 @@ pub fn set_edit_text(h: HWND, t: &str) {
         let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
         // Ctrl+Z non deve riportare indietro quello che c'era prima
         SendMessageW(h, EM_EMPTYUNDOBUFFER, None, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ogni_colore_si_legge() {
+        for dark in [false, true] {
+            let extra = [0x000000, 0xFFFFFF, 0x808080, 0xFFFF00, 0x00FF00, 0x0000FF, 0xFF00FF, 0x1C1B1E, 0x272529, 0xFCFBFB, 0xFFC0CB];
+            let all = (0..36).flat_map(|h| [0.2, 0.6, 1.0].into_iter().flat_map(move |s| [0.1, 0.5, 1.0].map(|v| hsv(h as f32 / 36.0, s, v))));
+            for c in all.chain(extra).chain(ACCENTS.map(|a| a.1)) {
+                let t = theme(dark, c);
+                assert!(contrast(t.on_acc, t.acc) >= 3.4, "scritta sul pulsante {c:06X} {dark}");
+                assert!(contrast(t.acc_text, t.acc_soft) >= 4.4, "scritta sul tenue {c:06X} {dark}");
+                assert!(contrast(t.acc_text, t.card) >= 4.4, "scritta sulla scheda {c:06X} {dark}");
+                assert!(contrast(t.acc, t.bg) >= 1.4, "pulsante sullo sfondo {c:06X} {dark}");
+            }
+            // Finché si può resta esattamente quello scelto
+            assert_eq!(theme(dark, 0x18A0A0).acc, 0x18A0A0);
+        }
+    }
+
+    #[test]
+    fn andata_e_ritorno() {
+        for c in [0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xD73384, 0x123456, 0x808080, 0x01FE7F] {
+            let (h, s, v) = to_hsv(c);
+            assert_eq!(hsv(h, s, v), c, "{c:06X}");
+        }
     }
 }

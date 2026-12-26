@@ -67,17 +67,17 @@ pub fn is_open() -> bool { SHOWN.with(|s| s.get()) != 0 }
 pub fn owns(h: HWND) -> bool { is_open() && h.0 as isize == SHOWN.with(|s| s.get()) }
 
 /// Menu nel punto `at` dello schermo. `done` riceve il numero della voce scelta, o 0. `first`: aperto da tastiera, la prima voce è già pronta.
-pub fn menu(h: HWND, s: f32, th: &'static Theme, items: Vec<Item>, at: POINT, first: bool, done: fn(HWND, u32)) {
-    let logo = if items.iter().any(|i| i.icon.is_empty()) { win::logo((18.0 * s).round() as i32) } else { HICON::default() };
+pub fn menu(h: HWND, s: f32, th: Theme, accent: Color, items: Vec<Item>, at: POINT, first: bool, done: fn(HWND, u32)) {
+    let logo = if items.iter().any(|i| i.icon.is_empty()) { win::logo((18.0 * s).round() as i32, accent) } else { HICON::default() };
     open(h, s, th, Body::Menu { at: first.then_some(0), items, logo }, at, false, done);
 }
 
 /// Riquadro degli aggiornamenti, che cresce verso l'alto da `at`.
-pub fn news(h: HWND, s: f32, th: &'static Theme, at: POINT, look: fn() -> News, done: fn(HWND, u32)) {
+pub fn news(h: HWND, s: f32, th: Theme, at: POINT, look: fn() -> News, done: fn(HWND, u32)) {
     open(h, s, th, Body::News { look, last: look(), since: Instant::now() }, at, true, done);
 }
 
-fn open(h: HWND, s: f32, th: &'static Theme, body: Body, at: POINT, up: bool, done: fn(HWND, u32)) {
+fn open(h: HWND, s: f32, th: Theme, body: Body, at: POINT, up: bool, done: fn(HWND, u32)) {
     close(0);
     unsafe {
         // Legata alla finestra solo se quella si vede: con una finestra ridotta a icona sparirebbe anche questa

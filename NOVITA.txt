@@ -1,2 +1,4 @@
-Barra a sinistra: la voce che scegli si accende subito al suo posto. L'evidenziazione non attraversa più le altre.
-Lo stesso nelle schede delle Impostazioni e in tutte le scelte a pulsanti.
+Trascrizione dei video YouTube: incolla il link, scegli Trascrizione e hai il testo da copiare o salvare. Prende i sottotitoli scritti dall'autore; se non ci sono, quelli automatici ripuliti.
+Tutti i colori che vuoi: c'è il rosa tra quelli pronti, e l'ultimo pulsante apre la tavolozza.
+Il coltellino prende il colore che scegli: nell'app, nella barra delle applicazioni e vicino all'orologio.
+I resti delle versioni vecchie spariscono da soli al primo avvio.

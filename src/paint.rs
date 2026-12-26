@@ -150,6 +150,22 @@ impl Paint {
         }
     }
 
+    /// Riquadro dagli angoli tondi con un colore per ogni punto. `f` riceve la posizione da 0 a 1.
+    pub fn field(&mut self, [l, t, r, b]: [i32; 4], rad: f32, f: impl Fn(f32, f32) -> Color) {
+        let (w, h) = ((r - l) as f32, (b - t) as f32);
+        let rad = rad.min(w / 2.0).min(h / 2.0);
+        for y in t.max(self.clip[1])..b.min(self.clip[3]) {
+            let py = (y - t) as f32 + 0.5;
+            let ay = (rad - py).max(py - (h - rad));
+            for x in l.max(self.clip[0])..r.min(self.clip[2]) {
+                let px = (x - l) as f32 + 0.5;
+                let ax = (rad - px).max(px - (w - rad));
+                let k = if ax > 0.0 && ay > 0.0 { parts(rad - ax.hypot(ay) + 0.5) } else { 256 };
+                if k > 0 { self.dot(x, y, f(px / w, py / h), k); }
+            }
+        }
+    }
+
     /// Cornice tonda tratteggiata, spessa `w` pixel. `go`: di quanti trattini è avanzata lungo il giro.
     pub fn dashed(&mut self, [l, t, r, b]: [i32; 4], rad: f32, c: Color, w: f32, go: f32) {
         let (wi, he) = ((r - l) as f32, (b - t) as f32);
