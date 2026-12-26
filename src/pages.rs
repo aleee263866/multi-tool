@@ -14,6 +14,7 @@ use crate::phone;
 use crate::pin;
 use crate::places::{self, Group};
 use crate::qr;
+use crate::recent::Recent;
 use crate::script;
 use crate::ui::*;
 use crate::update;
@@ -21,6 +22,7 @@ use crate::play;
 use crate::win;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const YOUTUBE: usize = 0;
@@ -83,6 +85,7 @@ pub enum Cmd {
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
     Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
+    ShowLook, ShowFiles, CopyPhoto(Arc<phone::Photo>), SavePhotos(Vec<Arc<phone::Photo>>), DropPhoto(Arc<phone::Photo>),
 }
 
 /// Uno strumento al suo posto: pagina, visibile, sezione.
@@ -356,6 +359,8 @@ pub struct App {
     pub outbox: Vec<PathBuf>,
     /// Quello che è arrivato resta in elenco anche a condivisione spenta
     pub arrived: Vec<phone::Item>,
+    /// Gli ultimi file fatti, il più nuovo in cima
+    pub recent: Vec<Recent>,
     pub nets: Vec<(String, std::net::Ipv4Addr)>,
     pub net: usize,
     pub pw_mode: usize,
@@ -411,8 +416,8 @@ pub struct App {
     /// Com'erano strumenti e sezioni prima di Ripristina
     pub before_reset: Option<Order>,
     /// Di quanto è scesa la barra laterale, se le sezioni non ci stanno tutte
-    /// Il pulsante degli aggiornamenti: il riquadro si apre lì sopra
-    pub news_at: R,
+    /// I pulsanti in fondo alla barra: i loro riquadri si aprono lì sopra
+    pub foot_at: R,
     /// Nome del pulsante sotto il mouse, con il posto e da quando
     pub tip: Option<(String, R, Instant)>,
     /// L'ultimo che si è visto: resta mentre svanisce
@@ -611,6 +616,17 @@ impl App {
         self.ui.fade(1.0);
     }
 
+    /// Quello che è arrivato dal telefono, a condivisione accesa o spenta.
+    pub fn inbox<T>(&mut self, f: impl FnOnce(&mut Vec<phone::Item>) -> T) -> T {
+        match self.srv.clone() { Some(s) => f(&mut s.st().inbox), None => f(&mut self.arrived) }
+    }
+
+    /// Le foto che aspettano una scelta.
+    pub fn photos(&self) -> Vec<Arc<phone::Photo>> {
+        let get = |v: &[phone::Item]| v.iter().filter_map(|i| if let phone::Item::Photo(p) = i { Some(p.clone()) } else { None }).collect();
+        match &self.srv { Some(s) => get(&s.st().inbox), None => get(&self.arrived) }
+    }
+
     pub fn share(&mut self, f: Vec<PathBuf>) {
         if let Some(s) = &self.srv { s.add(f); } else { for p in f { if !self.outbox.contains(&p) { self.outbox.push(p); } } }
     }
@@ -730,7 +746,7 @@ impl App {
                 let s = self.srv.as_ref().filter(|s| !s.stopped());
                 (s.is_some(), s.is_some_and(|s| s.connected()), self.net, self.nets.len()).hash(&mut h);
                 let n = s.map_or((self.outbox.len(), self.arrived.len(), false), |s| { let s = s.st(); (s.files.len(), s.inbox.len(), s.moving.is_some()) });
-                (n.0 > 0, n.1 > 0, n.2).hash(&mut h);
+                (n.0 > 0, n.1 > 0, n.2, self.photos().len().min(2)).hash(&mut h);
             }
             SETTINGS => {
                 (self.recording, &self.key_note, self.before_reset.is_some(), self.cfg.untouched(), self.loose).hash(&mut h);
@@ -1086,8 +1102,9 @@ impl App {
     fn sidebar(&mut self, h: f32, tip: Option<(String, R, Instant)>) {
         // In cima il logo, che è anche il pulsante della Home
         const LOGO: R = R { x: 10.0, y: 10.0, w: SIDE - 20.0, h: 46.0 };
-        // In fondo i tre pulsanti con la sola icona
+        // In fondo i quattro pulsanti con la sola icona
         const FOOT: f32 = 42.0;
+        const FOOTERS: [usize; 4] = [SETTINGS, 101, 102, 103];
         const BAR: &str = "barra";
         let th = self.ui.th;
         self.ui.fill(r(0.0, 0.0, SIDE, h), th.side);
@@ -1153,7 +1170,7 @@ impl App {
         // I pulsanti in fondo, incolonnati con le icone sopra
         // Chi torna visibile sfuma dentro
         for t in self.cfg.order.0.iter().filter(|t| tiles.iter().all(|x| x.0 != t.page)) { self.ui.set_anim(id("c'è", t.page), 0.0); }
-        let foot = |n: usize| r(10.0 + n as f32 * 46.0, h - FOOT, 42.0, 32.0);
+        let foot = |n: usize| r(10.0 + n as f32 * 50.0, h - FOOT, 42.0, 32.0);
         let sheet = self.ask.is_some();
         let free = held.is_none();
 
@@ -1214,7 +1231,7 @@ impl App {
 
         // Logo e nome incolonnati con le icone e le scritte sotto
         let (_, v, _, home) = touch(self, HOME, LOGO, false);
-        let keys: Vec<_> = [SETTINGS, 101, 102].iter().enumerate().map(|(k, &n)| touch(self, n, foot(k), false)).collect();
+        let keys: Vec<_> = FOOTERS.iter().enumerate().map(|(k, &n)| touch(self, n, foot(k), false)).collect();
         self.ui.app_icon(LOGO.x + 6.0, LOGO.y + 8.0, 30.0, self.icon);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 24.0, LOGO.w - 50.0, 17.0), all[HOME].name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
@@ -1224,11 +1241,11 @@ impl App {
         let look = self.news_now();
         let out = match &look { float::News::Out(v, ..) => Some(v.clone()), _ => None };
         let turning = matches!(look, float::News::Asking | float::News::Busy(..));
-        let icons = [ic::SETTINGS, if th.dark { ic::SUN } else { ic::MOON }, ic::REFRESH_CW];
-        let names = ["Impostazioni".to_string(), if th.dark { "Tema chiaro" } else { "Tema scuro" }.into(), out.as_ref().map_or("Aggiornamenti".into(), |v| format!("È uscita la {v}"))];
+        let icons = [ic::SETTINGS, ic::SUN, ic::REFRESH_CW, ic::HISTORY];
+        let names = ["Impostazioni".to_string(), "Tema e colore".into(), out.as_ref().map_or("Aggiornamenti".into(), |v| format!("È uscita la {v}")), "Ultimi file".into()];
         for (k, ((hv, v, over, _), name)) in keys.iter().zip(names).enumerate() {
             let a = foot(k);
-            let i = id("nav", [SETTINGS, 101, 102][k]);
+            let i = id("nav", FOOTERS[k]);
             let c = mix(mix(th.muted, th.text, *hv), th.acc_text, *v);
             let (x, y) = (a.x + 12.0, a.y + 7.0);
             if k == 2 && turning { let t = self.ui.clock(self.born); self.ui.icon_turned(icons[k], x, y, 18.0, th.acc_text, t * 0.9); } else { self.ui.icon(icons[k], x, y, 18.0, c); }
@@ -1241,10 +1258,11 @@ impl App {
                 self.tip = Some((name, a, from));
             }
         }
-        self.news_at = foot(2);
+        self.foot_at = foot(0);
         if keys[0].3 { self.cmds.push(Cmd::GoTo(SETTINGS)); }
-        if keys[1].3 { self.cfg.theme = if th.dark { 1 } else { 2 }; self.cmds.push(Cmd::Theme); }
+        if keys[1].3 { self.cmds.push(Cmd::ShowLook); }
         if keys[2].3 { self.cmds.push(Cmd::ShowNews); }
+        if keys[3].3 { self.cmds.push(Cmd::ShowFiles); }
     }
 
     /// Il pallino di "qui c'è qualcosa": cresce quando serve e si richiude.
@@ -1281,13 +1299,25 @@ impl App {
         if k > 0.35 { self.ui.text(q, &t, 13.0, 400, mix(th.card, th.text, k), Align::Center); }
     }
 
+    /// Gli ultimi file che ci sono ancora, per il loro riquadro. Il numero è il posto in `recent`.
+    pub fn recent_rows(&self, now: u64) -> Vec<float::Row> {
+        let all = tools();
+        self.recent.iter().enumerate().filter_map(|(n, x)| {
+            let left = x.files.iter().filter(|f| f.exists()).collect::<Vec<_>>();
+            let first = *left.first()?;
+            let icon = if left.len() > 1 { ic::FILE_STACK } else { match media::kind(first) { Some(Kind::Video) => ic::FILM, Some(Kind::Audio) => ic::MUSIC, Some(Kind::Image) => ic::IMAGE, None => ic::FILE } };
+            let sub = format!("{}, {}", all[x.page].name, crate::recent::ago(now.saturating_sub(x.when)));
+            Some(float::Row { n: n as u32, icon, name: win::file_name(first), sub: match left.len() { 1 => sub, 2 => format!("E un altro. {sub}"), k => format!("E altri {}. {sub}", k - 1) } })
+        }).collect()
+    }
+
     /// A che punto sono gli aggiornamenti, per il pulsante, il suo riquadro e le Impostazioni.
     pub fn news_now(&self) -> float::News {
         use float::News::*;
         let n = self.news.lock().unwrap().clone();
         let st = self.jobs[UPDATE].state();
         if st.running { return Busy(st.text, st.progress); }
-        if self.ready.is_some() { return Ready(if self.srv.is_some() { "Pronta: si installa appena spegni la condivisione col telefono" } else { "Pronta: si installa appena finisce il lavoro in corso" }); }
+        if self.ready.is_some() { return Ready(if self.srv.is_some() { "Pronta: si installa appena spegni la condivisione col telefono" } else if !self.photos().is_empty() { "Pronta: si installa appena salvi o togli le foto arrivate dal telefono" } else { "Pronta: si installa appena finisce il lavoro in corso" }); }
         if n.asking { return Asking; }
         if let Some(v) = n.next { return Out(v.version, v.size, v.notes, st.error.then_some(st.text)); }
         if st.error { return Failed(st.text); }
@@ -2060,14 +2090,41 @@ impl App {
             self.ui.text(r(a.x + 16.0, top + 2.0, a.w - 32.0, 24.0), &format!("{n}, {:.0}%", *d as f32 * 100.0 / (*t).max(1) as f32), 14.0, 400, th.text, Align::Left);
             self.ui.progress(r(a.x + 16.0, top + 28.0, a.w - 32.0, 5.0), *d as f32 / (*t).max(1) as f32);
             top += 40.0;
-        } else if inbox.is_empty() { self.ui.text(a, "Finiscono nella cartella Download", 14.0, 400, th.muted, Align::Center); }
+        } else if inbox.is_empty() { self.ui.text(a, "Le foto le copi o le salvi tu, il resto va in Download", 14.0, 400, th.muted, Align::Center); }
         let mut act = None;
-        // I più nuovi stanno in cima: si contano dal fondo, così ognuno tiene il suo nome
-        let keys: Vec<u32> = (0..inbox.len()).map(|i| id("arrivato", inbox.len() - i)).collect();
-        self.ui.rows("ph-in", r(a.x + 6.0, top, a.w - 12.0, a.bottom() - 6.0 - top), &keys, 38.0, th.card, |ui, i, q| {
-            let (t, icon, go) = match &inbox[i] { phone::Item::File(p) => (win::file_name(p), ic::FOLDER_OPEN, Cmd::Reveal(p.clone())), phone::Item::Text(t) => (t.replace('\n', " "), ic::COPY, Cmd::CopyPrivate(t.clone())) };
+        // I file si riconoscono dal posto; i testi si contano dal fondo, perché i più nuovi stanno in cima
+        let keys: Vec<u32> = inbox.iter().enumerate().map(|(i, x)| match x {
+            phone::Item::File(p) => id(&p.to_string_lossy(), 0),
+            phone::Item::Photo(p) => id(&p.path.to_string_lossy(), 0),
+            phone::Item::Text(_) => id("arrivato", inbox.len() - i),
+        }).collect();
+        let photos: Vec<_> = inbox.iter().filter_map(|x| if let phone::Item::Photo(p) = x { Some(p.clone()) } else { None }).collect();
+        if photos.len() > 1 && self.ui.button(id("ph-tutte", 0), r(b.right() - 112.0, b.y + 278.0, 112.0, 28.0), "Salva tutte", None) { act = Some(Cmd::SavePhotos(photos.clone())); }
+        let rh = if photos.is_empty() { 38.0 } else { 52.0 };
+        self.ui.rows("ph-in", r(a.x + 6.0, top, a.w - 12.0, a.bottom() - 6.0 - top), &keys, rh, th.card, |ui, i, q| {
+            let m = q.y + q.h / 2.0;
+            let (t, icon, go) = match &inbox[i] {
+                phone::Item::File(p) => (win::file_name(p), ic::FOLDER_OPEN, Cmd::Reveal(p.clone())),
+                phone::Item::Text(t) => (t.replace('\n', " "), ic::COPY, Cmd::CopyPrivate(t.clone())),
+                phone::Item::Photo(p) => {
+                    // Un clic sulla foto la apre grande
+                    let pic = r(q.x + 6.0, m - 21.0, 42.0, 42.0);
+                    let me = id("ph-foto", i);
+                    let (over, _, open) = ui.hit(me, pic);
+                    if let Some(x) = &p.pic { ui.image(pic, x.w, x.h, &x.px); } else { ui.round(pic, 6.0, Some(th.hover), None); ui.icon(ic::IMAGE, pic.x + 12.0, pic.y + 12.0, 18.0, th.muted); }
+                    ui.halo(me, pic, 2.0, th.acc_text, over || (ui.show_focus && ui.focus == me));
+                    if open { act = Some(Cmd::OpenFile(p.path.clone())); }
+                    let mut x = q.right() - 32.0;
+                    if ui.icon_button(id("ph-via", i), r(x, m - 15.0, 30.0, 30.0), ic::X, true) { act = Some(Cmd::DropPhoto(p.clone())); }
+                    x -= 68.0;
+                    if ui.button(id("ph-salva", i), r(x, m - 16.0, 62.0, 32.0), "Salva", None) { act = Some(Cmd::SavePhotos(vec![p.clone()])); }
+                    // Se Windows non sa aprirla non può nemmeno copiarla come immagine
+                    if p.pic.is_some() { x -= 70.0; if ui.button(id("ph-copia", i), r(x, m - 16.0, 64.0, 32.0), "Copia", None) { act = Some(Cmd::CopyPhoto(p.clone())); } }
+                    return ui.path_text(r(pic.right() + 12.0, q.y, x - pic.right() - 22.0, q.h), &win::file_name(&p.path), 14.0, th.text);
+                }
+            };
             ui.text(r(q.x + 10.0, q.y, q.w - 52.0, q.h), &t, 14.0, 400, ui.th.text, Align::Left);
-            if ui.icon_button(id("ph-go", i), r(q.right() - 36.0, q.y + 4.0, 30.0, 30.0), icon, true) { act = Some(go); }
+            if ui.icon_button(id("ph-go", i), r(q.right() - 36.0, m - 15.0, 30.0, 30.0), icon, true) { act = Some(go); }
         });
         if let Some(c) = act { self.cmds.push(c); }
     }
@@ -2277,33 +2334,15 @@ impl App {
         let w = self.ui.choice_width(&LOOKS);
         self.label(q[0], "Tema", "Lo cambi anche dalla barra, in basso", w);
         if self.ui.choice("theme", q[0].right() - w, q[0].y + (RH - 36.0) / 2.0, &LOOKS, &mut self.cfg.theme) { self.cmds.push(Cmd::Theme); }
-        let mut hovered = None;
         let accent = self.cfg.accent;
-        let own = ACCENTS.iter().all(|a| a.1 != accent);
-        let count = ACCENTS.len() + 1;
-        for n in 0..count {
-            let a = r(q[1].right() - (count - n) as f32 * 38.0 + 10.0, q[1].y + (RH - 28.0) / 2.0, 28.0, 28.0);
-            let i = id("acc", n);
-            let (over, _, click) = self.ui.hit(i, a);
-            let ready = ACCENTS.get(n);
-            let on = ready.map_or(own, |c| c.1 == accent);
-            let k = self.ui.anim(i ^ 0x66, on as u32 as f32, 180.0);
-            let c = ready.map_or(accent, |c| c.1);
-            if ready.is_some() { self.ui.round(a, 14.0, Some(c), None); } else {
-                // L'ultimo è la tavolozza: tutti i colori in giro, e in mezzo quello scelto se non è tra i pronti
-                self.ui.field(a, 14.0, |x, y| { let (x, y) = (x - 0.5, y - 0.5); hsv(y.atan2(x) / std::f32::consts::TAU + 0.5, (x.hypot(y) * 2.6).min(0.85), 1.0) });
-                if k > 0.02 { let z = 4.0 + 10.0 * (1.0 - k); self.ui.round(a.inset(z, z), 14.0, Some(c), Some((th.card, 1.5))); }
-            }
-            if k > 0.02 { let z = if ready.is_some() { 16.0 } else { 12.0 }; self.ui.icon_drawn(ic::CHECK, a.x + (28.0 - z) / 2.0, a.y + (28.0 - z) / 2.0, z, ink(c), k); }
-            let near = over || (self.ui.show_focus && self.ui.focus == i) || (ready.is_none() && self.tint.open);
-            self.ui.halo(i, a.inset(-3.0, -3.0), 17.0, th.muted, near);
-            if over { hovered = Some(ready.map_or("Tutti gli altri colori".to_string(), |c| c.0.to_string())); }
-            if click {
-                match ready { Some(c) => if !on { self.cfg.accent = c.1; self.cmds.push(Cmd::Theme); }, None => { self.tint.open ^= true; self.tint.said = None; } }
-            }
+        let room = (ACCENTS.len() + 1) as f32 * SWATCH;
+        let (over, click) = self.ui.swatches(q[1].right() - room + 10.0, q[1].y + (RH - 28.0) / 2.0, accent, self.tint.open);
+        match click.map(|n| ACCENTS.get(n)) {
+            Some(Some(c)) => if c.1 != accent { self.cfg.accent = c.1; self.cmds.push(Cmd::Theme); },
+            Some(None) => { self.tint.open ^= true; self.tint.said = None; }
+            None => {}
         }
-        let name = hovered.unwrap_or_else(|| ACCENTS.iter().find(|a| a.1 == accent).map_or(format!("Il tuo: #{accent:06X}"), |a| a.0.to_string()));
-        self.label(q[1], "Colore", &name, count as f32 * 38.0);
+        self.label(q[1], "Colore", &over.map_or_else(|| color_name(accent), swatch_name), room);
         // Mentre si apre c'è solo lo spazio: quello che ci va dentro sfuma quando è arrivato
         let full = more >= PALETTE - 0.5;
         let e = self.ui.appear(id("tavolozza", 1), full, 150.0);
@@ -2311,11 +2350,11 @@ impl App {
 
         let (q, y) = self.group(b, y, "Windows", 3 + self.loose as usize, RH);
         let on = self.autostart;
-        if self.toggle(q[0], "Parte con Windows", "Si avvia in silenzio, vicino all'orologio", "auto", on) { self.cmds.push(Cmd::Autostart(!on)); }
+        if self.toggle(q[0], "Parte con Windows", "Si avvia in silenzio, vicino all'orologio, e non pesa niente", "auto", on) { self.cmds.push(Cmd::Autostart(!on)); }
         let on = self.send_to;
         if self.toggle(q[1], "Menu Invia a", "Tasto destro su un file, Invia a, Multi-Tool", "sendto", on) { self.cmds.push(Cmd::SendTo(!on)); }
         let on = self.cfg.private;
-        if self.toggle(q[2], "Appunti riservati", "QR e testi copiati non restano in Win+V", "priv", on) { self.cfg.private = !on; self.cmds.push(Cmd::SaveConfig); }
+        if self.toggle(q[2], "Appunti riservati", "QR, testi e foto copiati non restano in Win+V", "priv", on) { self.cfg.private = !on; self.cmds.push(Cmd::SaveConfig); }
 
         if self.loose {
             let (w, click) = self.at_end(q[3], id("install", 0), "Installa", false);
@@ -2338,31 +2377,12 @@ impl App {
     fn palette(&mut self, q: R, area: R, e: f32) {
         let th = self.ui.th;
         let accent = self.cfg.accent;
-        let (h, s, v) = self.tint.hsv;
-        // Scelto da un'altra parte: il punto lo segue. La tinta si tiene anche quando il colore diventa grigio
-        if hsv(h, s, v) != accent { let n = to_hsv(accent); self.tint.hsv = (if n.1 == 0.0 { h } else { n.0 }, n.1, n.2); }
-        let (mut h, mut s, mut v) = self.tint.hsv;
         const SIDE: f32 = 150.0;
-        let box_ = r(q.x, q.y, q.w - SIDE - 18.0, q.h - 28.0);
-        let strip = r(box_.x, box_.bottom() + 12.0, box_.w, 16.0);
-        let (at, end) = self.ui.pad(id("tinta-quadro", 0), box_);
-        if let Some(p) = at { (s, v) = (p.0, 1.0 - p.1); }
-        let (go, stop) = self.ui.pad(id("tinta-striscia", 0), strip);
-        // Il fondo della striscia è di nuovo rosso, come l'inizio
-        if let Some(p) = go { h = p.0.min(0.9999); }
-        self.ui.field(box_, 8.0, |x, y| hsv(h, x, 1.0 - y));
-        self.ui.field(strip, 8.0, |x, _| hsv(x.min(0.9999), 0.9, 1.0));
+        let (new, done) = self.ui.tint(r(q.x, q.y, q.w - SIDE - 18.0, q.h), &mut self.tint.hsv, accent);
+        if let Some(c) = new.filter(|c| *c != accent) { self.cmds.push(Cmd::Tint(c)); }
+        if done { self.cmds.push(Cmd::TintDone); }
+        let (h, s, v) = self.tint.hsv;
         let c = hsv(h, s, v);
-        // Un anello bianco con un filo scuro intorno si vede su qualsiasi colore
-        let mut ring = |x: f32, y: f32, c: Color| {
-            self.ui.round(r(x - 9.0, y - 9.0, 18.0, 18.0), 9.0, Some(0x1E1C20), None);
-            self.ui.round(r(x - 8.0, y - 8.0, 16.0, 16.0), 8.0, Some(c), Some((0xFFFFFF, 2.5)));
-        };
-        ring((box_.x + s * box_.w).clamp(box_.x + 8.0, box_.right() - 8.0), (box_.y + (1.0 - v) * box_.h).clamp(box_.y + 8.0, box_.bottom() - 8.0), c);
-        ring((strip.x + h * strip.w).clamp(strip.x + 8.0, strip.right() - 8.0), strip.y + 8.0, hsv(h, 0.9, 1.0));
-        self.tint.hsv = (h, s, v);
-        if c != accent && (at.is_some() || go.is_some()) { self.cmds.push(Cmd::Tint(c)); }
-        if end || stop { self.cmds.push(Cmd::TintDone); }
 
         let x = q.right() - SIDE;
         self.ui.round(r(x, q.y, SIDE, q.h - 72.0), 8.0, Some(c), Some((th.line, 1.0)));
@@ -2372,7 +2392,7 @@ impl App {
         if code.y >= area.y && code.bottom() <= area.bottom() {
             let t = self.ui.edit(tint_edit(), code, "#FF66AA", false);
             let c = hsv(self.tint.hsv.0, self.tint.hsv.1, self.tint.hsv.2);
-            if self.tint.said != Some(c) && (self.tint.said.is_none() || at.is_some() || go.is_some() || parse_color(&t) == self.tint.said) {
+            if self.tint.said != Some(c) && (self.tint.said.is_none() || new.is_some() || parse_color(&t) == self.tint.said) {
                 if let Some(h) = self.ui.edit_handle(tint_edit()) { set_edit_text(h, &format!("#{c:06X}")); }
                 self.tint.said = Some(c);
             } else if let Some(n) = parse_color(&t).filter(|n| Some(*n) != self.tint.said) {

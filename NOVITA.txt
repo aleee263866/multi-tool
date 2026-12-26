@@ -1,2 +1,4 @@
-La trascrizione di YouTube esce nella lingua parlata nel video: prima, con certi video doppiati da YouTube, usciva quella del doppiaggio.
-Se un video ha sottotitoli in più lingue, "Lingua" sotto al testo ti fa scegliere quale.
+Le foto mandate dal telefono non si salvano più da sole: scegli tu se copiarle e basta o salvarle.
+Nuovo pulsante "Ultimi file" in basso a sinistra: quello che hai appena fatto, da aprire, copiare o ritrovare.
+Il pulsante del tema ora ti fa scegliere anche il colore.
+Se riapri la finestra dopo più di 5 minuti la ritrovi pulita. I lavori in corso restano.

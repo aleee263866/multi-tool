@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.6
+MULTI-TOOL 1.5.7
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -12,6 +12,8 @@ Per installarlo dopo: Impostazioni, "Installa su questo PC".
 
 In tutti e due i casi si aggiorna con un clic, dal pulsante con le due frecce in basso a sinistra.
 La X lo lascia acceso vicino all'orologio. Per chiuderlo: tasto destro sull'icona, "Chiudi Multi-Tool".
+Se riapri la finestra entro 5 minuti ritrovi tutto com'era; dopo riparte pulita. I lavori in corso, e quelli finiti
+mentre era chiusa, li ritrovi sempre.
 
 SCORCIATOIE (si cambiano in Impostazioni, Scorciatoie)
   Ctrl+Alt+M  apri o nascondi        Ctrl+Alt+C  prendi un colore
@@ -33,9 +35,14 @@ di YouTube, ripuliti da ripetizioni e righe spezzate. "Segna i minuti" mette l'o
 Il testo esce nella lingua parlata nel video. Se ci sono anche altre lingue, "Lingua" in basso a destra la cambia.
 Se un video non ha sottotitoli te lo dice: senza quelli non può trascriverlo.
 
-IL COLORE
-Impostazioni, Generali, "Colore": sei pronti, e l'ultimo pulsante apre la tavolozza, dove puoi anche scrivere il codice.
+TEMA E COLORE
+Il sole in basso a sinistra: chiaro, scuro o automatico, e il colore. Ce ne sono sei pronti, e l'ultimo pulsante apre
+la tavolozza. In Impostazioni, Generali, puoi anche scrivere il codice.
 Il coltellino lo segue nell'app, nella barra delle applicazioni e vicino all'orologio. L'icona del file resta rossa.
+
+ULTIMI FILE
+L'orologio in basso a sinistra: gli ultimi file fatti con l'app, da aprire, copiare o ritrovare nella cartella.
+"Svuota" cancella l'elenco, non i file.
 
 PULIZIA DISCO
 Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi solo quelli fermi da almeno
@@ -56,6 +63,8 @@ PC E TELEFONO
 I due dispositivi devono stare sulla stessa rete. La prima volta Windows chiede il permesso per il firewall:
 accetta. La connessione non è cifrata: va bene a casa, evita le reti pubbliche per le cose delicate.
 Si spegne da sola dopo 10 minuti senza nessuno collegato.
+Le foto che arrivano dal telefono non si salvano da sole: premi "Copia" per incollarle dove vuoi, o "Salva" per metterle
+in Download. Quelle che non salvi non restano sul PC. Gli altri file vanno subito in Download.
 
 Se non lo installi, "Parte con Windows" e "Menu Invia a" ricordano la posizione del file: se lo sposti, spegnili e riaccendili.
 

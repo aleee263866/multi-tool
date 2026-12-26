@@ -66,14 +66,19 @@ Foto 'orologio'
 if (-not (Aperto)) { throw "Il menu vicino all'orologio non si apre" }
 Clic 600 40 2 4
 if (Aperto) { throw 'Un clic fuori non chiude il menu' }
-# I pulsanti in basso a sinistra: Impostazioni e aggiornamenti
+# I pulsanti in basso a sinistra: Impostazioni, e gli altri tre col loro riquadro
 $r = New-Object Mano+RECT
 [Mano]::GetClientRect($h, [ref]$r) | Out-Null
 Clic 31 ($r.B - 26) 2 4
 Foto 'impostazioni'
-Clic 122 ($r.B - 26) 2 4
-Foto 'aggiornamenti'
-if (-not (Aperto)) { throw 'Il riquadro degli aggiornamenti non si apre' }
+foreach ($v in @(81, 'tema'), @(131, 'aggiornamenti'), @(181, 'ultimi file')) {
+    Clic $v[0] ($r.B - 26) 2 4
+    Foto $v[1]
+    if (-not (Aperto)) { throw "Il riquadro '$($v[1])' non si apre" }
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep 1
+    if (Aperto) { throw "Esc non chiude il riquadro '$($v[1])'" }
+}
 Stop-Process $p
 Start-Sleep 1
 Remove-Item $cfg

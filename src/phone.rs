@@ -14,7 +14,51 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 const MAX_TEXT: u64 = 200_000;
 
 #[derive(Clone)]
-pub enum Item { File(PathBuf), Text(String) }
+pub enum Item {
+    File(PathBuf),
+    Text(String),
+    /// Arrivata, ma non ancora salvata: decide l'utente
+    Photo(Arc<Photo>),
+}
+
+/// Una foto in attesa sta in una cartella temporanea solo sua, che sparisce insieme a lei.
+pub struct Photo { pub path: PathBuf, pub pic: Option<crate::cut::Img> }
+
+impl Drop for Photo { fn drop(&mut self) { if let Some(d) = self.path.parent() { let _ = std::fs::remove_dir_all(d); } } }
+
+impl Photo {
+    /// La mette tra i file scaricati, e ritorna dove.
+    pub fn save(&self) -> std::io::Result<PathBuf> {
+        let to = free(&win::downloads(), &win::file_name(&self.path));
+        // Download può stare su un altro disco: lì non si sposta, si copia
+        if std::fs::rename(&self.path, &to).is_err() {
+            if let Err(e) = std::fs::copy(&self.path, &to) { let _ = std::fs::remove_file(&to); return Err(e); }
+        }
+        Ok(to)
+    }
+}
+
+/// Dove aspettano le foto di questa esecuzione.
+pub fn waiting_room() -> PathBuf { std::env::temp_dir().join(format!("multi-tool-{}{ROOM}", std::process::id())) }
+const ROOM: &str = "-foto";
+
+/// Le foto rimaste da una volta in cui il programma non si è chiuso bene. Va chiamata prima che ne arrivino altre.
+pub fn tidy() {
+    for p in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
+        let n = win::file_name(&p);
+        let ours = n.strip_prefix("multi-tool-").and_then(|n| n.strip_suffix(ROOM)).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if ours { let _ = std::fs::remove_dir_all(p); }
+    }
+}
+
+/// Un nome libero in `dir`, anche per i file senza estensione.
+fn free(dir: &Path, name: &str) -> PathBuf {
+    let p = Path::new(name);
+    match p.extension() {
+        Some(e) => win::unique(dir, &win::stem(p), &e.to_string_lossy()),
+        None => (1..).map(|k| dir.join(if k == 1 { name.to_string() } else { format!("{name} ({k})") })).find(|t| !t.exists()).unwrap_or_default(),
+    }
+}
 
 pub struct St {
     pub files: Vec<PathBuf>,
@@ -28,6 +72,8 @@ pub struct St {
     pub moving: Option<(String, u64, u64)>,
     /// Novità da annunciare
     pub news: Vec<String>,
+    /// File appena salvati, per l'elenco degli ultimi
+    pub saved: Vec<PathBuf>,
 }
 
 pub struct Srv {
@@ -48,7 +94,7 @@ pub fn start(files: Vec<PathBuf>, id: usize, accent: u32, ink: u32) -> Result<Se
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
     let now = Instant::now();
     let s = Arc::new(Srv {
-        st: Mutex::new(St { files, text: String::new(), rev: 1, inbox: vec![], seen: None, last: now, moving: None, news: vec![] }),
+        st: Mutex::new(St { files, text: String::new(), rev: 1, inbox: vec![], seen: None, last: now, moving: None, news: vec![], saved: vec![] }),
         stop: AtomicBool::new(false), active: AtomicUsize::new(0), port, token: win::random_code(18), id,
         page: include_str!("telefono.html").replace("#CF2C31", &format!("#{accent:06X}")).replace("--on:#fff", &format!("--on:#{ink:06X}")),
     });
@@ -175,8 +221,13 @@ impl Srv {
 
     fn receive(&self, r: &mut impl Read, name: &str, total: u64) -> std::io::Result<()> {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = win::downloads();
-        let part = dir.join(format!(".multi-tool-{}-{}.part", std::process::id(), N.fetch_add(1, Relaxed)));
+        let k = N.fetch_add(1, Relaxed);
+        // Le foto aspettano da parte che l'utente dica se copiarle o salvarle
+        let photo = crate::media::kind(Path::new(name)) == Some(crate::media::Kind::Image);
+        let dir = if photo { waiting_room().join(k.to_string()) } else { win::downloads() };
+        if photo { std::fs::create_dir_all(&dir)?; }
+        let part = dir.join(format!(".multi-tool-{}-{k}.part", std::process::id()));
+        let give_up = |e| { let _ = if photo { std::fs::remove_dir_all(&dir) } else { std::fs::remove_file(&part) }; Err(e) };
         let mut run = || -> std::io::Result<()> {
             let mut f = File::create(&part)?;
             let mut b = vec![0u8; 256 * 1024];
@@ -194,14 +245,19 @@ impl Srv {
         };
         let res = run();
         self.st().moving = None;
-        if let Err(e) = res { let _ = std::fs::remove_file(&part); return Err(e); }
-        let p = Path::new(name);
-        let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let to = if ext.is_empty() { let mut t = dir.join(name); let mut k = 2; while t.exists() { t = dir.join(format!("{name} ({k})")); k += 1; } t } else { win::unique(&dir, &win::stem(p), &ext) };
-        if let Err(e) = std::fs::rename(&part, &to) { let _ = std::fs::remove_file(&part); return Err(e); }
+        if let Err(e) = res { return give_up(e); }
+        let to = free(&dir, name);
+        if let Err(e) = std::fs::rename(&part, &to) { return give_up(e); }
+        let item = if photo { Item::Photo(Arc::new(Photo { pic: crate::photo::small(&to), path: to.clone() })) } else { Item::File(to.clone()) };
         let mut s = self.st();
-        s.news.push(format!("Arrivato: {}", win::file_name(&to)));
-        s.inbox.insert(0, Item::File(to));
+        s.inbox.insert(0, item);
+        if photo {
+            let n = s.inbox.iter().filter(|i| matches!(i, Item::Photo(_))).count();
+            s.news.push(if n == 1 { "Foto arrivata: scegli se copiarla o salvarla".into() } else { format!("{n} foto arrivate: scegli se copiarle o salvarle") });
+        } else {
+            s.news.push(format!("Arrivato: {}", win::file_name(&to)));
+            s.saved.push(to);
+        }
         Ok(())
     }
 
@@ -338,4 +394,28 @@ pub fn addresses() -> Vec<(String, Ipv4Addr)> {
     // Le reti virtuali senza uscita confondono e basta, se ce n'è una vera
     let best = v.first().map_or(0, |x| x.0);
     v.into_iter().filter(|x| x.0 < 4 || best >= 4).map(|x| (x.1, x.2)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn una_foto_aspetta_e_poi_sparisce() {
+        let d = waiting_room().join("prova");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = free(&d, "IMG_1.jpg");
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(win::file_name(&free(&d, "IMG_1.jpg")), "IMG_1 (2).jpg");
+        let p = Arc::new(Photo { path: path.clone(), pic: None });
+        let q = p.clone();
+        drop(p);
+        assert!(path.exists());
+        drop(q);
+        assert!(!d.exists());
+        // Rimasta da una volta chiusa male
+        std::fs::create_dir_all(&d).unwrap();
+        tidy();
+        assert!(!waiting_room().exists());
+    }
 }

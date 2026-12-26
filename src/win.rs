@@ -185,8 +185,8 @@ pub fn copy_text(owner: HWND, s: &str, private: bool) -> bool {
     set_clipboard(owner, 13, &bytes, private)
 }
 
-/// `gray`: un byte per pixel, righe dall'alto in basso.
-pub fn copy_image(owner: HWND, w: usize, h: usize, gray: &[u8], private: bool) -> bool {
+/// Un'immagine come la vogliono gli appunti: `row` aggiunge i tre byte di ogni punto della riga y, contata dall'alto.
+pub fn dib(w: usize, h: usize, row: impl Fn(usize, &mut Vec<u8>)) -> Vec<u8> {
     let stride = (w * 3 + 3) & !3;
     let mut b = Vec::with_capacity(40 + stride * h);
     for v in [40u32, w as u32, h as u32, 1 | 24 << 16, 0, (stride * h) as u32, 0, 0, 0, 0] {
@@ -194,13 +194,18 @@ pub fn copy_image(owner: HWND, w: usize, h: usize, gray: &[u8], private: bool) -
     }
     for y in (0..h).rev() {
         let start = b.len();
-        for &g in &gray[y * w..(y + 1) * w] {
-            b.extend([g, g, g]);
-        }
+        row(y, &mut b);
         b.resize(start + stride, 0);
     }
-    set_clipboard(owner, 8, &b, private)
+    b
 }
+
+/// `gray`: un byte per pixel, righe dall'alto in basso.
+pub fn copy_image(owner: HWND, w: usize, h: usize, gray: &[u8], private: bool) -> bool {
+    copy_dib(owner, &dib(w, h, |y, b| b.extend(gray[y * w..(y + 1) * w].iter().flat_map(|&g| [g, g, g]))), private)
+}
+
+pub fn copy_dib(owner: HWND, dib: &[u8], private: bool) -> bool { set_clipboard(owner, 8, dib, private) }
 
 /// Copia i file veri e propri: si incollano in una chat o in una cartella.
 pub fn copy_files(owner: HWND, files: &[PathBuf]) -> bool {

@@ -47,6 +47,15 @@ const TINTS: [([Color; 3], [Color; 3]); 6] = [
     ([0x8A50D2, 0xC4A1F7, 0x35264B], [0x6531A6, 0x6531A6, 0xEFE5FA]),
 ];
 
+/// Da un colore pronto al successivo
+pub const SWATCH: f32 = 38.0;
+
+/// Come si chiama un colore: il nome di quelli pronti, il codice degli altri.
+pub fn color_name(c: Color) -> String { ACCENTS.iter().find(|a| a.1 == c).map_or(format!("Il tuo: #{c:06X}"), |a| a.0.to_string()) }
+
+/// Quello che dice il pulsante numero `n` della fila.
+pub fn swatch_name(n: usize) -> String { ACCENTS.get(n).map_or("Tutti gli altri colori".into(), |c| c.0.to_string()) }
+
 /// Quanta luce fa un colore, da 0 a 1, come la vede l'occhio.
 pub fn light(c: Color) -> f32 {
     let p = |s: u32| { let v = (c >> s & 255) as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
@@ -804,9 +813,13 @@ impl Ui {
     }
 
     /// Scelta tra poche opzioni, in un'unica striscia. Il testo non cambia mai peso né posto.
-    pub fn choice(&mut self, name: &str, x: f32, y: f32, items: &[&str], sel: &mut usize) -> bool {
+    pub fn choice(&mut self, name: &str, x: f32, y: f32, items: &[&str], sel: &mut usize) -> bool { self.choice_in(name, x, y, 0.0, items, sel) }
+
+    /// Come `choice`, ma larga almeno `w`: lo spazio che avanza va diviso tra tutte.
+    pub fn choice_in(&mut self, name: &str, x: f32, y: f32, w: f32, items: &[&str], sel: &mut usize) -> bool {
         let th = self.th;
-        let ws: Vec<f32> = items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0).collect();
+        let more = ((w - self.choice_width(items)) / items.len() as f32).max(0.0);
+        let ws: Vec<f32> = items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0 + more).collect();
         let total: f32 = ws.iter().sum::<f32>() + 6.0;
         self.round(r(x, y, total, 36.0), 9.0, Some(th.card), Some((th.line, 1.0)));
         self.alive(id(name, 9001), r(x, y, total, 36.0));
@@ -1100,6 +1113,61 @@ impl Ui {
         if self.active != i { return (None, false); }
         let at = |v: f32, from: f32, long: f32| ((v - from) / long).clamp(0.0, 1.0);
         (self.input.mouse.map(|m| (at(m.0, a.x, a.w), at(m.1, a.y, a.h))), self.input.release)
+    }
+
+    /// La fila dei colori pronti da `x`, e in fondo la tavolozza. Ritorna dove sta il mouse e cosa si è cliccato: il
+    /// numero in `ACCENTS`, o `ACCENTS.len()` per la tavolozza.
+    pub fn swatches(&mut self, x: f32, y: f32, accent: Color, open: bool) -> (Option<usize>, Option<usize>) {
+        let th = self.th;
+        let own = ACCENTS.iter().all(|a| a.1 != accent);
+        let (mut hovered, mut clicked) = (None, None);
+        for n in 0..=ACCENTS.len() {
+            let a = r(x + n as f32 * SWATCH, y, 28.0, 28.0);
+            let i = id("acc", n);
+            let (over, _, click) = self.hit(i, a);
+            let ready = ACCENTS.get(n);
+            let on = ready.map_or(own, |c| c.1 == accent);
+            let k = self.anim(i ^ 0x66, on as u32 as f32, 180.0);
+            let c = ready.map_or(accent, |c| c.1);
+            if ready.is_some() { self.round(a, 14.0, Some(c), None); } else {
+                // L'ultimo è la tavolozza: tutti i colori in giro, e in mezzo quello scelto se non è tra i pronti
+                self.field(a, 14.0, |x, y| { let (x, y) = (x - 0.5, y - 0.5); hsv(y.atan2(x) / std::f32::consts::TAU + 0.5, (x.hypot(y) * 2.6).min(0.85), 1.0) });
+                if k > 0.02 { let z = 4.0 + 10.0 * (1.0 - k); self.round(a.inset(z, z), 14.0, Some(c), Some((th.card, 1.5))); }
+            }
+            if k > 0.02 { let z = if ready.is_some() { 16.0 } else { 12.0 }; self.icon_drawn(crate::icons::CHECK, a.x + (28.0 - z) / 2.0, a.y + (28.0 - z) / 2.0, z, ink(c), k); }
+            let near = over || (self.show_focus && self.focus == i) || (ready.is_none() && open);
+            self.halo(i, a.inset(-3.0, -3.0), 17.0, th.muted, near);
+            if over { hovered = Some(n); }
+            if click { clicked = Some(n); }
+        }
+        (hovered, clicked)
+    }
+
+    /// Il quadro con forza e luce, e sotto la striscia delle tinte. `at` è il punto scelto, e segue `accent` se è
+    /// cambiato altrove. Ritorna il colore sotto la mano mentre si trascina, e se si è appena lasciato.
+    pub fn tint(&mut self, q: R, at: &mut (f32, f32, f32), accent: Color) -> (Option<Color>, bool) {
+        // La tinta si tiene anche quando il colore diventa grigio
+        if hsv(at.0, at.1, at.2) != accent { let n = to_hsv(accent); *at = (if n.1 == 0.0 { at.0 } else { n.0 }, n.1, n.2); }
+        let (mut h, mut s, mut v) = *at;
+        let box_ = r(q.x, q.y, q.w, q.h - 28.0);
+        let strip = r(q.x, box_.bottom() + 12.0, q.w, 16.0);
+        let (spot, end) = self.pad(id("tinta-quadro", 0), box_);
+        if let Some(p) = spot { (s, v) = (p.0, 1.0 - p.1); }
+        let (go, stop) = self.pad(id("tinta-striscia", 0), strip);
+        // Il fondo della striscia è di nuovo rosso, come l'inizio
+        if let Some(p) = go { h = p.0.min(0.9999); }
+        self.field(box_, 8.0, |x, y| hsv(h, x, 1.0 - y));
+        self.field(strip, 8.0, |x, _| hsv(x.min(0.9999), 0.9, 1.0));
+        let c = hsv(h, s, v);
+        // Un anello bianco con un filo scuro intorno si vede su qualsiasi colore
+        let mut ring = |x: f32, y: f32, c: Color| {
+            self.round(r(x - 9.0, y - 9.0, 18.0, 18.0), 9.0, Some(0x1E1C20), None);
+            self.round(r(x - 8.0, y - 8.0, 16.0, 16.0), 8.0, Some(c), Some((0xFFFFFF, 2.5)));
+        };
+        ring((box_.x + s * box_.w).clamp(box_.x + 8.0, box_.right() - 8.0), (box_.y + (1.0 - v) * box_.h).clamp(box_.y + 8.0, box_.bottom() - 8.0), c);
+        ring((strip.x + h * strip.w).clamp(strip.x + 8.0, strip.right() - 8.0), strip.y + 8.0, hsv(h, 0.9, 1.0));
+        *at = (h, s, v);
+        ((spot.is_some() || go.is_some()).then_some(c), end || stop)
     }
 
     /// Un riquadro dagli angoli tondi dove ogni punto ha il suo colore: `f` riceve la posizione da 0 a 1.
