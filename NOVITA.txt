@@ -1,2 +1,2 @@
-Le versioni nuove si vedono subito: l'app controlla un minuto dopo l'avvio del PC e ogni volta che apri la finestra, al massimo una volta all'ora.
-Quando ne esce una compare un piccolo avviso, anche con la finestra chiusa.
+Niente più scritte sullo schermo per gli aggiornamenti: quando esce una versione nuova si accende un pallino sull'icona vicino all'orologio.
+Per aggiornare apri l'app e premi le due frecce, in basso a sinistra.
