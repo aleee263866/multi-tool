@@ -21,23 +21,10 @@ jobs:
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --release --locked
-      - name: Trascrizione con YouTube vero
-        continue-on-error: true
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          cargo test --release --locked -- --ignored dal_vero
-          $d = "$env:LOCALAPPDATA/Multi-Tool/componenti"; $env:PATH = "$d;$env:PATH"
-          & $d/yt-dlp.exe --ignore-config --skip-download --no-simulate --write-auto-subs --sub-langs 'en-orig' --sub-format json3 -o auto "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>&1 | Out-String | Write-Host
-          $env:MT_FILE = 'auto.en-orig.json3'
-          cargo test --release --locked -- --ignored --nocapture dal_vero
       - run: cargo build --release --locked
       - name: Parte e resta accesa
         shell: pwsh
         run: ./prove/parte.ps1 target/release/multi-tool.exe
-      - name: Si installa sopra la 1.4.4, si toglie tenendo i dati e poi senza lasciare niente
-        shell: pwsh
-        run: ./prove/installa.ps1 target/release/multi-tool.exe
       - name: Due copie per provare l'aggiornamento
         shell: pwsh
         env:

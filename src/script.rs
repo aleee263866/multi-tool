@@ -93,7 +93,7 @@ fn paragraphs(v: Vec<Bit>) -> Vec<(u32, String)> {
         let closed = cur.trim_end().ends_with(['.', '?', '!', '…', '。', '？', '！']);
         // Un pezzo attaccato al precedente, come "l'" e "acqua", non si separa
         let free = b.line || text.starts_with(' ');
-        if other || (free && ((long > 160 && gap > 2000) || (long > 420 && closed) || (long > 700 && gap > 500) || long > 1100)) {
+        if other || (free && ((long > 160 && gap > if closed { 1500 } else { 5000 }) || (long > 420 && closed) || (long > 700 && gap > 500) || long > 1100)) {
             let t = plain(&cur);
             if !t.is_empty() { out.push((from, t)); }
             cur.clear();
