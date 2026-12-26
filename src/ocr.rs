@@ -9,8 +9,6 @@ use windows::core::{Interface, PCWSTR};
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::WinRT::*;
 
@@ -83,7 +81,7 @@ fn helper(job: &Job, file: Option<&Path>, input: Vec<u8>) -> Result<String, (i32
 /// Parte al posto del programma quando il primo argomento è `ARG`.
 pub fn serve() -> i32 {
     let img = match std::env::args_os().nth(2) {
-        Some(f) => match unsafe { decode(Path::new(&f)) } { Ok(i) => i, Err(_) => return NOT_OPENED },
+        Some(f) => match unsafe { crate::photo::decode(Path::new(&f), None, false) } { Ok(i) => i, Err(_) => return NOT_OPENED },
         None => {
             let mut b = vec![];
             if std::io::stdin().read_to_end(&mut b).is_err() || b.len() < 8 { return 1; }
@@ -106,38 +104,6 @@ unsafe fn read_here((px, w, h): &(Vec<u8>, usize, usize)) -> Result<String, Stri
     let lib = LoadLibraryExW(PCWSTR(dll.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| e.to_string())?;
     let base = GetProcAddress(lib, windows::core::s!("OrtGetApiBase")).ok_or("libreria incompleta")?;
     Reader::new(base as *const std::ffi::c_void, &d)?.read(px, *w, *h)
-}
-
-/// Apre un'immagine con i decodificatori di Windows, già dritta se la foto dice com'era girata.
-unsafe fn decode(p: &Path) -> windows::core::Result<(Vec<u8>, usize, usize)> {
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let path = win::wide(p);
-    let d = f.CreateDecoderFromFilename(PCWSTR(path.as_ptr()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-    let frame = d.GetFrame(0)?;
-    let turn = frame.GetMetadataQueryReader().ok().and_then(|q| {
-        let mut v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
-        q.GetMetadataByName(windows::core::w!("/app1/ifd/{ushort=274}"), &mut v).ok()?;
-        // Il numero sta dopo gli 8 byte del tipo
-        Some(*(&v as *const _ as *const u16).add(4))
-    });
-    let c = f.CreateFormatConverter()?;
-    c.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-    let mut src: IWICBitmapSource = c.cast()?;
-    let how = match turn { Some(3) => WICBitmapTransformRotate180, Some(6) => WICBitmapTransformRotate90, Some(8) => WICBitmapTransformRotate270, _ => WICBitmapTransformRotate0 };
-    if how != WICBitmapTransformRotate0 {
-        // Il giratore legge a pezzi sparsi: prima si tiene tutto in memoria
-        let all = f.CreateBitmapFromSource(&src, WICBitmapCacheOnLoad)?;
-        let r = f.CreateBitmapFlipRotator()?;
-        r.Initialize(&all, how)?;
-        src = r.cast()?;
-    }
-    let (mut w, mut h) = (0, 0);
-    src.GetSize(&mut w, &mut h)?;
-    if w as u64 * h as u64 > 150_000_000 { return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()); }
-    let mut px = vec![0u8; w as usize * h as usize * 4];
-    src.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-    Ok((px, w as usize, h as usize))
 }
 
 // ---------- Il lettore di Windows, di riserva ----------

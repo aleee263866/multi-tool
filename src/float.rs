@@ -1,4 +1,4 @@
-//! I riquadri sospesi sopra tutto: il menu del tasto destro e quello degli aggiornamenti.
+//! I riquadri sospesi sopra tutto: il menu del tasto destro e quelli dei pulsanti in basso a sinistra.
 //! Sono una finestrella a parte, con angoli tondi e ombra disegnati da noi. Esiste solo mentre si vede.
 use crate::icons as ic;
 use crate::icons::P;
@@ -21,6 +21,21 @@ const PAD: f32 = 5.0;
 const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
 const NEWS_W: f32 = 340.0;
+const LOOK_W: f32 = 6.0 * SWATCH + 28.0 + 36.0;
+/// Righe degli ultimi file: quanto sono alte, e quante se ne vedono senza scorrere
+const FILE: f32 = 50.0;
+const SEEN: usize = 6;
+
+// Le scelte del riquadro di tema e colore, nel byte in alto; sotto c'è il numero del tema o il colore
+pub const THEME: u32 = 1 << 24;
+pub const ACCENT: u32 = 2 << 24;
+pub const TINT: u32 = 3 << 24;
+pub const TINT_DONE: u32 = 4 << 24;
+// Quelle degli ultimi file; sotto c'è il numero della riga
+pub const OPEN: u32 = 1 << 24;
+pub const COPY: u32 = 2 << 24;
+pub const REVEAL: u32 = 3 << 24;
+pub const EMPTY: u32 = 4 << 24;
 
 /// Una voce del menu. `icon` vuota: il logo.
 pub struct Item { pub n: u32, pub text: Cow<'static, str>, pub icon: &'static [P], pub key: String, pub on: bool, pub line: bool }
@@ -43,10 +58,25 @@ pub enum News {
     Failed(String),
 }
 
+/// Tema e colore come sono adesso. `theme`: 0 come Windows, 1 chiaro, 2 scuro.
+#[derive(Clone, Copy)]
+pub struct Look { pub theme: usize, pub accent: Color, pub th: Theme }
+
+/// Un lavoro finito: il suo numero, l'icona, il nome del file e da dove viene.
+pub struct Row { pub n: u32, pub icon: &'static [P], pub name: String, pub sub: String }
+
+/// Come leggere dall'app quello che il riquadro mostra mentre è aperto.
+#[derive(Clone, Copy)]
+enum Ask { News(fn() -> News), Look(fn() -> Look) }
+enum Fresh { News(News), Look(Look) }
+
 enum Body {
     Menu { items: Vec<Item>, at: Option<usize>, logo: HICON },
     /// Da quando si vede la risposta, e se il mouse è lì sopra non si chiude da solo
     News { look: fn() -> News, last: News, since: Instant },
+    /// Il punto scelto nella tavolozza, e se è aperta
+    Look { look: fn() -> Look, last: Look, at: (f32, f32, f32), wide: bool },
+    Files(Vec<Row>),
 }
 
 /// Il punto a cui sta attaccato, sullo schermo: l'angolo in alto a sinistra di un menu, quello in basso di un riquadro.
@@ -77,6 +107,15 @@ pub fn menu(h: HWND, s: f32, th: Theme, accent: Color, items: Vec<Item>, at: POI
 pub fn news(h: HWND, s: f32, th: Theme, at: POINT, look: fn() -> News, done: fn(HWND, u32)) {
     open(h, s, th, Body::News { look, last: look(), since: Instant::now() }, at, true, done);
 }
+
+/// Tema e colore: l'app cambia sotto gli occhi mentre si sceglie.
+pub fn look(h: HWND, s: f32, at: POINT, look: fn() -> Look, done: fn(HWND, u32)) {
+    let last = look();
+    open(h, s, last.th, Body::Look { look, last, at: to_hsv(last.accent), wide: false }, at, true, done);
+}
+
+/// Gli ultimi file fatti con l'app.
+pub fn files(h: HWND, s: f32, th: Theme, at: POINT, rows: Vec<Row>, done: fn(HWND, u32)) { open(h, s, th, Body::Files(rows), at, true, done); }
 
 fn open(h: HWND, s: f32, th: Theme, body: Body, at: POINT, up: bool, done: fn(HWND, u32)) {
     close(0);
@@ -120,11 +159,11 @@ pub fn refresh() { if is_open() { render(Input::default()); } }
 /// Un fotogramma, con quello che ha fatto l'utente. Se è una scelta, la esegue.
 fn render(i: Input) {
     // Prima di prendere il riquadro: `look` usa l'app
-    let look = FLOAT.with(|f| f.try_borrow().ok().and_then(|f| f.as_ref().and_then(|f| if let Body::News { look, .. } = &f.body { Some(*look) } else { None })));
-    let fresh = look.map(|l| l());
+    let look = FLOAT.with(|f| f.try_borrow().ok().and_then(|f| f.as_ref().and_then(|f| match &f.body { Body::News { look, .. } => Some(Ask::News(*look)), Body::Look { look, .. } => Some(Ask::Look(*look)), _ => None })));
+    let fresh = look.map(|l| match l { Ask::News(l) => Fresh::News(l()), Ask::Look(l) => Fresh::Look(l()) });
     let choice = FLOAT.with(|f| f.try_borrow_mut().ok().and_then(|mut f| f.as_mut().and_then(|f| f.frame(i, fresh))));
     match (choice, look) {
-        // Il riquadro degli aggiornamenti resta a mostrare com'è andata
+        // Quelli che mostrano com'è andata restano aperti
         (Some(c), Some(_)) if c > 0 => {
             let done = FLOAT.with(|f| f.borrow().as_ref().map(|f| f.done));
             if let Some(d) = done { d(HWND(crate::job::MAIN.load(std::sync::atomic::Ordering::Relaxed) as *mut _), c); }
@@ -137,8 +176,9 @@ fn render(i: Input) {
 
 impl Float {
     /// Disegna e mostra. Some: va chiuso, con quella scelta.
-    fn frame(&mut self, i: Input, fresh: Option<News>) -> Option<u32> {
-        if let (Body::News { last, since, .. }, Some(n)) = (&mut self.body, fresh) {
+    fn frame(&mut self, i: Input, fresh: Option<Fresh>) -> Option<u32> {
+        if let (Body::Look { last, .. }, Some(Fresh::Look(n))) = (&mut self.body, &fresh) { *last = *n; self.ui.th = n.th; }
+        if let (Body::News { last, since, .. }, Some(Fresh::News(n))) = (&mut self.body, fresh) {
             // Un controllo che dura un lampo farebbe solo sfarfallare: si vede almeno per un attimo
             let wait = *last == News::Asking && n != News::Asking && since.elapsed().as_millis() < 650;
             if !wait && *last != n {
@@ -150,7 +190,8 @@ impl Float {
         if self.ui.px == (0, 0) { self.ui.begin(8, 8, Input::default()); }
         let (w, h) = self.size();
         // Tra un controllo e la sua risposta il riquadro cresce, non salta
-        let h = self.ui.anim(id("alto", 0), h, 170.0);
+        let goal = h;
+        let h = self.ui.anim(id("alto", 0), goal, 170.0);
         let s = self.ui.s;
         let px = |v: f32| (v * s).round() as i32;
         let (pw, ph) = (px(w + 2.0 * M), px(h + 2.0 * M));
@@ -160,7 +201,7 @@ impl Float {
         // Tutto del colore del bordo: così sugli angoli non traspare altro
         self.ui.fill(r(0.0, 0.0, w + 2.0 * M, h + 2.0 * M), th.line);
         self.ui.round(a, 11.0, Some(th.card), Some((th.line, 1.0)));
-        let choice = match &self.body { Body::Menu { .. } => self.draw_menu(a), Body::News { .. } => self.draw_news(a) };
+        let choice = match &self.body { Body::Menu { .. } => self.draw_menu(a), Body::News { .. } => self.draw_news(a), Body::Look { .. } => self.draw_look(a, h == goal), Body::Files(_) => self.draw_files(a) };
         self.ui.end();
         self.ui.cut_out(a, 11.0, M);
         let e = self.ui.since(self.born, 0.0, 130.0);
@@ -197,6 +238,8 @@ impl Float {
                 }
                 (w, h)
             }
+            Body::Look { wide, .. } => (LOOK_W, if *wide { 346.0 } else { 160.0 }),
+            Body::Files(v) => (NEWS_W, if v.is_empty() { 68.0 } else { 50.0 + v.len().min(SEEN) as f32 * FILE }),
             Body::News { last, .. } => {
                 let last = last.clone();
                 (NEWS_W, match last {
@@ -313,6 +356,82 @@ impl Float {
         None
     }
 
+    /// `full`: il riquadro ha finito di crescere.
+    fn draw_look(&mut self, a: R, full: bool) -> Option<u32> {
+        let Body::Look { last, at, wide, .. } = &mut self.body else { return None };
+        let (ui, th, accent) = (&mut self.ui, last.th, last.accent);
+        let (x, w) = (a.x + 18.0, a.w - 36.0);
+        let mut chosen = None;
+        ui.text(r(x, a.y + 13.0, w, 20.0), "Tema", 13.0, 600, th.muted, Align::Left);
+        // Nell'ordine in cui si leggono; nelle impostazioni 0 è "come Windows"
+        const ORDER: [usize; 3] = [1, 2, 0];
+        let mut n = ORDER.iter().position(|&t| t == last.theme).unwrap_or(0);
+        if ui.choice_in("tema", x, a.y + 38.0, w, &["Chiaro", "Scuro", "Automatico"], &mut n) { chosen = Some(THEME | ORDER[n] as u32); }
+        let (over, click) = ui.swatches(x, a.y + 114.0, accent, *wide);
+        ui.text(r(x, a.y + 86.0, 60.0, 20.0), "Colore", 13.0, 600, th.muted, Align::Left);
+        ui.text(r(x + 60.0, a.y + 86.0, w - 60.0, 20.0), &over.map_or_else(|| color_name(accent), swatch_name), 13.0, 400, th.muted, Align::Right);
+        match click.map(|n| ACCENTS.get(n)) {
+            Some(Some(c)) => if c.1 != accent { chosen = Some(ACCENT | c.1); },
+            Some(None) => *wide ^= true,
+            None => {}
+        }
+        // Mentre si apre c'è solo lo spazio: la tavolozza sfuma dentro quando è arrivato
+        let on = *wide && full;
+        let e = ui.appear(id("tavolozza", 0), on, 150.0);
+        if on {
+            let q = r(x, a.y + 158.0, w, 170.0);
+            let (new, done) = ui.tint(q, at, accent);
+            if let Some(c) = new { if done { chosen = Some(TINT_DONE | c); } else if c != accent { chosen = Some(TINT | c); } }
+            ui.veil(q.inset(-4.0, -4.0), th.card, 1.0 - e);
+        }
+        chosen
+    }
+
+    fn draw_files(&mut self, a: R) -> Option<u32> {
+        let Body::Files(rows) = &self.body else { return None };
+        let th = self.ui.th;
+        let ui = &mut self.ui;
+        if rows.is_empty() {
+            ui.round(r(a.x + 16.0, a.y + 16.0, 36.0, 36.0), 18.0, Some(mix(th.card, th.acc_text, 0.16)), None);
+            ui.icon(ic::HISTORY, a.x + 25.0, a.y + 25.0, 18.0, th.acc_text);
+            ui.text(r(a.x + 64.0, a.y + 13.0, a.w - 82.0, 22.0), "Ancora niente", 15.0, 600, th.text, Align::Left);
+            ui.text(r(a.x + 64.0, a.y + 34.0, a.w - 82.0, 19.0), "Qui trovi i file appena fatti con l'app", 13.0, 400, th.muted, Align::Left);
+            return None;
+        }
+        let mut chosen = None;
+        ui.text(r(a.x + 18.0, a.y + 11.0, 180.0, 22.0), "Ultimi file", 15.0, 600, th.text, Align::Left);
+        let w = ui.width("Svuota", 13.0, 400).ceil() + 18.0;
+        let q = r(a.right() - w - 9.0, a.y + 9.0, w, 26.0);
+        let (over, _, click) = ui.hit(id("f-svuota", 0), q);
+        let k = ui.hover(id("f-svuota", 0), over);
+        if k > 0.01 { ui.round(q, 6.0, Some(mix(th.card, th.hover, k)), None); }
+        ui.text(q, "Svuota", 13.0, 400, mix(th.muted, th.text, k), Align::Center);
+        ui.outline(id("f-svuota", 0), q, 6.0);
+        if click { chosen = Some(EMPTY); }
+        let zone = r(a.x + 6.0, a.y + 43.0, a.w - 12.0, rows.len().min(SEEN) as f32 * FILE);
+        ui.list("f-righe", zone, rows.len(), FILE, |ui, i, q| {
+            let (row, q) = (&rows[i], q.inset(0.0, 1.0));
+            let me = id("f-riga", i);
+            let (over, _, click) = ui.hit(me, q);
+            let copy = r(q.right() - 70.0, q.y + 8.0, 32.0, 32.0);
+            let dir = r(q.right() - 36.0, q.y + 8.0, 32.0, 32.0);
+            let k = ui.hover(me, over);
+            if k > 0.01 { ui.round(q, 8.0, Some(mix(th.card, th.hover, k * 0.55)), None); }
+            ui.icon(row.icon, q.x + 12.0, q.y + 15.0, 18.0, mix(th.muted, th.acc_text, k));
+            let w = copy.x - q.x - 50.0;
+            ui.path_text(r(q.x + 42.0, q.y + 5.0, w, 20.0), &row.name, 14.0, th.text);
+            // Sopra ai pulsanti la seconda riga dice cosa fanno
+            let m = ui.mouse();
+            let say = if over && copy.has(m) { "Copia, per incollarlo altrove" } else if over && dir.has(m) { "Mostra nella cartella" } else { &row.sub };
+            ui.text(r(q.x + 42.0, q.y + 25.0, w, 18.0), say, 12.5, 400, th.muted, Align::Left);
+            ui.outline(me, q, 8.0);
+            if click { chosen = Some(OPEN | row.n); }
+            if ui.icon_button(id("f-copia", i), copy, ic::COPY, true) { chosen = Some(COPY | row.n); }
+            if ui.icon_button(id("f-dir", i), dir, ic::FOLDER_OPEN, true) { chosen = Some(REVEAL | row.n); }
+        });
+        chosen
+    }
+
     /// Frecce, Inizio, Fine e l'iniziale di una voce.
     fn walk(&mut self, k: VIRTUAL_KEY) {
         let Body::Menu { items, at, .. } = &mut self.body else { return };
@@ -366,10 +485,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 VK_ESCAPE | VK_APPS => close(0),
                 VK_RETURN | VK_SPACE if lp.0 >> 30 & 1 == 0 => render(Input { key: Key::Activate, ..Default::default() }),
                 VK_TAB if !menu.get() => render(Input { key: if GetKeyState(VK_SHIFT.0 as i32) < 0 { Key::BackTab } else { Key::Tab }, ..Default::default() }),
+                VK_UP | VK_DOWN if !menu.get() => render(Input { key_scroll: if k == VK_UP { -1.0 } else { 1.0 }, ..Default::default() }),
                 VK_TAB => { state(&|f| f.walk(VK_DOWN)); render(Input::default()); }
                 k => { state(&|f| if matches!(k, VK_UP | VK_DOWN | VK_HOME | VK_END) || (0x41..=0x5A).contains(&k.0) { f.walk(k) }); render(Input::default()); }
             }
         }
+        WM_MOUSEWHEEL => render(Input { wheel: (wp.0 >> 16) as i16 as f32 / 120.0, ..Default::default() }),
         // Alt o F10: come in ogni menu, si chiude
         WM_SYSKEYDOWN => close(0),
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => close(0),

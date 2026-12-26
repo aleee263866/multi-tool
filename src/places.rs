@@ -34,7 +34,8 @@ fn total(v: &[PathBuf]) -> u64 { v.iter().map(|p| weight(p)).sum() }
 /// Quello che c'è in una cartella col nome che dà ai suoi file a metà lavoro: "multi-tool-1234...".
 /// `hidden`: solo quelli che cominciano col punto, come li fa nelle cartelle dell'utente.
 fn halfway(dir: &Path, hidden: bool) -> Vec<PathBuf> {
-    std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| { let n = win::file_name(p); temporary(&n) && (!hidden || n.starts_with('.')) }).collect()).unwrap_or_default()
+    std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| { let n = win::file_name(p); // Le foto che aspettano una scelta non sono un resto
+        temporary(&n) && (!hidden || n.starts_with('.')) && *p != crate::phone::waiting_room() }).collect()).unwrap_or_default()
 }
 
 /// Solo col numero del programma dopo il nome, e nient'altro di strano: "multi-tool-appunti.txt" potrebbe essere
@@ -96,6 +97,7 @@ pub fn all(downloads: &[PathBuf]) -> Vec<Place> {
     if !setup::settled() && !setup::loose() { let t = setup::target(); add(Program, "La copia installata".into(), t.clone(), vec![t], true); }
     let set = win::local_data().join("impostazioni.txt");
     add(Program, "Le tue impostazioni".into(), set.clone(), vec![set], true);
+    if crate::recent::path().exists() { let p = crate::recent::path(); add(Program, "Elenco degli ultimi file".into(), p.clone(), vec![p], true); }
     for (name, link) in [("Collegamento nel menu Start", win::start_link()), ("Collegamento in Invia a", win::send_to_link())] {
         if let Some(l) = link.filter(|l| l.exists()) { add(Program, name.into(), l.clone(), vec![l], true); }
     }

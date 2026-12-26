@@ -5,7 +5,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.pens.basePen import decomposeQuadraticSegment
 NAMES = """circle-play pipette arrow-left-right shrink file-stack lock-keyhole pin qr-code hard-drive scan-text
 settings download x check copy folder-open plus trash-2 arrow-up arrow-down file image folder
-clipboard-paste external-link rotate-ccw smartphone scissors house play square eye eye-off undo-2 link key-round log-out save chevron-right film music arrow-left search triangle-alert pencil sliders-horizontal sun moon refresh-cw captions""".split()
+clipboard-paste external-link rotate-ccw smartphone scissors house play square eye eye-off undo-2 link key-round log-out save chevron-right film music arrow-left search triangle-alert pencil sliders-horizontal sun refresh-cw captions history""".split()
 src = pathlib.Path(sys.argv[1]); out = ["// Generato da tools/genera_icone.py a partire dalle icone Lucide (licenza ISC).",
 "pub enum P { M(f32, f32), L(f32, f32), C(f32, f32, f32, f32, f32, f32), Z }", "use P::*;", ""]
 for n in NAMES:
