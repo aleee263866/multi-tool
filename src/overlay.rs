@@ -1,5 +1,5 @@
 //! Schermata "congelata" per scegliere un colore o un'area, e avviso a comparsa.
-use crate::ui::{colorref, ease, fade_away, lay, make_font, motion, r, theme, veil_window, Align, Color, Ui};
+use crate::ui::{colorref, ease, fade_away, lay, make_font, motion, r, theme, Align, Color, Ui};
 use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -295,7 +295,7 @@ const IN: f32 = 200.0;
 const OUT: f32 = 200.0;
 
 /// Si disegna una volta sola: poi cambiano solo opacità e posto.
-struct Toast { hwnd: HWND, s: f32, born: std::time::Instant, stay: f32, x: i32, y: i32, moving: bool }
+struct Toast { hwnd: HWND, ui: Ui, s: f32, born: std::time::Instant, stay: f32, x: i32, y: i32, moving: bool }
 thread_local!(static TOAST: RefCell<Option<Toast>> = const { RefCell::new(None) });
 
 impl Toast {
@@ -343,25 +343,32 @@ pub fn toast(text: &str, swatch: Option<Color>) {
         let (x, y) = ((q.left + q.right - pw) / 2, q.bottom - ph - px(44.0 - M));
         let moving = motion();
         let from = std::time::Duration::from_secs_f32(IN / 1000.0 * (1.0 - (1.0 - was).cbrt()).clamp(0.0, 1.0));
-        let t = Toast { hwnd, s, born: std::time::Instant::now().checked_sub(from).unwrap_or_else(std::time::Instant::now), stay: 1900.0 + text.len() as f32 * 25.0, x, y, moving };
-        lay(hwnd, &mut ui, Some(t.at()), t.seen() * 0.97);
+        let mut t = Toast { hwnd, ui, s, born: std::time::Instant::now().checked_sub(from).unwrap_or_else(std::time::Instant::now), stay: 1900.0 + text.len() as f32 * 25.0, x, y, moving };
+        t.lay();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), 1, if moving { 15 } else { t.stay as u32 }, None);
         TOAST.with(|x| *x.borrow_mut() = Some(t));
     }
 }
 
-impl Toast { fn at(&self) -> POINT { POINT { x: self.x, y: self.y + ((1.0 - self.seen()) * 14.0 * self.s) as i32 } } }
+impl Toast {
+    /// Il disegno resta quello: cambiano solo opacità e posto.
+    fn lay(&mut self) {
+        let k = self.seen();
+        let at = POINT { x: self.x, y: self.y + ((1.0 - k) * 14.0 * self.s) as i32 };
+        lay(self.hwnd, &mut self.ui, Some(at), k * 0.97);
+    }
+}
 
 unsafe extern "system" fn toast_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m != WM_TIMER { return DefWindowProcW(h, m, wp, lp); }
     // Mentre è fermo il timer dorme
     let end = TOAST.with(|t| {
-        let t = t.borrow();
-        let Some(t) = t.as_ref().filter(|t| t.hwnd == h) else { return true };
+        let mut t = t.borrow_mut();
+        let Some(t) = t.as_mut().filter(|t| t.hwnd == h) else { return true };
         let ms = t.born.elapsed().as_secs_f32() * 1000.0;
         if !t.moving || ms >= t.stay + OUT { return true; }
-        veil_window(h, Some(t.at()), t.seen() * 0.97);
+        t.lay();
         SetTimer(Some(h), 1, if ms > IN && ms < t.stay { (t.stay - ms) as u32 + 1 } else { 15 }, None);
         false
     });

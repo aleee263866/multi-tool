@@ -1,9 +1,10 @@
-MULTI-TOOL 1.5
+MULTI-TOOL 1.5.1
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
 e nel menu Start. Se lo usavi già da un file ritrovi impostazioni e componenti, e quel file puoi buttarlo.
-Per toglierlo: Impostazioni di Windows, App installate, Multi-Tool, Disinstalla. Va via tutto, tranne i file che hai creato.
+Per toglierlo: Impostazioni di Windows, App installate, Multi-Tool, Disinstalla. Ti chiede se tenere
+impostazioni e componenti, così se la reinstalli ritrovi tutto, o eliminare tutto. I file che hai creato restano sempre.
 
 SENZA INSTALLARLO
 Apri Multi-Tool.exe da dove vuoi, anche da una chiavetta. Le impostazioni restano comunque sul PC.
@@ -47,10 +48,14 @@ Si spegne da sola dopo 10 minuti senza nessuno collegato.
 
 Se non lo installi, "Parte con Windows" e "Menu Invia a" ricordano la posizione del file: se lo sposti, spegnili e riaccendili.
 
+I FILE DELL'APP SUL PC
+Impostazioni, "File sul PC", mostra tutto quello che l'app tiene sul computer: dove sta, quanto pesa, un pulsante
+per aprire la cartella e il cestino per togliere i componenti. Se poi servono, si riscaricano da soli.
+
 COMPONENTI
 Video, audio e immagini: yt-dlp, ffmpeg e Deno, da GitHub (circa 160 MB). Testo: PP-OCRv6 e ONNX Runtime,
 dall'archivio dei pacchetti Python. Si scaricano la prima volta che servono, ne controlla l'impronta SHA-256 e
-li tiene in %LOCALAPPDATA%\Multi-Tool\componenti. Si tolgono da Impostazioni.
+li tiene in %LOCALAPPDATA%\Multi-Tool\componenti. Si tolgono da Impostazioni, "File sul PC".
 Quando incolli un link di YouTube, chiede a YouTube titolo e copertina per mostrarteli.
 
 MODIFICARE IL CODICE
