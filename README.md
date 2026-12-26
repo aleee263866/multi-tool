@@ -18,6 +18,14 @@ Un coltellino svizzero per Windows: si installa con un clic e usa circa 2 MB di 
 
 Trascina un file sulla finestra e vedi subito cosa ci puoi fare. I dettagli sono in [LEGGIMI.txt](LEGGIMI.txt).
 
+## Sul telefono
+
+In `web/` c'è la versione per telefono: una pagina web da aggiungere alla schermata Home, con PDF, testo dalle foto, immagini e codici QR.
+I file si lavorano sul telefono e non passano da nessun server. Dopo la prima apertura funziona anche senza internet.
+
+Per vederla sul computer servono Node 22 e poi `cd web`, `npm ci`, `npm run vedi`. Le prove sono `npm run prova`.
+A ogni modifica su `main` GitHub la prova con i motori di Safari e Chrome e la pubblica da solo (`.github/workflows/web.yml`).
+
 ## Com'è fatto
 
 Rust e API di Windows, senza framework grafici: l'interfaccia è disegnata a mano in `src/ui.rs` e `src/paint.rs`.

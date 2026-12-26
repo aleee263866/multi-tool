@@ -1,0 +1,25 @@
+{
+  "name": "multi-tool-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "prova": "node --test prove/web.test.mjs",
+    "vedi": "node build.mjs && node servi.mjs"
+  },
+  "dependencies": {
+    "@cantoo/pdf-lib": "2.11.1",
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/ita": "1.0.0",
+    "jsqr": "1.4.0",
+    "lucide-static": "1.96.0",
+    "pdfjs-dist": "6.5.438",
+    "qrcode-generator": "2.0.4",
+    "tesseract.js": "7.0.0"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "esbuild": "0.28.2",
+    "playwright": "1.63.0"
+  }
+}

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- La pagina può parlare solo con sé stessa: i file scelti non possono uscire dal telefono -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Multi-Tool</title>
+<meta name="description" content="PDF, foto, testo e codici QR. Tutto sul telefono.">
+<meta name="theme-color" content="#1c1b1e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Multi-Tool">
+<meta name="format-detection" content="telephone=no">
+<link rel="apple-touch-icon" href="icone/rosa.png">
+<link rel="icon" type="image/png" href="icone/app-192.png">
+<link rel="manifest" href="app.webmanifest">
+<script src="avvio.js"></script>
+<link rel="stylesheet" href="stile.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div id="app"></div>
+<div id="avviso" role="status"></div>
+<noscript>Per funzionare, Multi-Tool ha bisogno di JavaScript.</noscript>
+</body>
+</html>

@@ -1,0 +1,9 @@
+Multi-Tool per telefono usa questi componenti:
+
+pdf-lib (@cantoo/pdf-lib)            MIT          https://github.com/cantoo-scribe/pdf-lib
+PDF.js (pdfjs-dist)                  Apache-2.0   https://github.com/mozilla/pdf.js
+Tesseract.js e tesseract.js-core     Apache-2.0   https://github.com/naptha/tesseract.js
+Dati italiano e inglese di Tesseract Apache-2.0   https://github.com/tesseract-ocr/tessdata_best
+qrcode-generator                     MIT          https://github.com/kazuhikoarase/qrcode-generator
+jsQR                                 Apache-2.0   https://github.com/cozmo/jsQR
+Icone Lucide                         ISC          https://lucide.dev
