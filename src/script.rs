@@ -176,8 +176,7 @@ fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<(Script, bool)>, String> {
         job.set(-1.0, if many > 1 { format!("{tag}Scarico il testo {} di {many}...", i + 1) } else { format!("{tag}Scarico il testo...") });
         let [id, spoken, own, auto, title] = &p[..] else { continue };
         let Some((lang, robot)) = choose(spoken, &list(own), &list(auto)) else {
-            // Capita che ci siano, ma che YouTube non li dia a un yt-dlp vecchio
-            why = if err.contains("PO Token") && err.contains("ubtitles") { "YouTube adesso non mi dà i sottotitoli di questo video. Riprova più tardi.".into() } else { NONE.into() };
+            why = missing(&err);
             continue;
         };
         let mut c = job::tool("yt-dlp.exe");
@@ -189,6 +188,20 @@ fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<(Script, bool)>, String> {
         v.push((Script { title: title.clone(), parts }, robot));
     }
     if v.is_empty() { Err(why) } else { Ok(v) }
+}
+
+/// Perché non ci sono sottotitoli. Si dice che il video non li ha solo se YouTube l'ha fatto leggere: quando lo tiene
+/// chiuso yt-dlp non dà errore, li lascia vuoti e il motivo resta tra gli avvisi.
+fn missing(err: &str) -> String {
+    let low = err.to_lowercase();
+    if low.contains("no video formats found") {
+        for sign in ["private video", "not a bot", "confirm your age", "members-only", "join this channel", "unavailable", "not available"] {
+            if low.lines().any(|l| l.contains(sign) && !l.contains("requested format")) { return job::explain(&format!("ERROR: {sign}")); }
+        }
+        return "YouTube non mi ha fatto leggere questo video. Riprova più tardi.".into();
+    }
+    // Capita che ci siano, ma che YouTube non li dia a un yt-dlp vecchio
+    if low.contains("po token") && low.contains("subtitles") { "YouTube adesso non mi dà i sottotitoli di questo video. Riprova più tardi.".into() } else { NONE.into() }
 }
 
 /// "it, en" come elenco.
@@ -251,11 +264,21 @@ mod tests {
         assert!(list("").is_empty());
     }
 
+    #[test]
+    fn perche_mancano() {
+        // Risposta vera di YouTube a un computer che non gli piace
+        let e = "WARNING: [youtube] Sign in to confirm you're not a bot. This helps protect our community.\nWARNING: No video formats found!\nWARNING: Requested format is not available\n";
+        assert!(missing(e).contains("limitando"));
+        assert!(missing("WARNING: [youtube] Private video. Sign in\nWARNING: No video formats found!").contains("privato"));
+        assert!(missing("WARNING: No video formats found!\nWARNING: Requested format is not available").contains("Riprova"));
+        assert_eq!(missing("WARNING: ffmpeg not found."), NONE);
+    }
+
     /// Con YouTube vero: `cargo test -- --ignored --nocapture dal_vero`. Scarica i componenti, e il link si cambia con MT_LINK.
     #[test]
     #[ignore = "serve YouTube"]
     fn dal_vero() {
-        let link = std::env::var("MT_LINK").unwrap_or("https://www.youtube.com/watch?v=jNQXAC9IVRw".into());
+        let link = std::env::var("MT_LINK").unwrap_or("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into());
         let out = Shared::default();
         let said = get(&Job::new(0), link.split(' ').map(String::from).collect(), out.clone()).map(|r| r.0);
         let t = text(&out.lock().unwrap().v, true);
