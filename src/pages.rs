@@ -219,7 +219,7 @@ pub struct Config {
     pub told_tray: bool, pub join_lines: bool, pub private: bool, pub fast_cut: usize,
     /// Strumenti nella barra laterale e nella Home, sempre in ordine di sezione
     pub order: Order,
-    /// Guarda da solo, una volta al giorno, se è uscita una versione nuova
+    /// Guarda da solo, all'avvio del PC e quando si apre la finestra, se è uscita una versione nuova
     pub auto_check: bool,
     pub keys: Vec<(String, Combo)>,
     /// Posizione della finestra: x, y, larghezza, altezza, ingrandita
@@ -2316,7 +2316,7 @@ impl App {
 
         let (q, y) = self.group(b, y, "Aggiornamenti", 2, RH);
         let on = self.cfg.auto_check;
-        if self.toggle(q[0], "Controllo automatico", "Guarda ogni giorno se c'è una versione nuova", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
+        if self.toggle(q[0], "Controllo automatico", "All'avvio del PC e quando apri la finestra", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
         self.updates(q[1]);
 
         let (c, x) = self.btn(id("quit", 0), b.x, y, 38.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));
@@ -2433,7 +2433,7 @@ impl App {
             Failed(t) => (version, t, "Riprova", false, Cmd::CheckUpdate),
             Silent => (version, "GitHub non risponde. Controlla la connessione".into(), "Riprova", false, Cmd::CheckUpdate),
             Latest => (version, "È l'ultima".into(), "Controlla", false, Cmd::CheckUpdate),
-            Unknown => (version, "Quando ne esce una nuova si accende il pallino nella barra".into(), "Controlla", false, Cmd::CheckUpdate),
+            Unknown => (version, "Quando ne esce una nuova ti avviso".into(), "Controlla", false, Cmd::CheckUpdate),
         };
         let mut room = 0.0;
         if !button.is_empty() {

@@ -45,6 +45,9 @@ fn number(v: &str) -> Option<[u32; 3]> {
 /// `v` è più nuova di questa?
 pub fn newer(v: &str) -> bool { matches!((number(v), number(MINE)), (Some(a), Some(b)) if a > b) }
 
+/// È passata almeno un'ora dall'ultimo controllo riuscito? Se l'orologio è tornato indietro, sì.
+pub fn due(checked: u64, now: u64) -> bool { checked > now || now - checked >= 3600 }
+
 fn parse(t: &str) -> Option<Release> {
     let mut l = t.trim_start_matches('\u{feff}').lines().map(str::trim);
     let version = l.next()?.trim_start_matches('v').to_string();
@@ -196,6 +199,12 @@ mod tests {
         assert!(!newer(MINE) && !newer("0.9.9") && !newer(""));
         // Il dieci viene dopo il nove
         assert!(number("1.10.0") > number("1.9.9"));
+    }
+
+    #[test]
+    fn once_an_hour() {
+        assert!(due(0, 1_000_000) && due(1_000_000, 1_003_600) && due(2_000_000, 1_000_000));
+        assert!(!due(1_000_000, 1_000_000) && !due(1_000_000, 1_003_599));
     }
 
     #[test]

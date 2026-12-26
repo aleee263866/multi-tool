@@ -56,6 +56,7 @@ const T_BORN: usize = 9;
 const T_PICK: usize = 2;
 const T_TRIM: usize = 3;
 const T_SWEEP: usize = 4;
+const T_BOOT: usize = 5;
 
 /// Cosa fare dell'area scelta sullo schermo.
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +74,10 @@ thread_local! {
     static AWAY: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static PROGRESS: RefCell<Option<ITaskbarList3>> = const { RefCell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
+    /// Tentativi rimasti per il controllo dopo l'avvio del PC: internet può metterci un po' ad arrivare
+    static BOOT: Cell<u8> = const { Cell::new(0) };
+    /// La versione nuova di cui si è già avvisato: basta una volta per accensione
+    static TOLD: RefCell<String> = const { RefCell::new(String::new()) };
     /// Il posto di istanza unica: durante un aggiornamento passa alla versione nuova
     static ONLY: Cell<HANDLE> = const { Cell::new(HANDLE(std::ptr::null_mut())) };
     /// Il mouse si è mosso: serve un fotogramma, ma uno solo per tutti i movimenti in coda
@@ -175,6 +180,8 @@ fn main() {
 
         setup::keep_entry();
         if fresh { SetTimer(Some(hwnd), T_BORN, 700, None); }
+        // Partita insieme a Windows
+        else if quiet { BOOT.with(|b| b.set(3)); SetTimer(Some(hwnd), T_BOOT, 60_000, None); }
         if update::TRIAL && std::env::var_os("MT_AGGIORNA").is_some() && !fresh { exec(hwnd, Cmd::Update); }
         run(hwnd);
         std::process::exit(0);
@@ -191,23 +198,45 @@ unsafe fn alone() -> bool {
 
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
-/// Una volta al giorno, e solo quando apri la finestra, guarda se è uscita una versione nuova. Si spegne da Impostazioni.
-fn daily_check() {
-    let due = with(|a| { let t = now(); a.cfg.auto_check && (a.cfg.checked > t || t - a.cfg.checked >= 86_400) });
-    if due == Some(true) { ask_news(); }
+/// Quando apri la finestra guarda se è uscita una versione nuova, al massimo una volta all'ora. Si spegne da Impostazioni.
+fn check_on_show(h: HWND) {
+    match with(|a| a.cfg.auto_check.then(|| update::due(a.cfg.checked, now()))).flatten() {
+        Some(true) => ask_news(),
+        // Vista poco fa, prima che l'app si riaprisse
+        Some(false) => tell_news(h),
+        None => {}
+    }
+}
+
+/// Un minuto dopo l'avvio del PC, anche con la finestra chiusa. Se intanto si è già controllato non serve più.
+fn check_on_boot() {
+    let go = with(|a| a.cfg.auto_check && a.news.lock().unwrap().ok != Some(true)) == Some(true);
+    BOOT.with(|b| b.set(if go { b.get().saturating_sub(1) } else { 0 }));
+    if go { ask_news(); }
+}
+
+/// Avvisa che è uscita una versione nuova, se non l'ha già fatto e se non la stai già guardando.
+fn tell_news(h: HWND) {
+    let Some(Some((v, page))) = with(|a| a.news.lock().unwrap().next.as_ref().map(|r| (r.version.clone(), a.page))) else { return };
+    if TOLD.with(|t| t.replace(v.clone())) == v { return; }
+    let seen = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+    if float::is_open() || (seen && page == SETTINGS) { return; }
+    overlay::toast(&format!("È uscita la {v}: {}premi le due frecce in basso a sinistra", if seen { "" } else { "apri Multi-Tool e " }), None);
 }
 fn ask_news() { if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
 
 /// Il controllo ha risposto: si segna quando e cosa.
-fn news_came() {
-    with(|a| {
+fn news_came(h: HWND) {
+    let ok = with(|a| {
         let n = a.news.lock().unwrap().clone();
-        if n.asking || n.ok != Some(true) { return; }
+        if n.asking || n.ok != Some(true) { return n.asking; }
         let found = n.next.map(|r| r.version).unwrap_or_default();
         a.cfg.checked = now();
         a.cfg.found = found;
         a.cfg.save();
+        true
     });
+    if ok == Some(true) { tell_news(h); } else if BOOT.with(|b| b.get()) > 0 { unsafe { SetTimer(Some(h), T_BOOT, 300_000, None); } }
 }
 
 /// La versione nuova è pronta: appena non c'è niente in corso prende il posto di questa.
@@ -406,7 +435,7 @@ fn show(h: HWND) {
     let page = with(|a| { if long && a.ask.is_none() && !a.jobs[a.page].running() && a.srv.is_none() { a.page = HOME; } a.page }).unwrap_or(HOME);
     go(h, page);
     offer_link(h);
-    daily_check();
+    check_on_show(h);
 }
 
 /// Se hai appena copiato un link di YouTube, te lo propone (una volta sola per link).
@@ -1282,6 +1311,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let before = std::time::SystemTime::now() - with(|a| a.born.elapsed()).unwrap_or_default() - std::time::Duration::from_secs(5);
                 std::thread::spawn(move || { let z = places::sweep(&dirs, before); let _ = PostMessageW(Some(HWND(job::MAIN.load(Ordering::Relaxed) as *mut _)), WM_SWEPT, WPARAM(z as usize), LPARAM(0)); });
             }
+            T_BOOT => { let _ = KillTimer(Some(h), T_BOOT); check_on_boot(); }
             T_PICK => {
                 let _ = KillTimer(Some(h), T_PICK);
                 let _ = PostMessageW(Some(h), WM_PICK, WPARAM(0), LPARAM(0));
@@ -1304,7 +1334,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         job::WM_JOB => {
             if lp.0 as usize == PHONE { phone_news(h); }
             if lp.0 as usize == UPDATE {
-                if wp.0 == 0 { news_came(); }
+                if wp.0 == 0 { news_came(h); }
                 // Scaricata e controllata
                 else { with(|a| { let s = a.jobs[UPDATE].state(); if !s.error { if let Some(f) = s.files.first() { a.ready = Some(f.clone()); a.jobs[UPDATE].clear(); } } }); }
             }
