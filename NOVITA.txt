@@ -1,4 +1,3 @@
-Ora si installa: un pulsante solo, senza permessi, e lo trovi nel menu Start.
-Se lo usavi già, premi Installa nella Home: impostazioni, sezioni e componenti restano.
-Si toglie da App installate di Windows, componenti scaricati compresi.
-Chi preferisce il file da solo può continuare a usarlo così.
+Animazioni più morbide ovunque: pagine, schede, tema, elenchi, menu e avvisi.
+Quando la disinstalli scegli tu: tenere impostazioni e componenti, o eliminare tutto.
+Impostazioni, File sul PC: vedi dove sta ogni file dell'app, quanto pesa, e togli quello che non ti serve.

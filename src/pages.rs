@@ -12,11 +12,13 @@ use crate::media::{self, Kind};
 use crate::peek;
 use crate::phone;
 use crate::pin;
+use crate::places::{self, Group};
 use crate::qr;
 use crate::ui::*;
 use crate::update;
 use crate::play;
 use crate::win;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -73,7 +75,7 @@ pub enum Cmd {
     AddFiles, PickYtFolder, PasteUrl, Youtube(String), Convert, Compress(String), Pdf(String), Reveal(PathBuf), CopyFiles(Vec<PathBuf>), OpenFolder(PathBuf),
     PickColor, Copy(String), Ocr, OcrFile, Pin(isize, bool), QrCopy(String), QrSave(String), QrRead, OpenUrl(String),
     PickLockFile, PickLockFolder, CloseHolder(lock::Holder), LockAgain,
-    PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), RemoveComponents, Quit, GoTo(usize), SaveConfig,
+    PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), Place(PathBuf), DropPlaces(Vec<PathBuf>), Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews, Install, NoInstall,
 }
@@ -308,10 +310,18 @@ pub struct App {
     pub drag: Option<Load>,
     /// Cosa dire mentre lo si trascina. Resta anche dopo, finché sfuma
     pub invite: Invite,
-    /// Da quando si vede la schermata attuale, per farla entrare morbida
-    pub shown: (usize, Instant),
-    /// Lo stesso per una parte della pagina: titolo e schede restano fermi, entra solo quello che c'è sotto
-    pub part: (u64, Instant),
+    /// Cosa si vede, e da quando: la schermata intera, e la sola parte sotto a titolo e schede
+    pub scene: Scene,
+    pub shown: Instant,
+    pub part: Instant,
+    /// Da dove arriva quello che entra: di lato e in altezza
+    pub slide: (f32, f32),
+    /// L'avviso nella Home che si sta aprendo o chiudendo: 1 il link copiato, 2 l'installazione
+    pub notice: u8,
+    /// Strumenti e sezioni com'erano nell'ultimo fotogramma
+    pub order_was: Order,
+    /// Sta sfumando tutta la finestra, barra compresa: è cambiato il tema
+    pub whole: bool,
     pub undo: Option<(usize, Vec<PathBuf>)>,
     pub peek: peek::Shared,
     pub typed: (String, Instant),
@@ -360,7 +370,8 @@ pub struct App {
     pub send_to: bool,
     /// Gira da un file qualsiasi, e su questo PC non è installato
     pub loose: bool,
-    pub parts_size: u64,
+    /// Tutto quello che il programma tiene sul PC, per le Impostazioni
+    pub places: Vec<places::Place>,
     pub born: Instant,
     pub icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     /// Ingrandimento scelto in Windows: 1 al 100%. Quello del disegno (`ui.s`) cresce anche con la finestra
@@ -383,7 +394,23 @@ pub struct App {
     pub news_at: R,
     /// Nome del pulsante sotto il mouse, con il posto e da quando
     pub tip: Option<(String, R, Instant)>,
+    /// L'ultimo che si è visto: resta mentre svanisce
+    pub tip_was: (String, R),
 }
+
+/// Quello che si vede, ridotto all'osso: quando cambia, il vecchio sfuma nel nuovo.
+#[derive(Clone, PartialEq)]
+pub struct Scene {
+    page: usize,
+    /// Scheda delle Impostazioni, passo della pulizia, disco analizzato, cartella aperta
+    tab: (usize, usize, bool, u32),
+    /// Tutto il resto che può comparire o sparire dentro una pagina
+    rest: u64,
+    /// Tema e colore
+    look: (bool, Color),
+}
+
+impl Scene { pub fn none() -> Scene { Scene { page: usize::MAX, tab: Default::default(), rest: 0, look: (false, 0) } } }
 
 pub fn rename_edit() -> u32 { id("sezione", 0) }
 
@@ -607,7 +634,7 @@ impl App {
         };
         self.ui.path_text(r(c.x, 57.0, c.w, 22.0), &what, 14.0, th.muted);
         let v = Self::choices(&l);
-        let start = self.shown.1;
+        let start = self.shown;
         for (n, (t, sub, icon, page, mode)) in v.iter().enumerate() {
             let a = tile_at(c, n);
             // Entrano uno dopo l'altro, in fretta
@@ -646,7 +673,75 @@ impl App {
         }
     }
 
+    fn scene(&self) -> Scene {
+        let page = if self.ask.is_some() { 999 } else { self.page };
+        let mut h = DefaultHasher::new();
+        // Com'è messo il lavoro della pagina, non a che punto è
+        let job = |h: &mut DefaultHasher, n: usize| { let s = self.jobs[n].state(); (s.running, s.error, !s.running).hash(h); if !s.running { s.text.hash(h); } };
+        if page < self.jobs.len() { job(&mut h, page); }
+        match page {
+            HOME => (self.tidy, self.before_reset.is_some(), self.tidy && self.cfg.untouched()).hash(&mut h),
+            YOUTUBE => { (self.yt_cut, self.cfg.yt_audio).hash(&mut h); let p = self.peek.lock().unwrap(); (p.done, &p.url).hash(&mut h); }
+            CONVERT | COMPRESS | PDF => {
+                let f = &self.files[self.slot()];
+                (self.pdf_mode, self.pw_mode, self.pw_show, self.mb == 4, f.v.is_empty(), &f.note, self.common_kind(page).map(|k| k as usize), self.undo.is_some()).hash(&mut h);
+            }
+            COLOR => self.cfg.colors.is_empty().hash(&mut h),
+            OCR => self.ocr_ready.hash(&mut h),
+            QR => (self.qr_mode, &self.qr_read).hash(&mut h),
+            LOCK => (&self.lock_target, self.holders.lock().unwrap().as_ref().map(|v| v.is_empty())).hash(&mut h),
+            DISK => (self.disk_view, self.sure, self.quick.lock().unwrap().is_some(), self.drives.len()).hash(&mut h),
+            CUT => { let d = self.cut.lock().unwrap(); (&d.file, d.video, self.cfg.fast_cut).hash(&mut h); }
+            PHONE => {
+                let s = self.srv.as_ref().filter(|s| !s.stopped());
+                (s.is_some(), s.is_some_and(|s| s.connected()), self.net, self.nets.len()).hash(&mut h);
+                let n = s.map_or((self.outbox.len(), self.arrived.len(), false), |s| { let s = s.st(); (s.files.len(), s.inbox.len(), s.moving.is_some()) });
+                (n.0 > 0, n.1 > 0, n.2).hash(&mut h);
+            }
+            SETTINGS => {
+                (self.recording, &self.key_note, self.before_reset.is_some(), self.cfg.untouched(), self.loose).hash(&mut h);
+                for p in &self.places { (&p.name, p.there()).hash(&mut h); }
+                let n = self.news_now();
+                (std::mem::discriminant(&n), if let float::News::Out(v, ..) = &n { v.clone() } else { String::new() }).hash(&mut h);
+            }
+            _ => {}
+        }
+        let deep = page == DISK && self.scan.lock().unwrap().is_some();
+        let tab = if page == SETTINGS { (self.set_tab, 0, false, 0) } else if page == DISK { (0, self.disk_sub, deep, if deep && self.disk_view == 1 { self.disk_at } else { 0 }) } else { Default::default() };
+        Scene { page, tab, rest: h.finish(), look: (self.ui.th.dark, self.ui.th.acc) }
+    }
+
+    /// Si passa da una scena all'altra. Quella di prima è già stata messa da parte e svanisce; la nuova arriva
+    /// dalla parte giusta: dal basso se nella barra sta più giù, da destra se si va avanti.
+    fn turn(&mut self, to: &Scene) {
+        let was = std::mem::replace(&mut self.scene, to.clone());
+        let now = Instant::now();
+        let place = |p: usize| match p { HOME => -1, SETTINGS => 100, 999 => 200, usize::MAX => -2, p => self.cfg.order.0.iter().position(|t| t.page == p).map_or(50, |i| i as i32) };
+        let ms = if was.page != to.page {
+            self.slide = (0.0, if place(to.page) < place(was.page) { -12.0 } else { 12.0 });
+            (self.shown, self.part) = (now, now);
+            170.0
+        } else if was.tab != to.tab {
+            let up = if (was.tab.0, was.tab.2, was.tab.1) != (to.tab.0, to.tab.2, to.tab.1) { (to.tab.0, to.tab.2, to.tab.1) < (was.tab.0, was.tab.2, was.tab.1) }
+                else { self.scan.lock().unwrap().as_ref().is_some_and(|s| s.inside(was.tab.3, to.tab.3)) };
+            self.slide = (if up { -20.0 } else { 20.0 }, 0.0);
+            self.part = now;
+            170.0
+        } else if was.look != to.look { 260.0 } else { 150.0 };
+        self.ui.melt(ms);
+    }
+
     pub fn frame(&mut self, w: i32, h: i32, input: Input) {
+        // Se è già cambiato qualcosa, o sta per farlo un clic, quello che si vede adesso va messo da parte
+        let scene = self.scene();
+        let moved = scene != self.scene;
+        let click = input.release || input.key == Key::Activate;
+        let look = scene.look != self.scene.look || (self.ui.melting() && self.whole);
+        // Per il tema ci ha già pensato chi l'ha cambiato: adesso le caselle hanno già i colori nuovi
+        if (moved || click) && !look { self.ui.snap(); }
+        self.whole = look;
+        if look { self.ui.together(); }
+        if moved { self.turn(&scene); }
         let s = self.dpi * zoom(w as f32 / self.dpi, h as f32 / self.dpi);
         if (s - self.ui.s).abs() > 0.001 || self.icon.is_invalid() {
             self.ui.set_scale(s);
@@ -657,23 +752,19 @@ impl App {
         self.spots.clear();
         let tip = self.tip.take();
         let (fw, fh) = (w as f32 / self.ui.s, h as f32 / self.ui.s);
+        if self.order_was != self.cfg.order { self.order_was = self.cfg.order.clone(); self.landed = self.ui.now; }
         self.sidebar(fh, tip);
         let cw = (fw - SIDE - 64.0).min(1240.0);
         let c = r(SIDE + (fw - SIDE - cw) / 2.0, 0.0, cw, fh);
         let th = self.ui.th;
         let sheet = self.ask.is_some();
-        // Schermata nuova: entra salendo di pochi pixel, in meno di due decimi. Non parte da zero: sarebbe un lampo vuoto
-        let scan = self.page == DISK && self.scan.lock().unwrap().is_some();
-        let key = if sheet { 999 } else { self.page };
-        let part = (self.set_tab as u64) << 8 | (self.disk_sub as u64) << 16 | (scan as u64) << 40;
-        if key != self.shown.0 { self.shown = (key, self.ui.now); self.part = (part, self.shown.1); }
-        if part != self.part.0 { self.part = (part, self.ui.now); }
-        let t = self.ui.since(self.shown.1, 0.0, 190.0);
-        let u = self.ui.since(self.part.1, 0.0, 190.0);
+        let t = self.ui.since(self.shown, 0.0, 220.0);
+        let u = self.ui.since(self.part, 0.0, 220.0);
         let k = self.ui.anim(id("invito", 0), self.drag.is_some() as u32 as f32, 170.0);
         let cover = k > 0.01;
-        self.ui.hold = t < 1.0 || u < 1.0 || cover;
-        self.ui.dy = (1.0 - t) * 10.0;
+        self.ui.hold = if t < 1.0 || u < 1.0 || cover || self.whole { Hold::All } else if click || self.ui.melting() { Hold::New } else { Hold::No };
+        // Schermata nuova: scorre al suo posto di pochi pixel, mentre quella di prima svanisce
+        self.ui.dy = (1.0 - t) * self.slide.1;
         if sheet { self.sheet(c); } else {
             let tool = &tools()[self.page];
             self.ui.text(r(c.x, 24.0, c.w, 34.0), tool.title, 23.0, 600, th.text, Align::Left);
@@ -683,11 +774,11 @@ impl App {
             // Le schede stanno accanto al titolo, e con lui restano ferme
             let set = r(c.x, 84.0, c.w.min(900.0), fh - 84.0 - 16.0);
             if self.page == SETTINGS {
-                const TABS: [&str; 3] = ["Generali", "Scorciatoie", "Strumenti"];
+                const TABS: [&str; 4] = ["Generali", "Scorciatoie", "Strumenti", "File sul PC"];
                 let w = self.ui.choice_width(&TABS);
                 if self.ui.choice("set", set.right() - w, 24.0, &TABS, &mut self.set_tab) { self.cmds.push(Cmd::GoTo(SETTINGS)); }
             }
-            self.ui.dy = (1.0 - t.min(u)) * 10.0;
+            self.ui.dx = (1.0 - u) * self.slide.0;
             match self.page {
                 HOME => self.home(body),
                 YOUTUBE => self.youtube(body),
@@ -704,10 +795,12 @@ impl App {
                 PHONE => self.phone(body),
                 _ => self.settings(set),
             }
-            if u < t { self.ui.dy = 0.0; self.ui.veil(r(SIDE, 80.0, fw - SIDE, fh - 80.0), th.bg, 0.55 * (1.0 - u)); }
         }
-        self.ui.dy = 0.0;
-        self.ui.veil(r(SIDE, 0.0, fw - SIDE, fh), th.bg, 0.55 * (1.0 - t));
+        (self.ui.dx, self.ui.dy) = (0.0, 0.0);
+        // Il clic ha cambiato la scena a metà disegno: per questo fotogramma resta quella di prima, poi sfuma
+        let after = self.scene();
+        if after != scene { self.turn(&after); }
+        self.ui.dissolve(if self.whole { r(0.0, 0.0, fw, fh) } else { r(SIDE, 0.0, fw - SIDE, fh) });
         if cover {
             self.invitation(r(SIDE, 0.0, fw - SIDE, fh), k);
         }
@@ -717,12 +810,15 @@ impl App {
 
     fn home(&mut self, b: R) {
         let th = self.ui.th;
-        let start = self.shown.1;
+        let start = self.shown;
         let shown: Vec<Slot> = self.cfg.order.0.iter().filter(|t| t.on || self.tidy).copied().collect();
         let rows = shown.len().div_ceil(4).max(1) as f32;
         // Un avviso alla volta: il link appena copiato viene prima
         let offer = self.loose && !self.cfg.stay_portable && self.clip_link.is_none() && !self.tidy;
-        let link = if self.clip_link.is_some() || offer { 68.0 } else { 0.0 };
+        let what = if self.clip_link.is_some() { 1 } else { offer as u8 * 2 };
+        if what > 0 { self.notice = what; }
+        let open = self.ui.anim(id("avviso", 0), (what > 0) as u32 as f32, 190.0);
+        let link = 68.0 * open;
         let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
@@ -734,14 +830,17 @@ impl App {
         if self.ui.primary(id("home", 0), r(cx - 146.0, m + 12.0, 146.0, 40.0), "Scegli file", Some(ic::FOLDER_OPEN), true) { self.cmds.push(Cmd::PickAny); }
         if self.ui.button(id("home", 1), r(cx + 10.0, m + 12.0, 136.0, 40.0), "Incolla", Some(ic::CLIPBOARD_PASTE)) { self.cmds.push(Cmd::PasteAny); }
         let mut y = z.bottom() + 12.0;
-        if self.clip_link.is_some() {
+        // Chiudendosi si vede ancora, ma non si preme più
+        let mouse = self.ui.mouse();
+        if what == 0 { self.ui.move_mouse((-1.0, -1.0)); }
+        if self.notice == 1 && open > 0.01 {
             let a = r(b.x, y, b.w, 56.0);
             self.ui.round(a, 10.0, Some(th.acc_soft), None);
             self.ui.icon(ic::LINK, a.x + 18.0, a.y + 18.0, 20.0, th.acc_text);
             self.ui.text(r(a.x + 52.0, a.y, a.w - 230.0, a.h), "Hai copiato un link di YouTube", 14.0, 400, th.text, Align::Left);
             if self.ui.primary(id("home", 2), r(a.right() - 130.0, a.y + 9.0, 92.0, 38.0), "Scarica", None, true) { if let Some(u) = self.clip_link.take() { self.ask = Some(Load::Link(u)); self.cmds.push(Cmd::Do(YOUTUBE, 0)); } }
             if self.ui.icon_button(id("home", 3), r(a.right() - 34.0, a.y + 13.0, 30.0, 30.0), ic::X, true) { self.clip_link = None; }
-        } else if offer {
+        } else if self.notice == 2 && open > 0.01 {
             let a = r(b.x, y, b.w, 56.0);
             self.ui.round(a, 10.0, Some(th.acc_soft), None);
             self.ui.icon(ic::DOWNLOAD, a.x + 18.0, a.y + 18.0, 20.0, th.acc_text);
@@ -749,6 +848,8 @@ impl App {
             if self.ui.primary(id("home", 4), r(a.right() - 130.0, a.y + 9.0, 92.0, 38.0), "Installa", None, true) { self.cmds.push(Cmd::Install); }
             if self.ui.icon_button(id("home", 5), r(a.right() - 34.0, a.y + 13.0, 30.0, 30.0), ic::X, true) { self.cmds.push(Cmd::NoInstall); }
         }
+        self.ui.move_mouse(mouse);
+        self.ui.veil(r(b.x - 3.0, y, b.w + 6.0, 56.0), th.bg, (1.0 - open) * 1.6);
         y += link;
         self.head(b.x, y + 4.0, "Strumenti");
         let hidden = self.cfg.order.0.iter().filter(|t| !t.on).count();
@@ -783,7 +884,8 @@ impl App {
                 let click = self.ui.tile(id("home-t", n), a, all[n].icon, all[n].name, "", e, top);
                 if self.tidy {
                     let on = shown[k].on;
-                    if !on { self.ui.veil(a, th.bg, 0.6); }
+                    let off = self.ui.anim(id("spento", n), !on as u32 as f32, 160.0);
+                    self.ui.veil(r(a.x, a.y - 2.0, a.w, a.h + 2.0), th.bg, 0.6 * off);
                     self.ui.icon(if on { ic::EYE } else { ic::EYE_OFF }, a.right() - 24.0, a.y + 8.0, 16.0, if on { th.muted } else { th.text });
                 }
                 if click && held.is_none() { if self.tidy { flip = Some(n); } else { self.cmds.push(Cmd::GoTo(n)); } }
@@ -1012,6 +1114,8 @@ impl App {
             }
         }
         // I pulsanti in fondo, incolonnati con le icone sopra
+        // Chi torna visibile sfuma dentro
+        for t in self.cfg.order.0.iter().filter(|t| tiles.iter().all(|x| x.0 != t.page)) { self.ui.set_anim(id("c'è", t.page), 0.0); }
         let foot = |n: usize| r(10.0 + n as f32 * 46.0, h - FOOT, 42.0, 32.0);
         let sheet = self.ask.is_some();
         let free = held.is_none();
@@ -1070,9 +1174,11 @@ impl App {
                 let on = self.page == n && !sheet;
                 if up && lifted.is_none() { self.ui.round(a, 8.0, Some(if on { th.acc_soft } else { th.hover }), Some((th.acc_text, 1.0))); }
                 let v = self.ui.anim(i ^ 0x44, on as u32 as f32, 150.0);
-                self.ui.icon(all[n].icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.muted, th.acc_text, v));
-                self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), all[n].name, 14.0, 400, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), Align::Left);
-                if self.jobs[n].running() || (n == PHONE && self.srv.is_some()) { self.ui.round(r(a.right() - 18.0, a.y + a.h / 2.0 - 4.0, 8.0, 8.0), 4.0, Some(th.acc_text), None); }
+                let here = self.ui.anim(id("c'è", n), 1.0, 220.0);
+                self.ui.icon(all[n].icon, a.x + 12.0, a.y + (a.h - 18.0) / 2.0, 18.0, mix(th.side, mix(th.muted, th.acc_text, v), here));
+                self.ui.text(r(a.x + 42.0, a.y, a.w - 64.0, a.h), all[n].name, 14.0, 400, mix(th.side, mix(mix(th.text, th.muted, 0.3), th.text, v.max(hv)), here), Align::Left);
+                let on = self.jobs[n].running() || (n == PHONE && self.srv.is_some());
+                self.dot(i, a.right() - 14.0, a.y + a.h / 2.0, on);
                 self.ui.outline(i, a, 8.0);
             }
         }
@@ -1110,7 +1216,8 @@ impl App {
             let c = mix(mix(th.muted, th.text, *hv), th.acc_text, v);
             let (x, y) = (a.x + 12.0, a.y + 7.0);
             if k == 2 && turning { let t = self.ui.clock(self.born); self.ui.icon_turned(icons[k], x, y, 18.0, th.acc_text, t * 0.9); } else { self.ui.icon(icons[k], x, y, 18.0, c); }
-            if (k == 0 && self.jobs[SETTINGS].running()) || (k == 2 && out.is_some()) { self.ui.round(r(a.x + 28.0, a.y + 4.0, 8.0, 8.0), 4.0, Some(th.acc_text), None); }
+            let on = (k == 0 && self.jobs[SETTINGS].running()) || (k == 2 && out.is_some());
+            self.dot(i, a.x + 32.0, a.y + 8.0, on);
             self.ui.outline(i, a, 8.0);
             if (*over || (self.ui.show_focus && self.ui.focus == i)) && !float::is_open() && self.marked.is_none() {
                 // Passando da un pulsante all'altro il nome cambia subito, senza aspettare di nuovo
@@ -1122,6 +1229,13 @@ impl App {
         if keys[0].1 { self.cmds.push(Cmd::GoTo(SETTINGS)); }
         if keys[1].1 { self.cfg.theme = if th.dark { 1 } else { 2 }; self.cmds.push(Cmd::Theme); }
         if keys[2].1 { self.cmds.push(Cmd::ShowNews); }
+    }
+
+    /// Il pallino di "qui c'è qualcosa": cresce quando serve e si richiude.
+    fn dot(&mut self, i: u32, x: f32, y: f32, on: bool) {
+        let q = 4.0 * self.ui.anim(i ^ 0x8800_0000, on as u32 as f32, 200.0);
+        let c = self.ui.th.acc_text;
+        if q > 0.3 { self.ui.round(r(x - q, y - q, 2.0 * q, 2.0 * q), q, Some(c), None); }
     }
 
     /// La casella col nome di una sezione. Invio o un clic altrove lo tengono, Esc no.
@@ -1137,10 +1251,12 @@ impl App {
 
     /// Il nome di un pulsante con la sola icona, sopra di lui.
     fn show_tip(&mut self) {
-        let Some((t, a, from)) = self.tip.clone() else { return };
+        let ready = self.tip.as_ref().is_some_and(|t| (self.ui.now - t.2).as_millis() >= 260);
+        if ready { self.tip_was = self.tip.as_ref().map(|t| (t.0.clone(), t.1)).unwrap_or_default(); } else if self.tip.is_some() { self.ui.busy = true; }
+        let k = self.ui.anim(id("nome", 0), ready as u32 as f32, 110.0);
+        if k < 0.02 { return; }
+        let (t, a) = self.tip_was.clone();
         let th = self.ui.th;
-        let k = self.ui.since(from, 260.0, 120.0);
-        if k <= 0.0 { return; }
         let w = self.ui.width(&t, 13.0, 400).ceil() + 22.0;
         let q = r((a.x + a.w / 2.0 - w / 2.0).max(10.0), a.y - 34.0 + (1.0 - k) * 4.0, w, 28.0);
         self.ui.fade(k);
@@ -1190,14 +1306,14 @@ impl App {
         }
         let bw = self.ui.width(label, 14.0, 600).ceil() + 64.0;
         let go = !label.is_empty() && self.ui.primary(id("go", self.page), r(a.x, a.y, bw, 42.0), label, Some(icon), enabled);
-        // L'esito sfuma dentro quando arriva
-        let e = self.ui.anim(id("esito", self.page), !st.text.is_empty() as u32 as f32, 240.0);
+        // La spunta si disegna quando arriva l'esito
+        let e = self.ui.appear(id("esito", self.page), !st.text.is_empty(), 420.0);
         if st.text.is_empty() { return go; }
         let c = r(a.x, a.y + 54.0, a.w, 90.0);
         let (ic_, col) = if st.error { (ic::TRIANGLE_ALERT, th.err) } else if st.text == job::CANCELLED { (ic::X, th.muted) } else { (ic::CHECK, th.ok) };
         if let Some(f) = st.files.first().cloned() {
             self.ui.card(c);
-            self.ui.icon(ic_, c.x + 14.0, c.y + 13.0, 18.0, col);
+            self.ui.icon_drawn(ic_, c.x + 14.0, c.y + 13.0, 18.0, col, e);
             self.ui.text(r(c.x + 42.0, c.y + 8.0, c.w - 54.0, 28.0), &st.text, 14.0, 400, th.text, Align::Left);
             // Dove è finito, senza doverlo cercare
             let tx = c.x + 42.0 + self.ui.width(&st.text, 14.0, 400).ceil() + 14.0;
@@ -1217,10 +1333,9 @@ impl App {
             }
             if let Some(c) = act { self.cmds.push(c); }
         } else {
-            self.ui.icon(ic_, c.x, c.y + 4.0, 18.0, col);
+            self.ui.icon_drawn(ic_, c.x, c.y + 4.0, 18.0, col, e);
             self.ui.para(r(c.x + 27.0, c.y + 3.0, c.w - 27.0, 80.0), &st.text, 14.0, th.text);
         }
-        self.ui.veil(c.inset(-2.0, -2.0), th.bg, 1.0 - e);
         go
     }
 
@@ -1244,11 +1359,9 @@ impl App {
             self.ui.round(a, 6.0, Some(th.card), Some((th.line, 1.0)));
             if same && p.done {
                 if let Some(i) = &p.pic { self.ui.image(a, i.w, i.h, &i.px); }
-                let e = self.ui.anim(id("peek", links[0].len()), 1.0, 200.0);
                 let (t, sub) = if p.title.is_empty() { ("Non riesco a leggere il titolo", "Il video potrebbe essere privato, ma puoi provare a scaricarlo") } else { (p.title.as_str(), p.author.as_str()) };
                 self.ui.text(r(a.right() + 16.0, y + 8.0, b.right() - a.right() - 16.0, 24.0), t, 15.0, 600, th.text, Align::Left);
                 self.ui.text(r(a.right() + 16.0, y + 33.0, b.right() - a.right() - 16.0, 22.0), sub, 13.0, 400, th.muted, Align::Left);
-                self.ui.veil(r(b.x, y, b.w, 64.0), th.bg, 1.0 - e);
             } else { self.ui.text(r(a.right() + 16.0, y, 300.0, 64.0), "Guardo che video è...", 14.0, 400, th.muted, Align::Left); }
         } else {
             let t = if links.len() > 1 { format!("{} link: li scarico uno dopo l'altro.", links.len()) } else if !job::has_youtube() { "La prima volta scarico anche i programmi che servono, circa 160 MB. Poi restano sul PC e parte subito.".to_string() } else { "Va bene anche il link di una playlist, o di molti altri siti di video.".to_string() };
@@ -1324,7 +1437,8 @@ impl App {
         let list = r(a.x + 6.0, a.y + 52.0, a.w - 12.0, a.h - 58.0);
         let v = &self.files[page].v;
         let (mut remove, mut swap) = (None, None);
-        self.ui.list("files", list, n, 38.0, |ui, i, q| {
+        let keys: Vec<u32> = v.iter().map(|p| id(&p.to_string_lossy(), page)).collect();
+        self.ui.rows("files", list, &keys, 38.0, th.card, |ui, i, q| {
             let p = &v[i];
             let k = match media::kind(p) { Some(Kind::Image) => ic::IMAGE, Some(Kind::Video) => ic::FILM, Some(Kind::Audio) => ic::MUSIC, None => ic::FILE };
             ui.icon(k, q.x + 10.0, q.y + 10.0, 18.0, ui.th.muted);
@@ -1341,8 +1455,6 @@ impl App {
                     if ui.icon_button(id("up", i), r(x, q.y + 4.0, 30.0, 30.0), ic::ARROW_UP, i > 0) { swap = Some((i, i - 1)); }
                 }
             }
-            let e = ui.appear(id(&p.to_string_lossy(), page + 1), true, 200.0);
-            ui.veil(q, ui.th.card, 1.0 - e);
         });
         if let Some(i) = remove { self.files[page].v.remove(i); self.files[page].note.clear(); }
         if let Some((i, j)) = swap { self.files[page].v.swap(i, j); }
@@ -1467,19 +1579,23 @@ impl App {
             let i = id("shade", n);
             let (over, _, click) = self.ui.hit(i, q);
             let f = self.ui.show_focus && self.ui.focus == i;
-            self.ui.round(q, 7.0, Some(col), Some(if over || f { (th.text, 2.0) } else { (th.line, 1.0) }));
+            self.ui.round(q, 7.0, Some(col), Some((th.line, 1.0)));
+            self.ui.halo(i, q, 7.0, th.text, over || f);
             if click { shade = Some(col); }
         }
         if let Some(c) = shade { self.cmds.push(Cmd::Copy(format!("#{c:06X}"))); }
         if !self.cfg.colors.is_empty() { self.head(b.x, b.y + 326.0, "Ultimi colori"); }
         let mut front = None;
         for (n, &c) in self.cfg.colors.iter().enumerate() {
-            let q = r(b.x + n as f32 * 46.0, b.y + 352.0, 38.0, 38.0);
-            if q.right() > b.right() { break; }
-            let i = id("sw", n);
+            // Quello appena preso va in testa e gli altri gli fanno posto
+            let x = self.ui.anim(id("sw-x", c as usize), n as f32 * 46.0, 170.0);
+            let q = r(b.x + x, b.y + 352.0, 38.0, 38.0);
+            if (n + 1) as f32 * 46.0 - 8.0 > b.w { break; }
+            let i = id("sw", c as usize);
             let (over, _, click) = self.ui.hit(i, q);
             let f = self.ui.show_focus && self.ui.focus == i;
-            self.ui.round(q, 8.0, Some(c), Some(if over || f { (th.text, 2.0) } else { (th.line, 1.0) }));
+            self.ui.round(q, 8.0, Some(c), Some((th.line, 1.0)));
+            self.ui.halo(i, q, 8.0, th.text, over || f);
             if click { front = Some(n); }
         }
         if let Some(n) = front {
@@ -1525,11 +1641,12 @@ impl App {
         }
         let wins = &self.wins;
         let mut set = None;
-        self.ui.list("wins", a.inset(6.0, 6.0), wins.len(), 44.0, |ui, i, q| {
+        let keys: Vec<u32> = wins.iter().map(|w| id("finestra", w.hwnd as usize)).collect();
+        self.ui.rows("wins", a.inset(6.0, 6.0), &keys, 44.0, th.card, |ui, i, q| {
             let w = &wins[i];
             if w.icon != 0 { ui.app_icon(q.x + 12.0, q.y + 12.0, 20.0, windows::Win32::UI::WindowsAndMessaging::HICON(w.icon as *mut _)); }
             ui.text(r(q.x + 44.0, q.y, q.w - 120.0, q.h), &w.title, 14.0, 400, ui.th.text, Align::Left);
-            if ui.switch(id("pin", i), q.right() - 56.0, q.y + 10.0, w.top) { set = Some((w.hwnd, !w.top)); }
+            if ui.switch(id("pin", w.hwnd as usize), q.right() - 56.0, q.y + 10.0, w.top) { set = Some((w.hwnd, !w.top)); }
         });
         if let Some((h, t)) = set { self.cmds.push(Cmd::Pin(h, t)); }
     }
@@ -1609,7 +1726,8 @@ impl App {
         let a = r(b.x, b.y + 162.0, b.w, (h.len() as f32 * 52.0 + 12.0).min(b.h - 162.0));
         self.ui.card(a);
         let mut close = None;
-        self.ui.list("holders", a.inset(6.0, 6.0), h.len(), 52.0, |ui, i, q| {
+        let keys: Vec<u32> = h.iter().map(|x| id("chi", x.pid as usize)).collect();
+        self.ui.rows("holders", a.inset(6.0, 6.0), &keys, 52.0, th.card, |ui, i, q| {
             let x = &h[i];
             ui.text(r(q.x + 14.0, q.y + 5.0, q.w - 180.0, 23.0), &x.name, 14.0, 600, ui.th.text, Align::Left);
             let k = match x.kind { lock::What::Service => "Servizio di Windows", lock::What::System => "Fa parte di Windows", _ => "Lo tiene aperto" };
@@ -1620,8 +1738,6 @@ impl App {
                 let c = if x.force { ui.primary(id("cl", i), z, "Forza chiusura", None, true) } else { ui.button(id("cl", i), r(z.right() - 90.0, z.y, 90.0, z.h), "Chiudi", None) };
                 if c { close = Some(x.clone()); }
             }
-            let e = ui.appear(id("chi", x.pid as usize), true, 220.0);
-            ui.veil(q, ui.th.card, 1.0 - e);
         });
         if let Some(x) = close { self.cmds.push(Cmd::CloseHolder(x)); }
     }
@@ -1660,7 +1776,8 @@ impl App {
             self.ui.list("big", a.inset(6.0, 6.0), s.files.len(), 46.0, |ui, i, q| {
                 let (z, p) = &s.files[i];
                 let on = picked.contains(p);
-                if on { ui.round(q.inset(0.0, 1.0), 6.0, Some(ui.th.acc_soft), None); }
+                let k = ui.anim(id("scelto", i), on as u32 as f32, 140.0);
+                if k > 0.01 { ui.round(q.inset(0.0, 1.0), 6.0, Some(mix(ui.th.card, ui.th.acc_soft, k)), None); }
                 if ui.check(id("ck", i), r(q.x + 4.0, q.y + 5.0, 36.0, 36.0), on) { toggle = Some(p.clone()); }
                 ui.path_text(r(q.x + 46.0, q.y + 3.0, q.w - 182.0, 22.0), &win::file_name(p), 14.0, ui.th.text);
                 let d = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -1701,7 +1818,8 @@ impl App {
                 let d = &s.dirs[kids[i] as usize];
                 let k = id("dir", i);
                 let (over, _, click) = ui.hit(k, q);
-                if over || (ui.show_focus && ui.focus == k) { ui.round(q, 6.0, Some(ui.th.hover), None); }
+                let h = ui.hover(k, over || (ui.show_focus && ui.focus == k));
+                if h > 0.01 { ui.round(q, 6.0, Some(mix(ui.th.card, ui.th.hover, h)), None); }
                 ui.icon(ic::FOLDER, q.x + 12.0, q.y + 9.0, 18.0, ui.th.muted);
                 ui.text(r(q.x + 42.0, q.y + 4.0, q.w - 180.0, 26.0), &d.name, 14.0, 400, ui.th.text, Align::Left);
                 ui.progress(r(q.x + 42.0, q.y + 34.0, q.w - 180.0, 4.0), d.size as f32 / max as f32);
@@ -1863,7 +1981,8 @@ impl App {
         self.ui.card(a);
         let mut rm = None;
         if files.is_empty() { self.ui.text(a, "Trascina qui i file da mandare", 14.0, 400, th.muted, Align::Center); }
-        self.ui.list("ph-files", a.inset(6.0, 6.0), files.len(), 36.0, |ui, i, q| {
+        let keys: Vec<u32> = files.iter().map(|p| id(&p.to_string_lossy(), 0)).collect();
+        self.ui.rows("ph-files", a.inset(6.0, 6.0), &keys, 36.0, th.card, |ui, i, q| {
             ui.path_text(r(q.x + 10.0, q.y, q.w - 130.0, q.h), &win::file_name(&files[i]), 14.0, ui.th.text);
             ui.text(r(q.right() - 116.0, q.y, 76.0, q.h), &win::size(media::shown_size(&files[i])), 13.0, 400, ui.th.muted, Align::Right);
             if ui.icon_button(id("ph-rm", i), r(q.right() - 34.0, q.y + 4.0, 28.0, 28.0), ic::X, true) { rm = Some(i); }
@@ -1883,7 +2002,9 @@ impl App {
             top += 40.0;
         } else if inbox.is_empty() { self.ui.text(a, "Finiscono nella cartella Download", 14.0, 400, th.muted, Align::Center); }
         let mut act = None;
-        self.ui.list("ph-in", r(a.x + 6.0, top, a.w - 12.0, a.bottom() - 6.0 - top), inbox.len(), 38.0, |ui, i, q| {
+        // I più nuovi stanno in cima: si contano dal fondo, così ognuno tiene il suo nome
+        let keys: Vec<u32> = (0..inbox.len()).map(|i| id("arrivato", inbox.len() - i)).collect();
+        self.ui.rows("ph-in", r(a.x + 6.0, top, a.w - 12.0, a.bottom() - 6.0 - top), &keys, 38.0, th.card, |ui, i, q| {
             let (t, icon, go) = match &inbox[i] { phone::Item::File(p) => (win::file_name(p), ic::FOLDER_OPEN, Cmd::Reveal(p.clone())), phone::Item::Text(t) => (t.replace('\n', " "), ic::COPY, Cmd::CopyPrivate(t.clone())) };
             ui.text(r(q.x + 10.0, q.y, q.w - 52.0, q.h), &t, 14.0, 400, ui.th.text, Align::Left);
             if ui.icon_button(id("ph-go", i), r(q.right() - 36.0, q.y + 4.0, 30.0, 30.0), icon, true) { act = Some(go); }
@@ -2044,7 +2165,7 @@ impl App {
     }
 
     fn settings(&mut self, b: R) {
-        match self.set_tab { 0 => self.general(b), 1 => self.shortcuts(b), _ => self.arrange(b) }
+        match self.set_tab { 0 => self.general(b), 1 => self.shortcuts(b), 2 => self.arrange(b), _ => self.on_disk(b) }
     }
 
     /// Riquadro con un titolo sopra e `n` righe alte `rh` divise da un filo. Ritorna le righe e dove finisce.
@@ -2080,7 +2201,7 @@ impl App {
 
     fn general(&mut self, area: R) {
         const RH: f32 = 48.0;
-        let total = (8.0 + self.loose as u8 as f32) * RH + 4.0 * (25.0 + 14.0) + 38.0 + 16.0;
+        let total = (7.0 + self.loose as u8 as f32) * RH + 3.0 * (25.0 + 14.0) + 38.0 + 16.0;
         let th = self.ui.th;
         // Quando scorre arriva fino al bordo della finestra
         let area = r(area.x, area.y, area.w, area.h + 16.0);
@@ -2099,8 +2220,10 @@ impl App {
             let (over, _, click) = self.ui.hit(i, a);
             let on = self.cfg.accent == n;
             self.ui.round(a, 14.0, Some(accent_sample(n)), None);
-            if on { self.ui.icon(ic::CHECK, a.x + 6.0, a.y + 6.0, 16.0, 0xFFFFFF); }
-            if over || (self.ui.show_focus && self.ui.focus == i) { self.ui.round(a.inset(-3.0, -3.0), 17.0, None, Some((th.muted, 2.0))); }
+            let k = self.ui.anim(i ^ 0x66, on as u32 as f32, 180.0);
+            if k > 0.02 { self.ui.icon_drawn(ic::CHECK, a.x + 6.0, a.y + 6.0, 16.0, 0xFFFFFF, k); }
+            let near = over || (self.ui.show_focus && self.ui.focus == i);
+            self.ui.halo(i, a.inset(-3.0, -3.0), 17.0, th.muted, near);
             if over { hovered = Some(*name); }
             if click && !on { self.cfg.accent = n; self.cmds.push(Cmd::Theme); }
         }
@@ -2125,26 +2248,52 @@ impl App {
         if self.toggle(q[0], "Controllo automatico", "Guarda ogni giorno se c'è una versione nuova", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
         self.updates(q[1]);
 
-        let (q, y) = self.group(b, y, "Spazio su disco", 1, RH);
-        let st = self.jobs[SETTINGS].state();
-        let t = if st.running || st.error { st.text.clone() } else if self.parts_size == 0 { "Per video, foto e testo. Si scaricano da soli quando servono".to_string() } else {
-            let l: Vec<&str> = [(job::has_youtube(), "YouTube"), (job::has_ffmpeg(), "video e foto"), (job::has_reader(), "lettore di testo")].iter().filter(|x| x.0).map(|x| x.1).collect();
-            format!("{}: {}", l.join(", "), win::size(self.parts_size))
-        };
-        let busy = [YOUTUBE, CONVERT, COMPRESS, PDF, CUT, OCR, SETTINGS].iter().any(|&i| self.jobs[i].running());
-        let mut room = 0.0;
-        if !busy {
-            let (name, what) = if self.parts_size > 0 { ("Rimuovi", Cmd::RemoveComponents) } else { ("Scarica ora", Cmd::GetParts) };
-            let (w, click) = self.at_end(q[0], id(name, 0), name, false);
-            room = w;
-            if click { self.cmds.push(what); }
-        }
-        self.label(q[0], "Componenti scaricati", &t, room);
-
         let (c, x) = self.btn(id("quit", 0), b.x, y, 38.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));
         if c { self.cmds.push(Cmd::Quit); }
         self.ui.text(r(x + 16.0, y, b.right() - x - 18.0, 38.0), "Icone Lucide, licenza ISC", 12.5, 400, th.muted, Align::Right);
         self.ui.scrolled("generali", area, total);
+    }
+
+    /// Dove sono tutti i file del programma, quanto pesano, e quali si possono togliere.
+    fn on_disk(&mut self, b: R) {
+        let th = self.ui.th;
+        const RH: f32 = 52.0;
+        const PARTS: [(Group, &str); 3] = [(Group::Program, "Programma"), (Group::Parts, "Componenti scaricati"), (Group::Leftovers, "Si possono togliere")];
+        let st = self.jobs[SETTINGS].state();
+        let busy = self.srv.is_some() || self.jobs.iter().any(|j| j.running());
+        let v = self.places.clone();
+        let sum: u64 = v.iter().map(|p| p.size).sum();
+        let (t, c) = if st.running { (st.text, th.acc_text) } else if st.error { (st.text, th.err) }
+            else { (format!("In tutto {}. I file che crei tu non sono qui: restano dove li salvi.", win::size(sum)), th.muted) };
+        let area = self.sheet_area(b, &t, c);
+        let groups: Vec<(&str, Vec<&places::Place>)> = PARTS.iter().map(|(g, t)| (*t, v.iter().filter(|p| p.group == *g).collect::<Vec<_>>())).filter(|g| !g.1.is_empty()).collect();
+        let total = groups.iter().map(|g| g.1.len() as f32 * RH + 39.0).sum::<f32>() - 14.0;
+        let off = self.ui.scroll("posti", area, total, RH, true);
+        let c = r(area.x, area.y - off, area.w - if total > area.h { 16.0 } else { 0.0 }, area.h);
+        let (mut y, mut n) = (c.y, 0);
+        for (title, list) in groups {
+            let (rows, end) = self.group(c, y, title, list.len(), RH);
+            y = end;
+            for (p, q) in list.into_iter().zip(rows) {
+                n += 1;
+                let (there, m) = (p.there(), q.y + (RH - 32.0) / 2.0);
+                let w = q.w - 166.0;
+                self.ui.text(r(q.x, q.y + 6.0, w, 21.0), &p.name, 14.0, 400, if there { th.text } else { th.muted }, Align::Left);
+                let sub = r(q.x, q.y + 27.0, w, 18.0);
+                if there { self.ui.path_text(sub, &p.path.display().to_string(), 12.5, th.muted); } else { self.ui.text(sub, "Non c'è. Si scarica da solo quando serve", 12.5, 400, th.muted, Align::Left); }
+                if p.size > 0 { self.ui.text(r(q.right() - 160.0, q.y, 80.0, RH), &win::size(p.size), 13.0, 400, th.text, Align::Right); }
+                if there && self.ui.icon_button(id("p-dir", n), r(q.right() - 68.0, m, 32.0, 32.0), ic::FOLDER_OPEN, true) { self.cmds.push(Cmd::Place(p.path.clone())); }
+                if p.size > 0 && !p.files.is_empty() && self.ui.icon_button(id("p-via", n), r(q.right() - 32.0, m, 32.0, 32.0), ic::TRASH_2, !busy) { self.cmds.push(Cmd::DropPlaces(p.files.clone())); }
+            }
+        }
+        self.ui.scrolled("posti", area, total);
+        let y = b.bottom() - 38.0;
+        if st.running { if self.btn(id("p-ferma", 0), b.x, y, 38.0, "Annulla", None).0 { self.jobs[SETTINGS].cancel(); } return; }
+        if busy { return; }
+        let parts = || v.iter().filter(|p| p.group == Group::Parts);
+        let mut x = b.x;
+        if parts().any(|p| !p.there()) { let (c, e) = self.btn(id("p-tutti", 0), x, y, 38.0, "Scarica quelli che mancano", Some(ic::DOWNLOAD)); if c { self.cmds.push(Cmd::GetParts); } x = e + 10.0; }
+        if parts().any(|p| p.size > 0) && self.btn(id("p-tutti", 1), x, y, 38.0, "Togli tutti i componenti", Some(ic::TRASH_2)).0 { self.cmds.push(Cmd::DropPlaces(parts().flat_map(|p| p.files.clone()).collect())); }
     }
 
     /// Riga degli aggiornamenti: a che punto siamo, e il pulsante che serve adesso. Le novità stanno nel riquadro della barra.
@@ -2241,7 +2390,10 @@ impl App {
                 let (over, _, click) = ui.hit(k, z);
                 let on = self.recording == Some(n);
                 let focus = ui.show_focus && ui.focus == k;
-                if on || focus { ui.round(z, 8.0, Some(th.acc_soft), Some((th.acc_text, 1.0))); } else if over { ui.round(z, 8.0, Some(th.hover), None); }
+                let h = ui.hover(k, over);
+                if h > 0.01 { ui.round(z, 8.0, Some(mix(th.card, th.hover, h)), None); }
+                let k = ui.anim(k ^ 0x77, (on || focus) as u32 as f32, 140.0);
+                if k > 0.01 { ui.round(z, 8.0, Some(mix(th.card, th.acc_soft, k)), Some((mix(th.card, th.acc_text, k), 1.0))); }
                 let show = if on { &live } else { &parts };
                 if show.is_empty() {
                     ui.text(r(z.x, z.y, z.w - 10.0, z.h), if on { "Premi i tasti" } else { "Nessuna" }, 13.0, 400, if on { th.acc_text } else { th.muted }, Align::Right);

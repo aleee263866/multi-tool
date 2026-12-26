@@ -24,6 +24,27 @@ fn over(a: u32, c: u32, k: u32) -> u32 {
     (((a & 0xFF00FF) * n + (c & 0xFF00FF) * k) >> 8 & 0xFF00FF) | (((a & 0x00FF00) * n + (c & 0x00FF00) * k) >> 8 & 0x00FF00)
 }
 
+/// Porta una riga di pixel verso `to` per `k` parti su 256. `to` è lunga uguale, oppure quattro pixel che si ripetono.
+fn lay(row: &mut [u32], to: &[u32], k: u32) {
+    let one = to.len() < row.len();
+    let mut i = 0;
+    // Quattro pixel alla volta: sfumare una finestra intera deve costare quasi niente
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 c'è su ogni processore a 64 bit, e si leggono e scrivono solo gruppi interi di quattro
+        let (z, n, k) = (_mm_setzero_si128(), _mm_set1_epi16(256 - k as i16), _mm_set1_epi16(k as i16));
+        while i + 4 <= row.len() {
+            let p = row.as_mut_ptr().add(i) as *mut __m128i;
+            let (a, b) = (_mm_loadu_si128(p), _mm_loadu_si128(to.as_ptr().add(if one { 0 } else { i }) as *const __m128i));
+            let half = |a, b| _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a, n), _mm_mullo_epi16(b, k)), 8);
+            _mm_storeu_si128(p, _mm_packus_epi16(half(_mm_unpacklo_epi8(a, z), _mm_unpacklo_epi8(b, z)), half(_mm_unpackhi_epi8(a, z), _mm_unpackhi_epi8(b, z))));
+            i += 4;
+        }
+    }
+    for i in i..row.len() { row[i] = over(row[i], to[if one { i & 3 } else { i }], k); }
+}
+
 fn parts(v: f32) -> u32 { (v.clamp(0.0, 1.0) * 256.0 + 0.5) as u32 }
 
 impl Paint {
@@ -62,7 +83,31 @@ impl Paint {
     pub fn rect(&mut self, [l, t, r, b]: [i32; 4], c: Color, alpha: u32) {
         for y in t.max(self.clip[1])..b.min(self.clip[3]) {
             let q = self.row(y, l, r);
-            if alpha >= 256 { q.fill(c); } else { for p in q { *p = over(*p, c, alpha); } }
+            if alpha >= 256 { q.fill(c); } else { lay(q, &[c; 4], alpha); }
+        }
+    }
+
+    /// Una copia di quello che si vede adesso.
+    pub fn copy(&self) -> Vec<u32> {
+        if self.bits.is_null() { return vec![]; }
+        // SAFETY: `target` promette w per h pixel
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize) }.to_vec()
+    }
+
+    /// Sopra a quello che c'è rimette `old`, una copia grande uguale, per `k` parti su 256. Le zone `live` restano nuove.
+    pub fn melt(&mut self, [l, t, r, b]: [i32; 4], old: &mut [u32], k: u32, live: &[[i32; 4]]) {
+        if old.len() != (self.w * self.h) as usize { return; }
+        let w = self.w;
+        let (l, r) = (l.clamp(0, w), r.clamp(0, w));
+        for y in t.max(0)..b.min(self.h) {
+            let row = self.row(y, l, r);
+            let from = (y * w + l) as usize;
+            for q in live.iter().filter(|q| y >= q[1] && y < q[3]) {
+                let (a, b) = (q[0].clamp(l, r), q[2].clamp(l, r));
+                if a < b { old[(y * w + a) as usize..(y * w + b) as usize].copy_from_slice(&row[(a - l) as usize..(b - l) as usize]); }
+            }
+            let old = &old[from..from + row.len()];
+            if k >= 256 { row.copy_from_slice(old); } else { lay(row, old, k); }
         }
     }
 
@@ -150,7 +195,7 @@ impl Paint {
     /// Icona a tratto su griglia 24x24, larga `size` pixel.
     pub fn icon(&mut self, ic: &'static [P], x: i32, y: i32, size: f32, c: Color) {
         let key = (ic.as_ptr() as usize, (size * 16.0) as u32);
-        let (n, m) = self.icons.entry(key).or_insert_with(|| mask(ic, size / 24.0, 0.0));
+        let (n, m) = self.icons.entry(key).or_insert_with(|| mask(ic, size / 24.0, 0.0, 1.0));
         let (n, m) = (*n, std::mem::take(m));
         for j in 0..n {
             for i in 0..n { self.dot(x + i - 1, y + j - 1, c, m[(j * n + i) as usize] as u32); }
@@ -160,9 +205,15 @@ impl Paint {
 
     /// Come `icon`, girata di `turn` giri. Si ricalcola ogni volta: è per ciò che ruota.
     pub fn turned(&mut self, ic: &[P], x: i32, y: i32, size: f32, c: Color, turn: f32) {
-        let (n, m) = mask(ic, size / 24.0, turn * std::f32::consts::TAU);
-        for j in 0..n {
-            for i in 0..n { self.dot(x + i - 1, y + j - 1, c, m[(j * n + i) as usize] as u32); }
+        self.once(&mask(ic, size / 24.0, turn * std::f32::consts::TAU, 1.0), x, y, c);
+    }
+
+    /// Solo la prima parte del tratto, come se una penna la stesse disegnando. `part` da 0 a 1.
+    pub fn drawn(&mut self, ic: &[P], x: i32, y: i32, size: f32, c: Color, part: f32) { self.once(&mask(ic, size / 24.0, 0.0, part), x, y, c); }
+
+    fn once(&mut self, (n, m): &(i32, Box<[u16]>), x: i32, y: i32, c: Color) {
+        for j in 0..*n {
+            for i in 0..*n { self.dot(x + i - 1, y + j - 1, c, m[(j * n + i) as usize] as u32); }
         }
     }
 
@@ -192,8 +243,8 @@ impl Paint {
     }
 }
 
-/// Quanto un tratto spesso 1.9/24 copre ogni pixel. Un pixel di margine per lato.
-fn mask(ic: &[P], k: f32, turn: f32) -> (i32, Box<[u16]>) {
+/// Quanto un tratto spesso 1.9/24 copre ogni pixel. Un pixel di margine per lato. `part`: quanto tratto c'è già.
+fn mask(ic: &[P], k: f32, turn: f32, part: f32) -> (i32, Box<[u16]>) {
     let mut seg: Vec<[f32; 4]> = vec![];
     let (mut cur, mut start) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
     for op in ic {
@@ -213,6 +264,17 @@ fn mask(ic: &[P], k: f32, turn: f32) -> (i32, Box<[u16]>) {
             }
             P::Z => { seg.push([cur.0, cur.1, start.0, start.1]); cur = start; }
         }
+    }
+    if part < 1.0 {
+        let long = |s: &[f32; 4]| (s[2] - s[0]).hypot(s[3] - s[1]);
+        let mut left = seg.iter().map(long).sum::<f32>() * part;
+        seg.retain_mut(|s| {
+            let l = long(s);
+            if left <= 0.0 { return false; }
+            if l > left { let q = left / l; (s[2], s[3]) = (s[0] + (s[2] - s[0]) * q, s[1] + (s[3] - s[1]) * q); }
+            left -= l;
+            true
+        });
     }
     if turn != 0.0 {
         let (sin, cos) = turn.sin_cos();
@@ -237,4 +299,39 @@ fn mask(ic: &[P], k: f32, turn: f32) -> (i32, Box<[u16]>) {
         }
     }
     (n, m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sfumature_a_quattro_a_quattro() {
+        // Quattro pixel insieme o uno alla volta: il colore deve venire identico
+        let row: Vec<u32> = (0..23u32).map(|i| i.wrapping_mul(0x0A3C_71F5) & 0xFFFFFF).collect();
+        let to: Vec<u32> = (0..23u32).map(|i| i.wrapping_mul(0x5BD1_E995) & 0xFFFFFF).collect();
+        for k in [0, 1, 77, 128, 200, 255, 256] {
+            let mut a = row.clone();
+            lay(&mut a, &to, k);
+            assert!(a.iter().enumerate().all(|(i, &p)| p == over(row[i], to[i], k)), "{k}");
+            let mut a = row.clone();
+            lay(&mut a, &[0xCF2C31; 4], k);
+            assert!(a.iter().enumerate().all(|(i, &p)| p == over(row[i], 0xCF2C31, k)), "{k}");
+        }
+    }
+
+    #[test]
+    fn dissolvenza() {
+        let mut p = Paint::new();
+        let mut px = vec![0x000000u32; 40];
+        p.target(px.as_mut_ptr(), 10, 4);
+        let mut old = vec![0xFFFFFFu32; 40];
+        // La zona viva resta nuova, il resto torna com'era
+        p.melt([2, 0, 10, 4], &mut old, 256, &[[4, 1, 6, 3]]);
+        let at = |x: usize, y: usize| px[y * 10 + x];
+        assert_eq!([at(1, 1), at(2, 1), at(4, 1), at(5, 2), at(6, 2), at(4, 3), at(9, 3)], [0, 0xFFFFFF, 0, 0, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF]);
+        // Una copia di un'altra misura non si usa
+        p.melt([0, 0, 10, 4], &mut [0; 7], 128, &[]);
+        assert_eq!(p.copy().len(), 40);
+    }
 }

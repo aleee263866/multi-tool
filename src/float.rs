@@ -103,7 +103,9 @@ pub fn close(choice: u32) {
     let main = HWND(crate::job::MAIN.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
     unsafe {
         let _ = ReleaseCapture();
-        let _ = DestroyWindow(f.hwnd);
+        // Svanisce da solo; la finestra sotto torna subito quella attiva
+        if GetForegroundWindow() == f.hwnd && IsWindowVisible(main).as_bool() && !IsIconic(main).as_bool() { let _ = SetForegroundWindow(main); }
+        fade_away(f.hwnd, false);
         // Intanto la barra del titolo sembrava ancora attiva: ora torna a dire il vero
         if GetForegroundWindow() != main { SendMessageW(main, WM_NCACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))); }
     }
@@ -146,6 +148,8 @@ impl Float {
         // Per misurare le scritte serve una tela qualsiasi
         if self.ui.px == (0, 0) { self.ui.begin(8, 8, Input::default()); }
         let (w, h) = self.size();
+        // Tra un controllo e la sua risposta il riquadro cresce, non salta
+        let h = self.ui.anim(id("alto", 0), h, 170.0);
         let s = self.ui.s;
         let px = |v: f32| (v * s).round() as i32;
         let (pw, ph) = (px(w + 2.0 * M), px(h + 2.0 * M));
@@ -171,8 +175,7 @@ impl Float {
             let y = if self.up || self.at.y + ih > q.bottom { self.at.y - ih } else { self.at.y };
             let (x, y) = (x.min(q.right - iw - 4).max(q.left + 4), y.min(q.bottom - ih - 4).max(q.top + 4));
             let to = POINT { x: x - px(M), y: y - px(M) + px(slide) };
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: (255.0 * e * (1.0 - out)) as u8, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&to), Some(&SIZE { cx: pw, cy: ph }), Some(self.ui.canvas()), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+            lay(self.hwnd, &mut self.ui, Some(to), e * (1.0 - out));
             SetTimer(Some(self.hwnd), 1, if self.ui.busy { 15 } else if self.live() { 100 } else { 60_000 }, None);
         }
         if self.leaving.is_some() && out >= 1.0 { return Some(0); }

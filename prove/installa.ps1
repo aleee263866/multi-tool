@@ -66,8 +66,32 @@ Start-Sleep 1
 Foto 'disinstalla'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Deve ((Aspetta { (Accesi).Count -eq 1 }) -and (Test-Path $mio)) 'Esc cambia idea e resta tutto'
+# Senza dire altro i dati restano, e reinstallandola si ritrova tutto
 cmd /c $e.QuietUninstallString
 Deve (Aspetta { -not (Test-Path (Split-Path $mio)) }) 'il programma non c''è più'
+Deve ((Get-Content "$dati\impostazioni.txt") -contains 'sezioni=Mie|Schermo|Computer') 'le impostazioni restano'
+Deve (Test-Path "$dati\componenti\prova.bin") 'i componenti restano'
+foreach ($x in $start, $invia, $voce) { Deve (-not (Test-Path $x)) "non resta $x" }
+Deve (-not (Get-ItemProperty $run).'Multi-Tool') 'non parte più con Windows'
+$p = Start-Process "$da\Multi-Tool-Installa (1).exe" '--installa --zitto' -PassThru -Wait
+Deve ($p.ExitCode -eq 0 -and (Test-Path $mio)) 'si reinstalla'
+Deve ((Get-ItemProperty $run).'Multi-Tool' -eq "`"$mio`" --tray") 'Parte con Windows è di nuovo acceso'
+Deve ($sh.CreateShortcut($invia).TargetPath -eq $mio) 'Invia a è di nuovo acceso'
+
+# Scegliendo "Elimina tutto" non resta niente
+Start-Process $mio '--disinstalla'
+Deve (Aspetta { (Accesi).MainWindowTitle -contains 'Disinstalla Multi-Tool' }) 'chiede cosa tenere'
+Start-Sleep 1
+[System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
+Start-Sleep -Milliseconds 500
+Foto 'disinstalla-tutto'
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+Deve (Aspetta { -not (Test-Path $dati) }) 'impostazioni e componenti sono andati via'
+Start-Sleep 2
+Foto 'disinstallata'
+# Il programma può cancellarsi solo quando la finestrella si chiude
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Deve (Aspetta { -not (Test-Path (Split-Path $mio)) }) 'chiusa la finestrella va via anche il programma'
 Deve ((Accesi).Count -eq 0) 'non resta niente di acceso'
 foreach ($x in $dati, $start, $invia, $voce) { Deve (-not (Test-Path $x)) "non resta $x" }
 Deve (-not (Get-ItemProperty $run).'Multi-Tool') 'non parte più con Windows'

@@ -85,6 +85,12 @@ impl Scan {
         v.sort_unstable_by_key(|&i| std::cmp::Reverse(self.dirs[i as usize].size));
         v
     }
+    /// La cartella `i` sta dentro `of`?
+    pub fn inside(&self, mut i: u32, of: u32) -> bool {
+        while i != of { if i == 0 { return false; } i = self.dirs.get(i as usize).map_or(0, |d| d.parent); }
+        true
+    }
+
     pub fn path(&self, mut i: u32) -> PathBuf {
         let mut parts = vec![];
         while i != 0 { parts.push(&*self.dirs[i as usize].name); i = self.dirs[i as usize].parent; }

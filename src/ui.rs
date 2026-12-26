@@ -92,6 +92,15 @@ pub enum Align { Left, Center, Right }
 
 struct Edit { hwnd: HWND, seen: bool, placed: RECT }
 
+/// Le caselle di testo sono di Windows e non sanno sfumare: durante un passaggio le disegniamo noi.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub enum Hold {
+    No,
+    /// Aspettano solo quelle che stanno comparendo: dove si sta scrivendo non si tocca niente
+    New,
+    All,
+}
+
 // Usati da WM_CTLCOLOREDIT, che può arrivare mentre stiamo disegnando
 thread_local! {
     pub static EDIT_COLORS: Cell<(isize, u32, u32)> = const { Cell::new((0, 0, 0)) };
@@ -134,11 +143,20 @@ pub struct Ui {
     pub motion: bool,
     /// Spostamento verticale di ciò che sta entrando
     pub dy: f32,
+    /// Lo stesso di lato, per ciò che viene da destra o da sinistra
+    pub dx: f32,
+    /// Quello che si vedeva prima: resta sopra al nuovo mentre svanisce, poi libera la memoria
+    old: Vec<u32>,
+    melting: Option<(std::time::Instant, f32)>,
+    /// Comandi con un movimento loro: dove sono in questo fotogramma e dov'erano in `old`
+    live: Vec<(u32, [i32; 4])>,
+    was_live: Vec<(u32, [i32; 4])>,
+    /// Per ogni elenco, dove sta ogni riga e quanto si vede
+    rows: HashMap<u32, HashMap<u32, (f32, f32)>>,
     /// Il tasto Tab ha appena spostato la scelta: se è fuori da una zona che scorre, la zona la raggiunge
     follow: bool,
     chase: Option<R>,
-    /// Durante un'entrata le caselle native aspettano: non sanno sfumare
-    pub hold: bool,
+    pub hold: Hold,
 }
 
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -200,7 +218,7 @@ impl Ui {
             hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
-            anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, hold: false, follow: false, chase: None,
+            anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, dx: 0.0, old: vec![], melting: None, live: vec![], was_live: vec![], rows: HashMap::new(), hold: Hold::No, follow: false, chase: None,
         }
     }
 
@@ -242,6 +260,8 @@ impl Ui {
         self.short = HashMap::new();
         self.gdi = false;
         self.anims.clear();
+        self.rows.clear();
+        self.still();
         // Il carattere delle caselle di testo è in uso: quello resta
         self.fonts.retain(|k, f| {
             let keep = *k == (1400, 400, false);
@@ -268,6 +288,7 @@ impl Ui {
                 SelectObject(self.dc, self.bmp.into());
                 SetBkMode(self.dc, TRANSPARENT);
                 self.px = (w, h);
+                self.still();
                 self.paint.target(bits as *mut u32, w.max(1), h.max(1));
             }
         }
@@ -276,8 +297,9 @@ impl Ui {
         self.dt = (self.now - self.last).as_secs_f32().min(0.034);
         self.last = self.now;
         self.busy = false;
-        self.dy = 0.0;
-        self.hold = false;
+        (self.dx, self.dy) = (0.0, 0.0);
+        self.hold = Hold::No;
+        self.live.clear();
         self.input = input;
         if let Some(m) = input.mouse { self.mouse = m; }
         self.hand = false;
@@ -315,6 +337,50 @@ impl Ui {
             self.set_focus(self.order[next]);
         }
     }
+
+    /// Mette da parte quello che si vede adesso, prima di disegnare altro.
+    pub fn snap(&mut self) {
+        if !self.motion || self.px.0 < 1 || self.dc.is_invalid() { return; }
+        // Anche il testo delle caselle, che sta in finestrelle a parte
+        for e in self.edits.values().filter(|e| e.placed != RECT::default()) {
+            unsafe {
+                let on = SaveDC(self.dc);
+                IntersectClipRect(self.dc, e.placed.left, e.placed.top, e.placed.right, e.placed.bottom);
+                let _ = SetViewportOrgEx(self.dc, e.placed.left, e.placed.top, None);
+                SendMessageW(e.hwnd, WM_PRINTCLIENT, Some(WPARAM(self.dc.0 as usize)), Some(LPARAM(PRF_CLIENT as isize)));
+                let _ = RestoreDC(self.dc, on);
+            }
+            self.gdi = true;
+        }
+        self.ready();
+        self.old = self.paint.copy();
+        self.was_live = self.live.clone();
+        self.melting = None;
+    }
+
+    /// Da adesso quello messo da parte svanisce sopra al nuovo, in `ms` millesimi.
+    pub fn melt(&mut self, ms: f32) { if !self.old.is_empty() { self.melting = Some((std::time::Instant::now(), ms)); } }
+    pub fn melting(&self) -> bool { self.melting.is_some() }
+
+    /// Niente dissolvenza: quello messo da parte non serve più.
+    pub fn still(&mut self) { self.old = vec![]; self.was_live = vec![]; self.melting = None; }
+
+    /// Cambia tutto insieme, anche i comandi che si muovono da soli.
+    pub fn together(&mut self) { self.was_live.clear(); }
+
+    /// Un fotogramma della dissolvenza, dentro `a`. Va chiamato quando il resto è già disegnato.
+    pub fn dissolve(&mut self, a: R) {
+        let Some((from, ms)) = self.melting else { return self.still() };
+        let t = self.since(from, 0.0, ms);
+        if t >= 1.0 { return self.still(); }
+        self.ready();
+        let q = self.sides(a);
+        let live: Vec<[i32; 4]> = self.live.iter().filter(|l| self.was_live.contains(l)).map(|l| l.1).collect();
+        self.paint.melt(q, &mut self.old, ((1.0 - t) * 256.0) as u32, &live);
+    }
+
+    /// Questo comando si muove già da solo: se era qui anche prima, la dissolvenza non lo tocca.
+    fn alive(&mut self, i: u32, a: R) { let q = self.sides(a); self.live.push((i, q)); }
 
     pub fn set_focus(&mut self, i: u32) {
         self.focus = i;
@@ -382,8 +448,8 @@ impl Ui {
 
     fn px_rect(&self, a: R) -> RECT {
         let f = |v: f32| (v * self.s).round() as i32;
-        let d = f(self.dy);
-        RECT { left: f(a.x), top: f(a.y) + d, right: f(a.right()), bottom: f(a.bottom()) + d }
+        let (o, d) = (f(self.dx), f(self.dy));
+        RECT { left: f(a.x) + o, top: f(a.y) + d, right: f(a.right()) + o, bottom: f(a.bottom()) + d }
     }
 
     /// I pixel sono nostri: GDI ha finito di scriverci.
@@ -399,7 +465,7 @@ impl Ui {
 
     pub fn round(&mut self, a: R, rad: f32, fill: Option<Color>, stroke: Option<(Color, f32)>) {
         #[cfg(feature = "controllo")]
-        if fill.is_some() && self.dy == 0.0 { self.seen.push((self.px_rect(a), None, self.clip.map(|c| self.px_rect(c)))); }
+        if fill.is_some() && self.dy == 0.0 && self.dx == 0.0 { self.seen.push((self.px_rect(a), None, self.clip.map(|c| self.px_rect(c)))); }
         self.ready();
         let q = self.sides(a);
         let s = self.s;
@@ -417,6 +483,14 @@ impl Ui {
         self.ready();
         let q = self.px_rect(r(x, y, 0.0, 0.0));
         self.paint.turned(ic, q.left, q.top, size * self.s, c, turn);
+    }
+
+    /// Icona che si disegna da sola: `part` da 0 a 1.
+    pub fn icon_drawn(&mut self, ic: &'static [P], x: f32, y: f32, size: f32, c: Color, part: f32) {
+        if part >= 1.0 { return self.icon(ic, x, y, size, c); }
+        self.ready();
+        let q = self.px_rect(r(x, y, 0.0, 0.0));
+        self.paint.drawn(ic, q.left, q.top, size * self.s, c, part);
     }
 
     /// Tutto trasparente tranne `a`, con la sua ombra: è la finestra di un riquadro sospeso.
@@ -476,7 +550,7 @@ impl Ui {
     #[cfg(feature = "controllo")]
     fn report(&mut self) {
         let v = std::mem::take(&mut self.seen);
-        if self.busy || self.hold { return; }
+        if self.busy || self.hold != Hold::No { return; }
         let hit = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
         for (i, (a, t, clip)) in v.iter().enumerate() {
             let Some(t) = t else { continue };
@@ -581,9 +655,11 @@ impl Ui {
         let (over, down, click) = self.hit(i, a);
         let lit = over || target || (self.show_focus && self.focus == i);
         let h = self.hover(i, lit);
+        let p = self.press(i, down);
         let old = self.dy;
-        self.dy += (1.0 - enter) * 12.0 + if down { 1.0 } else { 0.0 };
-        let (bg, line) = if target { (th.acc_soft, th.acc_text) } else { (mix(th.card, th.hover, h), mix(th.line, th.acc_text, h * 0.6)) };
+        // Sotto il mouse si solleva appena, premuto torna giù
+        self.dy += (1.0 - enter) * 12.0 - 2.0 * h * (1.0 - p);
+        let (bg, line) = if target { (th.acc_soft, th.acc_text) } else { (mix(mix(th.card, th.hover, h), th.line, p * 0.4), mix(th.line, th.acc_text, h * 0.6)) };
         self.round(a, 10.0, Some(bg), Some((line, if target { 2.0 } else { 1.0 })));
         if sub.is_empty() {
             self.icon(icon, a.x + (a.w - 22.0) / 2.0, a.y + a.h / 2.0 - 25.0, 22.0, th.acc_text);
@@ -615,27 +691,35 @@ impl Ui {
     }
 
     /// Contorno di ciò che è scelto da tastiera, dentro i suoi bordi.
-    pub fn outline(&mut self, i: u32, a: R, rad: f32) { if self.show_focus && self.focus == i { let c = self.th.text; self.round(a, rad, None, Some((c, 2.0))); } }
-
-    fn ring(&mut self, i: u32, a: R, rad: f32) {
-        if self.show_focus && self.focus == i {
-            let c = self.th.text;
-            self.round(a.inset(-3.0, -3.0), rad + 3.0, None, Some((c, 2.0)));
-        }
+    pub fn outline(&mut self, i: u32, a: R, rad: f32) {
+        let on = self.show_focus && self.focus == i;
+        let c = self.th.text;
+        self.halo(i, a, rad, c, on);
     }
+
+    fn ring(&mut self, i: u32, a: R, rad: f32) { self.outline(i, a.inset(-3.0, -3.0), rad + 3.0); }
+
+    /// Contorno che compare e sparisce sfumando.
+    pub fn halo(&mut self, i: u32, a: R, rad: f32, c: Color, on: bool) {
+        let k = self.anim(i ^ 0x9900_0000, on as u32 as f32, 120.0);
+        if k < 0.01 { return; }
+        let was = std::mem::replace(&mut self.paint.fade, (k * 256.0) as u32);
+        self.round(a, rad, None, Some((c, 2.0)));
+        self.paint.fade = was;
+    }
+
+    /// Quanto è premuto: giù in un attimo, su con calma.
+    pub fn press(&mut self, i: u32, down: bool) -> f32 { self.anim(i ^ 0x3300_0000, down as u32 as f32, if down { 40.0 } else { 180.0 }) }
 
     pub fn primary(&mut self, i: u32, a: R, t: &str, ic: Option<&'static [P]>, enabled: bool) -> bool {
         let th = self.th;
-        if !enabled {
-            self.round(a, 8.0, Some(th.hover), None);
-            self.label(a, t, ic, th.muted, 600);
-            return false;
-        }
-        let (over, down, click) = self.hit(i, a);
-        let h = self.hover(i, over);
-        let a = if down { a.inset(1.0, 1.0) } else { a };
-        self.round(a, 8.0, Some(mix(th.acc, th.acc_hover, h)), None);
-        self.label(a, t, ic, 0xFFFFFF, 600);
+        let (over, down, click) = if enabled { self.hit(i, a) } else { (false, false, false) };
+        let (h, p) = (self.hover(i, over), self.press(i, down));
+        // Si accende quando diventa utile
+        let on = self.anim(i ^ 0x4400_0000, enabled as u32 as f32, 160.0);
+        let c = mix(mix(th.acc, th.acc_hover, h), 0x000000, p * 0.16);
+        self.round(a.inset(p, p), 8.0, Some(mix(th.hover, c, on)), None);
+        self.label(a, t, ic, mix(th.muted, 0xFFFFFF, on), 600);
         self.ring(i, a, 8.0);
         click
     }
@@ -654,11 +738,11 @@ impl Ui {
     pub fn button(&mut self, i: u32, a: R, t: &str, ic: Option<&'static [P]>) -> bool {
         let th = self.th;
         let (over, down, click) = self.hit(i, a);
-        let h = self.hover(i, over);
-        let a = if down { a.inset(1.0, 1.0) } else { a };
+        let (h, p) = (self.hover(i, over), self.press(i, down));
         // Al buio un po' più chiaro dello sfondo, o sopra una scheda non si vedrebbe
         let base = if th.dark { mix(th.card, th.hover, 0.6) } else { th.card };
-        self.round(a, 8.0, Some(mix(base, if th.dark { mix(th.hover, 0xFFFFFF, 0.07) } else { th.hover }, h)), Some((th.line, 1.0)));
+        let c = mix(base, if th.dark { mix(th.hover, 0xFFFFFF, 0.07) } else { th.hover }, h);
+        self.round(a.inset(p, p), 8.0, Some(mix(c, th.line, p * 0.6)), Some((th.line, 1.0)));
         self.label(a, t, ic, th.text, 400);
         self.ring(i, a, 8.0);
         click
@@ -668,14 +752,11 @@ impl Ui {
         let th = self.th;
         let z = 17.0;
         let (x, y) = (a.x + (a.w - z) / 2.0, a.y + (a.h - z) / 2.0);
-        if !enabled {
-            self.icon(ic, x, y, z, th.line);
-            return false;
-        }
-        let (over, _, click) = self.hit(i, a);
-        let h = self.hover(i, over);
-        if h > 0.01 { let c = mix(th.card, th.hover, h); self.round(a, 6.0, Some(c), None); }
-        self.icon(ic, x, y, z, mix(th.muted, th.text, h));
+        let (over, down, click) = if enabled { self.hit(i, a) } else { (false, false, false) };
+        let (h, p) = (self.hover(i, over), self.press(i, down));
+        let on = self.anim(i ^ 0x4400_0000, enabled as u32 as f32, 140.0);
+        if h > 0.01 { let c = mix(mix(th.card, th.hover, h), th.line, p * 0.6); self.round(a.inset(p, p), 6.0, Some(c), None); }
+        self.icon(ic, x, y, z, mix(th.line, mix(th.muted, th.text, h), on));
         self.ring(i, a, 6.0);
         click
     }
@@ -686,6 +767,7 @@ impl Ui {
         let ws: Vec<f32> = items.iter().map(|t| self.width(t, 14.0, 400).ceil() + 28.0).collect();
         let total: f32 = ws.iter().sum::<f32>() + 6.0;
         self.round(r(x, y, total, 36.0), 9.0, Some(th.card), Some((th.line, 1.0)));
+        self.alive(id(name, 9001), r(x, y, total, 36.0));
         // La pastiglia scivola da una scelta all'altra
         let at = (*sel).min(items.len() - 1);
         let (px, pw) = (ws[..at].iter().sum::<f32>(), ws[at]);
@@ -724,11 +806,12 @@ impl Ui {
         let th = self.th;
         let (over, _, click) = self.hit(i, a);
         let b = r(x, a.y + (a.h - 18.0) / 2.0, 18.0, 18.0);
-        let k = self.anim(i ^ 0x66, some as u32 as f32, 110.0);
-        let edge = if over { th.text } else { th.muted };
-        self.round(b, 5.0, Some(mix(th.card, th.acc, k)), Some((mix(edge, th.acc, k), 1.0)));
-        if k > 0.4 {
-            if all { self.icon(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, mix(th.acc, 0xFFFFFF, k)); } else { self.round(r(b.x + 4.0, b.y + 8.0, 10.0, 2.0), 1.0, Some(0xFFFFFF), None); }
+        let k = self.anim(i ^ 0x66, some as u32 as f32, 150.0);
+        let h = self.hover(i, over);
+        self.round(b, 5.0, Some(mix(th.card, th.acc, k)), Some((mix(mix(th.muted, th.text, h), th.acc, k), 1.0)));
+        if k > 0.02 {
+            // La spunta si disegna da sola, e togliendola torna indietro
+            if all || !some { self.icon_drawn(crate::icons::CHECK, b.x + 2.0, b.y + 2.0, 14.0, 0xFFFFFF, k); } else { self.round(r(b.x + 4.0, b.y + 8.0, 10.0, 2.0), 1.0, Some(0xFFFFFF), None); }
         }
         self.ring(i, b, 5.0);
         click
@@ -737,12 +820,15 @@ impl Ui {
     pub fn switch(&mut self, i: u32, x: f32, y: f32, on: bool) -> bool {
         let th = self.th;
         let a = r(x, y, 42.0, 24.0);
-        let (_, _, click) = self.hit(i, a);
+        let (over, down, click) = self.hit(i, a);
         let v = self.anim(i ^ 0x33, on as u32 as f32, 170.0);
-        self.round(a, 12.0, Some(mix(th.card, th.acc, v)), Some((mix(th.muted, th.acc, v), 1.0)));
-        let z = 14.0 + 4.0 * v;
-        self.round(r(x + 5.0 + 16.0 * v, y + 12.0 - z / 2.0, z, z), 9.0, Some(mix(th.muted, 0xFFFFFF, v)), None);
+        let (h, p) = (self.hover(i, over), self.press(i, down));
+        self.round(a, 12.0, Some(mix(th.card, mix(th.acc, th.acc_hover, h), v)), Some((mix(mix(th.muted, th.text, h), th.acc, v), 1.0)));
+        // Premuto, il pallino si allunga verso dove sta per andare
+        let (z, w) = (14.0 + 4.0 * v, 4.0 * p);
+        self.round(r(x + 5.0 + 16.0 * v - w * v, y + 12.0 - z / 2.0, z + w, z), 9.0, Some(mix(mix(th.muted, th.text, h), 0xFFFFFF, v)), None);
         self.ring(i, a, 12.0);
+        self.alive(i, a);
         click
     }
 
@@ -771,7 +857,8 @@ impl Ui {
         let th = self.th;
         self.order.push(i);
         let on = self.focus == i;
-        self.round(a, 8.0, Some(th.card), Some(if on { (th.acc_text, 1.5) } else { (th.line, 1.0) }));
+        self.round(a, 8.0, Some(th.card), Some((th.line, 1.0)));
+        self.halo(i, a, 8.0, th.acc_text, on);
         let inner = if multi { a.inset(10.0, 8.0) } else { r(a.x + 11.0, a.y + (a.h - 20.0) / 2.0, a.w - 22.0, 20.0) };
         let q = self.px_rect(inner);
         let f = self.font(14.0, 400, false);
@@ -792,7 +879,7 @@ impl Ui {
             if multi && !hint.is_empty() { let old = SetWindowLongPtrW(h, GWLP_WNDPROC, hinted as *const () as isize); SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(Box::new((old, hw))) as isize); }
             Edit { hwnd: h, seen: false, placed: RECT::default() }
         });
-        let hold = self.hold;
+        let hold = self.hold == Hold::All || (self.hold == Hold::New && e.placed != q);
         e.seen = !hold;
         unsafe {
             if !hold && e.placed != q {
@@ -829,6 +916,30 @@ impl Ui {
         self.scrolled(name, a, total);
     }
 
+    /// Come `list`, ma le righe hanno un nome: quelle che cambiano posto ci scivolano, le nuove sfumano dentro. `bg`: lo sfondo dietro.
+    pub fn rows(&mut self, name: &str, a: R, keys: &[u32], rh: f32, bg: Color, mut row: impl FnMut(&mut Ui, usize, R)) {
+        let n = keys.len();
+        let total = n as f32 * rh;
+        let off = self.scroll(name, a, total, rh, true);
+        let was = self.rows.remove(&id(name, 1));
+        let (k, step) = if self.motion { (1.0 - (-self.dt * 28.0).exp(), self.dt / 0.2) } else { (1.0, 1.0) };
+        let mut now = HashMap::with_capacity(n);
+        for (i, key) in keys.iter().enumerate() {
+            let goal = i as f32 * rh;
+            // La prima volta che si apre l'elenco sono già tutte al loro posto
+            let (mut y, mut on) = was.as_ref().map_or((goal, 1.0), |w| w.get(key).copied().unwrap_or((goal, 0.0)));
+            if (y - goal).abs() < 0.5 { y = goal; } else { y += (goal - y) * k; self.busy = true; }
+            if on < 1.0 { on = (on + step).min(1.0); self.busy = true; }
+            now.insert(*key, (y, on));
+            let q = r(a.x, a.y + y - off, a.w - if total > a.h { 12.0 } else { 0.0 }, rh);
+            if q.bottom() <= a.y || q.y >= a.bottom() { continue; }
+            row(self, i, q);
+            self.veil(q, bg, 1.0 - on);
+        }
+        self.rows.insert(id(name, 1), now);
+        self.scrolled(name, a, total);
+    }
+
     /// Apre una zona che scorre, alta `total`: ritorna di quanto è scesa. Si chiude con `scrolled`.
     /// `step`: quanto vale uno scatto. `keys`: risponde anche alle frecce.
     pub fn scroll(&mut self, name: &str, a: R, total: f32, step: f32, keys: bool) -> f32 {
@@ -860,15 +971,18 @@ impl Ui {
             if q.y < a.y + 8.0 { to = (off - (a.y + 8.0 - q.y)).max(0.0); } else if q.bottom() > a.bottom() - 8.0 { to = (off + q.bottom() - a.bottom() + 8.0).min(max); }
             self.busy = true;
         }
-        let track = r(a.right() - 9.0, a.y + 3.0, 6.0, a.h - 6.0);
+        // Sottile finché non serve, si allarga sotto il mouse
+        let near = self.active == grab || r(a.right() - 13.0, a.y, 13.0, a.h).has(self.mouse);
+        let wide = self.hover(grab, near);
+        let track = r(a.right() - 7.0 - 2.0 * wide, a.y + 3.0, 4.0 + 3.0 * wide, a.h - 6.0);
         let h = (a.h / total * track.h).max(28.0);
-        let zone = r(track.x - 4.0, a.y, 13.0, a.h);
+        let zone = r(a.right() - 13.0, a.y, 13.0, a.h);
         if zone.has(self.mouse) && self.input.press { self.active = grab; }
         if self.active == grab && self.input.mouse.is_some() {
             to = ((self.mouse.1 - track.y - h / 2.0) / (track.h - h) * max).clamp(0.0, max);
         }
         let off = if self.active == grab { to } else { off };
-        let c = if self.active == grab || zone.has(self.mouse) { self.th.muted } else { self.th.line };
+        let c = mix(self.th.line, self.th.muted, wide);
         self.round(r(track.x, track.y + off / max * (track.h - h), track.w, h), 3.0, Some(c), None);
         self.scroll.insert(key, to);
     }
@@ -930,7 +1044,8 @@ impl Ui {
             let over = zone.has(self.mouse);
             if over || self.active == i { self.hand = true; }
             if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); }
-            self.round(h, 4.0, Some(if over || self.active == i { th.acc_hover } else { th.acc }), None);
+            let lit = self.hover(i, over || self.active == i);
+            self.round(h.inset(-lit, -lit), 4.0, Some(mix(th.acc, th.acc_hover, lit)), None);
             self.fill(r(h.x + 5.0, h.y + h.h / 2.0 - 8.0, 2.0, 16.0), 0xFFFFFF);
             self.ring(i, h, 4.0);
             let drag = self.active == i && self.input.mouse.is_some();
@@ -979,11 +1094,45 @@ impl Drop for Ui {
     }
 }
 
+/// Posa sullo schermo una finestrella con l'ombra: quello che ha disegnato `ui`, all'opacità `alpha`.
+pub fn lay(h: HWND, ui: &mut Ui, at: Option<POINT>, alpha: f32) {
+    let z = SIZE { cx: ui.px.0, cy: ui.px.1 };
+    unsafe { let _ = UpdateLayeredWindow(h, None, at.as_ref().map(|p| p as *const _), Some(&z), Some(ui.canvas()), Some(&POINT::default()), COLORREF(0), Some(&blend(alpha)), ULW_ALPHA); }
+}
+
+fn blend(alpha: f32) -> BLENDFUNCTION { BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: (255.0 * alpha.clamp(0.0, 1.0)) as u8, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() } }
+
+/// Cambia solo opacità e posto di una finestrella già disegnata: non costa quasi niente.
+pub fn veil_window(h: HWND, at: Option<POINT>, alpha: f32) {
+    unsafe { let _ = UpdateLayeredWindow(h, None, at.as_ref().map(|p| p as *const _), None, None, None, COLORREF(0), Some(&blend(alpha)), ULW_ALPHA); }
+}
+
+const OUT: f32 = 110.0;
+
+/// Chiude una finestrella lasciandola svanire da sola: da subito non prende più né clic né tasti. `plain`: opaca, senza ombra.
+pub fn fade_away(h: HWND, plain: bool) {
+    unsafe {
+        if !motion() || !IsWindowVisible(h).as_bool() { let _ = DestroyWindow(h); return; }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as isize);
+        // Nella memoria della finestra: quando è iniziato e di che tipo è
+        SetWindowLongPtrW(h, GWLP_USERDATA, (windows::Win32::System::SystemInformation::GetTickCount64() as isize) << 1 | plain as isize);
+        SetTimer(Some(h), 1, 15, Some(fading));
+    }
+}
+
+unsafe extern "system" fn fading(h: HWND, _: u32, _: usize, _: u32) {
+    let d = GetWindowLongPtrW(h, GWLP_USERDATA);
+    let t = (windows::Win32::System::SystemInformation::GetTickCount64() as isize - (d >> 1)) as f32 / OUT;
+    if t >= 1.0 { let _ = DestroyWindow(h); }
+    else if d & 1 == 1 { let _ = SetLayeredWindowAttributes(h, COLORREF(0), (255.0 * (1.0 - t)) as u8, LWA_ALPHA); }
+    else { veil_window(h, None, 1.0 - t); }
+}
+
 unsafe extern "system" fn hinted(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some((old, hint)) = (GetWindowLongPtrW(h, GWLP_USERDATA) as *const (isize, Vec<u16>)).as_ref() else { return DefWindowProcW(h, m, wp, lp) };
     let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(*old), h, m, wp, lp);
-    if m == WM_PAINT && GetWindowTextLengthW(h) == 0 {
-        let dc = GetDC(Some(h));
+    if (m == WM_PAINT || m == WM_PRINTCLIENT) && GetWindowTextLengthW(h) == 0 {
+        let dc = if m == WM_PAINT { GetDC(Some(h)) } else { HDC(wp.0 as *mut _) };
         let f = SendMessageW(h, WM_GETFONT, None, None);
         let old = SelectObject(dc, HGDIOBJ(f.0 as *mut _));
         let mut q = RECT::default();
@@ -994,7 +1143,7 @@ unsafe extern "system" fn hinted(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
         q.left += 1;
         DrawTextW(dc, &mut t, &mut q, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(dc, old);
-        ReleaseDC(Some(h), dc);
+        if m == WM_PAINT { ReleaseDC(Some(h), dc); }
     }
     r
 }
