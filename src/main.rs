@@ -76,8 +76,8 @@ thread_local! {
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
     /// Tentativi rimasti per il controllo dopo l'avvio del PC: internet può metterci un po' ad arrivare
     static BOOT: Cell<u8> = const { Cell::new(0) };
-    /// La versione nuova di cui si è già avvisato: basta una volta per accensione
-    static TOLD: RefCell<String> = const { RefCell::new(String::new()) };
+    /// La versione nuova di cui dice il pallino sull'icona vicino all'orologio, vuota se non c'è
+    static OUT: RefCell<String> = const { RefCell::new(String::new()) };
     /// Il posto di istanza unica: durante un aggiornamento passa alla versione nuova
     static ONLY: Cell<HANDLE> = const { Cell::new(HANDLE(std::ptr::null_mut())) };
     /// Il mouse si è mosso: serve un fotogramma, ma uno solo per tutti i movimenti in coda
@@ -169,6 +169,7 @@ fn main() {
         DragAcceptFiles(hwnd, true);
         paint_frame(hwnd, th);
         dress(hwnd);
+        out_now();
         tray(hwnd, NIM_ADD);
         if with(|a| a.cfg.swept != update::MINE) == Some(true) { SetTimer(Some(hwnd), T_SWEEP, 6000, None); }
         if !files.is_empty() { with(|a| a.route(Load::Files(files), true)); }
@@ -199,13 +200,8 @@ unsafe fn alone() -> bool {
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 /// Quando apri la finestra guarda se è uscita una versione nuova, al massimo una volta all'ora. Si spegne da Impostazioni.
-fn check_on_show(h: HWND) {
-    match with(|a| a.cfg.auto_check.then(|| update::due(a.cfg.checked, now()))).flatten() {
-        Some(true) => ask_news(),
-        // Vista poco fa, prima che l'app si riaprisse
-        Some(false) => tell_news(h),
-        None => {}
-    }
+fn check_on_show() {
+    if with(|a| a.cfg.auto_check && update::due(a.cfg.checked, now())) == Some(true) { ask_news(); }
 }
 
 /// Un minuto dopo l'avvio del PC, anche con la finestra chiusa. Se intanto si è già controllato non serve più.
@@ -215,13 +211,10 @@ fn check_on_boot() {
     if go { ask_news(); }
 }
 
-/// Avvisa che è uscita una versione nuova, se non l'ha già fatto e se non la stai già guardando.
-fn tell_news(h: HWND) {
-    let Some(Some((v, page))) = with(|a| a.news.lock().unwrap().next.as_ref().map(|r| (r.version.clone(), a.page))) else { return };
-    if TOLD.with(|t| t.replace(v.clone())) == v { return; }
-    let seen = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-    if float::is_open() || (seen && page == SETTINGS) { return; }
-    overlay::toast(&format!("È uscita la {v}: {}premi le due frecce in basso a sinistra", if seen { "" } else { "apri Multi-Tool e " }), None);
+/// Tiene in pari `OUT`. true se è cambiata.
+fn out_now() -> bool {
+    let Some(v) = with(|a| a.news.lock().unwrap().next.as_ref().map(|r| r.version.clone()).unwrap_or_default()) else { return false };
+    OUT.with(|o| o.replace(v.clone())) != v
 }
 fn ask_news() { if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
 
@@ -236,7 +229,8 @@ fn news_came(h: HWND) {
         a.cfg.save();
         true
     });
-    if ok == Some(true) { tell_news(h); } else if BOOT.with(|b| b.get()) > 0 { unsafe { SetTimer(Some(h), T_BOOT, 300_000, None); } }
+    if out_now() { tray(h, NIM_MODIFY); }
+    if ok != Some(true) && BOOT.with(|b| b.get()) > 0 { unsafe { SetTimer(Some(h), T_BOOT, 300_000, None); } }
 }
 
 /// La versione nuova è pronta: appena non c'è niente in corso prende il posto di questa.
@@ -401,8 +395,10 @@ fn save_keys() {
 fn tray(h: HWND, action: NOTIFY_ICON_MESSAGE) {
     unsafe {
         let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
-        d.hIcon = win::logo(GetSystemMetrics(SM_CXSMICON), DRESS.with(|d| d.get().0));
-        for (a, b) in d.szTip.iter_mut().zip(win::wide("Multi-Tool")) { *a = b; }
+        let (z, c, out) = (GetSystemMetrics(SM_CXSMICON), DRESS.with(|d| d.get().0), OUT.with(|o| o.borrow().clone()));
+        d.hIcon = if out.is_empty() { win::logo(z, c) } else { win::logo_dot(z, c) };
+        let tip = if out.is_empty() { "Multi-Tool".to_string() } else { format!("Multi-Tool: è uscita la {out}") };
+        for (a, b) in d.szTip.iter_mut().zip(win::wide(&tip)) { *a = b; }
         let _ = Shell_NotifyIconW(action, &d);
         // Windows se ne fa una copia
         win::free_icon(d.hIcon);
@@ -435,7 +431,7 @@ fn show(h: HWND) {
     let page = with(|a| { if long && a.ask.is_none() && !a.jobs[a.page].running() && a.srv.is_none() { a.page = HOME; } a.page }).unwrap_or(HOME);
     go(h, page);
     offer_link(h);
-    check_on_show(h);
+    check_on_show();
 }
 
 /// Se hai appena copiato un link di YouTube, te lo propone (una volta sola per link).
@@ -1299,7 +1295,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let _ = KillTimer(Some(h), T_BORN);
                 update::started();
                 update::tidy(true);
-                overlay::toast(concat!("Multi-Tool è aggiornato alla ", env!("CARGO_PKG_VERSION")), None);
             }
             // Un passo di animazione: il disegno decide se ne serve un altro
             T_ANIM => { let _ = KillTimer(Some(h), T_ANIM); flush(h); }

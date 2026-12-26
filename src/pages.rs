@@ -2433,7 +2433,7 @@ impl App {
             Failed(t) => (version, t, "Riprova", false, Cmd::CheckUpdate),
             Silent => (version, "GitHub non risponde. Controlla la connessione".into(), "Riprova", false, Cmd::CheckUpdate),
             Latest => (version, "È l'ultima".into(), "Controlla", false, Cmd::CheckUpdate),
-            Unknown => (version, "Quando ne esce una nuova ti avviso".into(), "Controlla", false, Cmd::CheckUpdate),
+            Unknown => (version, "Quando ne esce una nuova si accende il pallino nella barra".into(), "Controlla", false, Cmd::CheckUpdate),
         };
         let mut room = 0.0;
         if !button.is_empty() {

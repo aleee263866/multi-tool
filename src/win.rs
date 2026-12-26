@@ -529,7 +529,34 @@ pub fn logo(z: i32, accent: u32) -> HICON {
         let i = windows::Win32::UI::Controls::LoadIconWithScaleDown(Some(inst), PCWSTR(1 as _), z, z)
             .or_else(|_| LoadImageW(Some(inst), PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0))).unwrap_or_default();
         if accent == HANDLE_RED || i.is_invalid() { return i; }
-        match recolored(i, accent) { Some(n) => { free_icon(i); n } None => i }
+        match redrawn(i, |px, w| tint(px, w, accent)) { Some(n) => { free_icon(i); n } None => i }
+    }
+}
+
+/// Il logo col pallino nell'angolo: è uscita una versione nuova.
+pub fn logo_dot(z: i32, accent: u32) -> HICON {
+    let i = logo(z, accent);
+    match unsafe { redrawn(i, |px, w| dot(px, w, dot_color(accent))) } { Some(n) => { free_icon(i); n } None => i }
+}
+
+/// Azzurro o arancio, quello che si confonde meno col manico. Si vedono tutti e due sulla barra chiara e su quella scura.
+fn dot_color(accent: u32) -> u32 {
+    let [r, g, b] = [accent >> 16 & 255, accent >> 8 & 255, accent & 255];
+    if b > r || g > r { 0xF2600C } else { 0x1E88E5 }
+}
+
+/// Un pallino in alto a destra, dove il disegno è quasi vuoto, staccato dal disegno da un filo trasparente.
+fn dot(px: &mut [u32], w: usize, color: u32) {
+    let z = w as f32;
+    let (r, gap) = (z * 0.2, (z * 0.06).max(1.0));
+    let (cx, cy) = (z - r, r);
+    for (n, p) in px.iter_mut().enumerate() {
+        let d = ((n % w) as f32 + 0.5 - cx).hypot((n / w) as f32 + 0.5 - cy);
+        // Quanto del pixel sta dentro un cerchio, col bordo morbido
+        let inside = |r: f32| (r - d + 0.5).clamp(0.0, 1.0);
+        let on = inside(r);
+        if on > 0.0 { *p = ((on * 255.0).round() as u32) << 24 | color; }
+        else { *p = (((*p >> 24) as f32 * (1.0 - inside(r + gap))).round() as u32) << 24 | *p & 0xFFFFFF; }
     }
 }
 
@@ -537,7 +564,8 @@ pub fn logo(z: i32, accent: u32) -> HICON {
 const HANDLE_RED: u32 = 0xCF2C31;
 const DRAWN_RED: [f32; 3] = [212.0, 43.0, 48.0];
 
-unsafe fn recolored(i: HICON, accent: u32) -> Option<HICON> {
+/// La stessa icona, coi pixel passati a `edit` insieme alla larghezza.
+unsafe fn redrawn(i: HICON, edit: impl Fn(&mut [u32], usize)) -> Option<HICON> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, GetIconInfo, ICONINFO};
     let mut info = ICONINFO::default();
@@ -554,7 +582,7 @@ unsafe fn recolored(i: HICON, accent: u32) -> Option<HICON> {
         ReleaseDC(None, dc);
         // Senza trasparenza non è il nostro disegno: meglio lasciarlo com'è
         if got == h && px.iter().any(|p| p >> 24 != 0) {
-            tint(&mut px, w as usize, accent);
+            edit(&mut px, w as usize);
             let mut bits = std::ptr::null_mut();
             if let Ok(color) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
@@ -622,6 +650,23 @@ mod tests {
             assert_eq!(px[40] & 0xFFFFFF, c);
             assert!(crate::ui::contrast(px[0] & 0xFFFFFF, c) > 2.0);
         }
+    }
+
+    #[test]
+    fn pallino_sul_logo() {
+        for z in [16usize, 20, 24, 32] {
+            let mut px = vec![0xFFD42B30u32; z * z];
+            dot(&mut px, z, 0x1E88E5);
+            let at = |x: usize, y: usize| px[y * z + x];
+            let c = (z as f32 * 0.2) as usize;
+            assert_eq!(at(z - 1 - c, c), 0xFF1E88E5);
+            // Il resto del disegno non cambia
+            assert_eq!([at(0, 0), at(z / 4, z / 2)], [0xFFD42B30; 2]);
+            // Tra i due c'è il filo trasparente: è di un pixel, e a cavallo di due diventa mezzo e mezzo
+            assert!((0..z).any(|x| at(x, c) >> 24 <= 128), "{z}");
+        }
+        for (_, a) in crate::ui::ACCENTS { assert!(crate::ui::contrast(dot_color(a), 0xF3F3F3) > 2.5 && crate::ui::contrast(dot_color(a), 0x202020) > 3.0); }
+        assert_eq!([dot_color(0x2563C9), dot_color(0xCF2C31), dot_color(0xB4530A)], [0xF2600C, 0x1E88E5, 0x1E88E5]);
     }
 
     #[test]
