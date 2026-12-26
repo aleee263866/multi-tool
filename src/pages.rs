@@ -1241,7 +1241,7 @@ impl App {
         let look = self.news_now();
         let out = match &look { float::News::Out(v, ..) => Some(v.clone()), _ => None };
         let turning = matches!(look, float::News::Asking | float::News::Busy(..));
-        let icons = [ic::SETTINGS, ic::SUN, ic::REFRESH_CW, ic::HISTORY];
+        let icons = [ic::SETTINGS, if th.dark { ic::MOON } else { ic::SUN }, ic::REFRESH_CW, ic::HISTORY];
         let names = ["Impostazioni".to_string(), "Tema e colore".into(), out.as_ref().map_or("Aggiornamenti".into(), |v| format!("È uscita la {v}")), "Ultimi file".into()];
         for (k, ((hv, v, over, _), name)) in keys.iter().zip(names).enumerate() {
             let a = foot(k);
@@ -1317,8 +1317,12 @@ impl App {
         let n = self.news.lock().unwrap().clone();
         let st = self.jobs[UPDATE].state();
         if st.running { return Busy(st.text, st.progress); }
+        // Scaricata un attimo fa: `ready` e l'installazione arrivano col prossimo messaggio
+        if !st.error && !st.files.is_empty() { return Busy(format!("Installo la {}...", st.text), 1.0); }
         if self.ready.is_some() { return Ready(if self.srv.is_some() { "Pronta: si installa appena spegni la condivisione col telefono" } else if !self.photos().is_empty() { "Pronta: si installa appena salvi o togli le foto arrivate dal telefono" } else { "Pronta: si installa appena finisce il lavoro in corso" }); }
-        if n.asking { return Asking; }
+        // Se le novità di una versione si sanno già si vedono subito, e la risposta le cambia solo se ne è uscita un'altra.
+        // Di quella vista nei giorni scorsi si ricorda solo il numero
+        if n.asking && n.next.as_ref().is_none_or(|r| r.size == 0) { return Asking; }
         if let Some(v) = n.next { return Out(v.version, v.size, v.notes, st.error.then_some(st.text)); }
         if st.error { return Failed(st.text); }
         match n.ok { None => Unknown, Some(true) => Latest, Some(false) => Silent }
@@ -2321,7 +2325,7 @@ impl App {
 
     fn general(&mut self, area: R) {
         const RH: f32 = 48.0;
-        let more = PALETTE * self.ui.anim(id("tavolozza", 0), self.tint.open as u32 as f32, 170.0);
+        let more = PALETTE * self.ui.glide(id("tavolozza", 0), self.tint.open as u32 as f32, 220.0).0;
         let total = (7.0 + self.loose as u8 as f32) * RH + 3.0 * (25.0 + 14.0) + 38.0 + 16.0 + more;
         let th = self.ui.th;
         // Quando scorre arriva fino al bordo della finestra
@@ -2343,10 +2347,16 @@ impl App {
             None => {}
         }
         self.label(q[1], "Colore", &over.map_or_else(|| color_name(accent), swatch_name), room);
-        // Mentre si apre c'è solo lo spazio: quello che ci va dentro sfuma quando è arrivato
-        let full = more >= PALETTE - 0.5;
-        let e = self.ui.appear(id("tavolozza", 1), full, 150.0);
-        if full { self.palette(r(q[1].x, q[1].bottom(), q[1].w, PALETTE - 16.0), area, e); }
+        // Lo spazio crescendo la scopre, e intanto lei si accende. Lo stesso al contrario quando si chiude
+        if more > 0.0 {
+            let was = self.ui.clip_to(r(q[1].x - 4.0, q[1].bottom(), q[1].w + 8.0, more));
+            // La casella del codice è di Windows e non si taglia: finché lo spazio si muove si vede solo il suo disegno
+            let hold = self.ui.hold;
+            if more < PALETTE { self.ui.hold = Hold::All; }
+            self.palette(r(q[1].x, q[1].bottom(), q[1].w, PALETTE - 16.0), area, more / PALETTE);
+            self.ui.hold = hold;
+            self.ui.set_clip(was);
+        }
 
         let (q, y) = self.group(b, y, "Windows", 3 + self.loose as usize, RH);
         let on = self.autostart;
@@ -2364,7 +2374,7 @@ impl App {
 
         let (q, y) = self.group(b, y, "Aggiornamenti", 2, RH);
         let on = self.cfg.auto_check;
-        if self.toggle(q[0], "Controllo automatico", "All'avvio del PC e quando apri la finestra", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
+        if self.toggle(q[0], "Controllo automatico", "All'avvio del PC, quando apri la finestra e ogni 3 ore", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
         self.updates(q[1]);
 
         let (c, x) = self.btn(id("quit", 0), b.x, y, 38.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));

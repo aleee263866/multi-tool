@@ -22,6 +22,9 @@ const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
 const NEWS_W: f32 = 340.0;
 const LOOK_W: f32 = 6.0 * SWATCH + 28.0 + 36.0;
+/// Alto quanto tema e colori pronti, e quanto cresce con la tavolozza
+const LOOK_H: f32 = 160.0;
+const TINT_H: f32 = 186.0;
 /// Righe degli ultimi file: quanto sono alte, e quante se ne vedono senza scorrere
 const FILE: f32 = 50.0;
 const SEEN: usize = 6;
@@ -177,7 +180,12 @@ fn render(i: Input) {
 impl Float {
     /// Disegna e mostra. Some: va chiuso, con quella scelta.
     fn frame(&mut self, i: Input, fresh: Option<Fresh>) -> Option<u32> {
-        if let (Body::Look { last, .. }, Some(Fresh::Look(n))) = (&mut self.body, &fresh) { *last = *n; self.ui.th = n.th; }
+        if let (Body::Look { last, .. }, Some(Fresh::Look(n))) = (&mut self.body, &fresh) {
+            // Il riquadro sfuma nei colori nuovi insieme alla finestra. Mentre si trascina nella tavolozza no: li segue
+            if n.th != self.ui.th && !self.ui.dragging() { self.ui.snap(); self.ui.together(); self.ui.melt(260.0); }
+            *last = *n;
+            self.ui.th = n.th;
+        }
         if let (Body::News { last, since, .. }, Some(Fresh::News(n))) = (&mut self.body, fresh) {
             // Un controllo che dura un lampo farebbe solo sfarfallare: si vede almeno per un attimo
             let wait = *last == News::Asking && n != News::Asking && since.elapsed().as_millis() < 650;
@@ -190,18 +198,19 @@ impl Float {
         if self.ui.px == (0, 0) { self.ui.begin(8, 8, Input::default()); }
         let (w, h) = self.size();
         // Tra un controllo e la sua risposta il riquadro cresce, non salta
-        let goal = h;
-        let h = self.ui.anim(id("alto", 0), goal, 170.0);
+        let (h, moving) = self.ui.glide(id("alto", 0), h, 220.0);
         let s = self.ui.s;
         let px = |v: f32| (v * s).round() as i32;
         let (pw, ph) = (px(w + 2.0 * M), px(h + 2.0 * M));
         self.ui.begin(pw, ph, i);
+        self.ui.busy |= moving;
         let a = r(M, M, w, h);
         let th = self.ui.th;
         // Tutto del colore del bordo: così sugli angoli non traspare altro
         self.ui.fill(r(0.0, 0.0, w + 2.0 * M, h + 2.0 * M), th.line);
         self.ui.round(a, 11.0, Some(th.card), Some((th.line, 1.0)));
-        let choice = match &self.body { Body::Menu { .. } => self.draw_menu(a), Body::News { .. } => self.draw_news(a), Body::Look { .. } => self.draw_look(a, h == goal), Body::Files(_) => self.draw_files(a) };
+        let choice = match &self.body { Body::Menu { .. } => self.draw_menu(a), Body::News { .. } => self.draw_news(a), Body::Look { .. } => self.draw_look(a), Body::Files(_) => self.draw_files(a) };
+        self.ui.dissolve(a);
         self.ui.end();
         self.ui.cut_out(a, 11.0, M);
         let e = self.ui.since(self.born, 0.0, 130.0);
@@ -238,7 +247,7 @@ impl Float {
                 }
                 (w, h)
             }
-            Body::Look { wide, .. } => (LOOK_W, if *wide { 346.0 } else { 160.0 }),
+            Body::Look { wide, .. } => (LOOK_W, if *wide { LOOK_H + TINT_H } else { LOOK_H }),
             Body::Files(v) => (NEWS_W, if v.is_empty() { 68.0 } else { 50.0 + v.len().min(SEEN) as f32 * FILE }),
             Body::News { last, .. } => {
                 let last = last.clone();
@@ -356,8 +365,7 @@ impl Float {
         None
     }
 
-    /// `full`: il riquadro ha finito di crescere.
-    fn draw_look(&mut self, a: R, full: bool) -> Option<u32> {
+    fn draw_look(&mut self, a: R) -> Option<u32> {
         let Body::Look { last, at, wide, .. } = &mut self.body else { return None };
         let (ui, th, accent) = (&mut self.ui, last.th, last.accent);
         let (x, w) = (a.x + 18.0, a.w - 36.0);
@@ -372,17 +380,19 @@ impl Float {
         ui.text(r(x + 60.0, a.y + 86.0, w - 60.0, 20.0), &over.map_or_else(|| color_name(accent), swatch_name), 13.0, 400, th.muted, Align::Right);
         match click.map(|n| ACCENTS.get(n)) {
             Some(Some(c)) => if c.1 != accent { chosen = Some(ACCENT | c.1); },
-            Some(None) => *wide ^= true,
+            // La misura nuova la vede il prossimo fotogramma: va chiesto, o il riquadro resta fermo finché non muovi il mouse
+            Some(None) => { *wide ^= true; ui.busy = true; }
             None => {}
         }
-        // Mentre si apre c'è solo lo spazio: la tavolozza sfuma dentro quando è arrivato
-        let on = *wide && full;
-        let e = ui.appear(id("tavolozza", 0), on, 150.0);
-        if on {
+        // Il riquadro crescendo la scopre, e intanto lei si accende. Lo stesso al contrario quando si chiude
+        let e = ((a.h - LOOK_H) / TINT_H).clamp(0.0, 1.0);
+        if e > 0.0 {
+            let was = ui.clip_to(r(a.x, a.y, a.w, a.h - 1.0));
             let q = r(x, a.y + 158.0, w, 170.0);
             let (new, done) = ui.tint(q, at, accent);
             if let Some(c) = new { if done { chosen = Some(TINT_DONE | c); } else if c != accent { chosen = Some(TINT | c); } }
             ui.veil(q.inset(-4.0, -4.0), th.card, 1.0 - e);
+            ui.set_clip(was);
         }
         chosen
     }

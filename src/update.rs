@@ -29,6 +29,8 @@ pub struct Release { pub version: String, sha: String, pub size: u64, pub notes:
 #[derive(Clone, Default)]
 pub struct News {
     pub asking: bool,
+    /// È appena arrivata una risposta, ancora da segnare
+    pub fresh: bool,
     /// Uscita e più nuova di questa
     pub next: Option<Release>,
     /// Com'è andato l'ultimo controllo: None se non ce n'è stato uno in questa sessione
@@ -47,6 +49,49 @@ pub fn newer(v: &str) -> bool { matches!((number(v), number(MINE)), (Some(a), So
 
 /// È passata almeno un'ora dall'ultimo controllo riuscito? Se l'orologio è tornato indietro, sì.
 pub fn due(checked: u64, now: u64) -> bool { checked > now || now - checked >= 3600 }
+
+/// Ogni quanto si chiede a GitHub mentre l'app sta vicino all'orologio, in secondi
+const EVERY: u64 = 3 * 3600;
+/// La sveglia non dorme mai più di così: una sospensione del PC la ferma, e deve accorgersene poco dopo il risveglio
+const LONGEST: u64 = 30 * 60;
+
+/// La sveglia dei controlli da sola. Quando suona costa solo questo conto: la rete si usa solo se è il momento.
+#[derive(Clone, Copy, Default)]
+pub struct Watch {
+    /// Partita col PC, e quel primo controllo non è ancora riuscito
+    boot: bool,
+    fails: u32,
+    /// Dopo un tentativo a vuoto: prima di quest'ora non si riprova
+    hold: u64,
+}
+
+impl Watch {
+    /// L'app è partita insieme al PC
+    pub fn boot() -> Watch { Watch { boot: true, ..Default::default() } }
+
+    /// Fra quanti secondi riguardare. None: adesso si chiede. `out`: una versione nuova è già stata trovata.
+    /// `away` si guarda solo se serve: PC bloccato, nessuno davanti, o qualcosa a schermo intero.
+    pub fn nap(&self, checked: u64, now: u64, out: bool, away: impl FnOnce() -> bool) -> Option<u64> {
+        // Il pallino è già acceso: non c'è altro da sapere
+        if out && !self.boot { return Some(LONGEST); }
+        // Se l'orologio è tornato indietro quello che è segnato non vale più
+        let left = |from: u64, long: u64| if from > now { 0 } else { (from + long).saturating_sub(now) };
+        let mut wait = if self.boot { 0 } else { left(checked, EVERY) };
+        if self.hold > now && self.hold - now <= EVERY { wait = wait.max(self.hold - now); }
+        if wait > 0 { return Some(wait.min(LONGEST)); }
+        away().then_some(10 * 60)
+    }
+
+    /// Com'è andata. Senza rete si aspetta sempre di più: 5 minuti, 15, 45, poi ogni 3 ore.
+    pub fn answered(&mut self, ok: bool, now: u64) {
+        if ok { *self = Watch::default(); return; }
+        self.hold = now + (300 * 3u64.pow(self.fails.min(4))).min(EVERY);
+        self.fails += 1;
+    }
+
+    /// Il PC si è appena svegliato: la rete può essere tornata.
+    pub fn woke(&mut self) { self.hold = 0; self.fails = 0; }
+}
 
 fn parse(t: &str) -> Option<Release> {
     let mut l = t.trim_start_matches('\u{feff}').lines().map(str::trim);
@@ -78,6 +123,7 @@ pub fn ask(news: &Shared, done: fn(bool)) {
         {
             let mut n = news.lock().unwrap();
             n.asking = false;
+            n.fresh = true;
             n.ok = Some(ok);
             // Senza risposta resta quello che si sapeva già
             if ok { n.next = r.filter(|r| newer(&r.version)); }
@@ -205,6 +251,35 @@ mod tests {
     fn once_an_hour() {
         assert!(due(0, 1_000_000) && due(1_000_000, 1_003_600) && due(2_000_000, 1_000_000));
         assert!(!due(1_000_000, 1_000_000) && !due(1_000_000, 1_003_599));
+    }
+
+    #[test]
+    fn sveglia() {
+        let (t, h, here) = (1_000_000, 3600, || false);
+        let mut w = Watch::default();
+        // Appena controllato: dorme, ma mai più di mezz'ora. Verso le 3 ore dorme solo quanto manca
+        assert_eq!(w.nap(t, t, false, here), Some(LONGEST));
+        assert_eq!(w.nap(t, t + 3 * h - 60, false, here), Some(60));
+        assert_eq!(w.nap(t, t + 3 * h, false, here), None);
+        // Mai controllato, o l'orologio è tornato indietro
+        assert_eq!((w.nap(0, t, false, here), w.nap(t + h, t, false, here)), (None, None));
+        // Già trovata: non chiede più. Nessuno davanti: rimanda di poco
+        assert_eq!(w.nap(0, t, true, here), Some(LONGEST));
+        assert_eq!(w.nap(0, t, false, || true), Some(600));
+        // All'avvio del PC chiede anche se ha controllato da poco o ne conosce già una
+        w.boot = true;
+        assert_eq!((w.nap(t, t, false, here), w.nap(t, t, true, here)), (None, None));
+        // Senza rete le attese si allungano, fino a 3 ore
+        for m in [5, 15, 45, 135, 180, 180] {
+            w.answered(false, t);
+            assert_eq!(w.nap(0, t, false, here), Some((m * 60).min(LONGEST)));
+            assert!(w.nap(0, t + m * 60 - 1, false, here).is_some());
+            assert_eq!(w.nap(0, t + m * 60, false, here), None);
+        }
+        w.woke();
+        assert_eq!(w.nap(0, t, false, here), None);
+        w.answered(true, t);
+        assert!(!w.boot);
     }
 
     #[test]
