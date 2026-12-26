@@ -231,7 +231,7 @@ struct Panel {
     hwnd: HWND, ui: Ui, what: What, step: Step, born: Instant,
     /// Quando il lavoro finisce lascia qui com'è andata
     out: Arc<Mutex<Option<Done>>>,
-    logo: HICON, logo_px: i32,
+    logo: HICON, logo_px: i32, accent: Color,
     /// Basta aprire quella che c'è
     ready: bool,
     size: u64,
@@ -261,8 +261,9 @@ unsafe fn window(o: Order) -> i32 {
         if let Ok(h) = FindWindowW(w!("MultiToolSetup"), None) { let _ = SetForegroundWindow(h); }
         return 0;
     }
+    let cfg = Config::load();
     let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("MultiToolSetup"), hIcon: win::logo(64), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: w!("MultiToolSetup"), hIcon: win::logo(64, cfg.accent), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
     RegisterClassW(&wc);
     // Al centro dello schermo dove sta il mouse
     let mut p = POINT::default();
@@ -277,14 +278,13 @@ unsafe fn window(o: Order) -> i32 {
     let (w, h) = pixels(s, o.what);
     let title = if o.what == What::Install { w!("Installa Multi-Tool") } else { w!("Disinstalla Multi-Tool") };
     let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("MultiToolSetup"), title, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, (q.left + q.right - w) / 2, (q.top + q.bottom - h) / 2, w, h, None, None, Some(inst), None) else { return 1 };
-    let cfg = Config::load();
     let th = theme(match cfg.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, cfg.accent);
     let mut ui = Ui::bare(hwnd, s, th);
     // Invio preme subito il pulsante
     ui.focus = id("setup", 0);
     let size = if o.what == What::Install { std::env::current_exe().and_then(std::fs::metadata).map_or(0, |m| m.len()) } else { places::weight(&win::local_data()) };
     let ready = o.what == What::Install && already();
-    BOX.with(|b| *b.borrow_mut() = Some(Panel { hwnd, ui, what: o.what, step: Step::Ask, born: Instant::now(), out: Default::default(), logo: HICON::default(), logo_px: 0, ready, size, all: o.all, was: std::mem::discriminant(&Step::Ask) }));
+    BOX.with(|b| *b.borrow_mut() = Some(Panel { hwnd, ui, what: o.what, step: Step::Ask, born: Instant::now(), out: Default::default(), logo: HICON::default(), logo_px: 0, accent: cfg.accent, ready, size, all: o.all, was: std::mem::discriminant(&Step::Ask) }));
     if o.now { with(|b| b.go()); }
     render(Input::default());
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -381,7 +381,7 @@ impl Panel {
             self.ui.fade(1.0);
         }
         let px = (Z * self.ui.s).round() as i32;
-        if self.logo_px != px { win::free_icon(std::mem::replace(&mut self.logo, win::logo(px))); self.logo_px = px; }
+        if self.logo_px != px { win::free_icon(std::mem::replace(&mut self.logo, win::logo(px, self.accent))); self.logo_px = px; }
         self.ui.app_icon(cx - Z / 2.0, cy - Z / 2.0, Z, self.logo);
         // Finito: la spunta compare sull'angolo del logo
         if let Step::Good(t) = self.step {
@@ -459,7 +459,7 @@ impl Panel {
         let (cx, cy) = (a.x + 25.0, a.y + a.h / 2.0);
         self.ui.round(r(cx - 9.0, cy - 9.0, 18.0, 18.0), 9.0, Some(mix(th.card, th.acc, k)), Some((mix(th.muted, th.acc, k), 1.0)));
         let q = 4.0 * k;
-        if q > 0.3 { self.ui.round(r(cx - q, cy - q, 2.0 * q, 2.0 * q), q, Some(0xFFFFFF), None); }
+        if q > 0.3 { self.ui.round(r(cx - q, cy - q, 2.0 * q, 2.0 * q), q, Some(th.on_acc), None); }
         self.ui.text(r(a.x + 48.0, a.y + 9.0, a.w - 58.0, 21.0), t, 14.0, 600, th.text, Align::Left);
         self.ui.text(r(a.x + 48.0, a.y + 30.0, a.w - 58.0, 18.0), sub, 12.5, 400, th.muted, Align::Left);
         self.ui.outline(i, a, 10.0);

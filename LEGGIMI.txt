@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.2
+MULTI-TOOL 1.5.3
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -27,6 +27,15 @@ Tasto destro su un titolo: Rinomina, Nuova sezione, Elimina (i suoi strumenti pa
 Tasto destro su uno strumento, "Nascondi" per togliere quelli che non usi. Per farli tornare: Home, "Personalizza".
 Lì c'è anche "Ripristina", che rimette tutto come all'inizio.
 
+TRASCRIZIONE DEI VIDEO YOUTUBE
+YouTube, incolla il link, "Trascrizione". Prende i sottotitoli scritti dall'autore; se non ci sono, quelli automatici
+di YouTube, ripuliti da ripetizioni e righe spezzate. "Segna i minuti" mette l'orario davanti a ogni capoverso.
+Se un video non ha sottotitoli te lo dice: senza quelli non può trascriverlo.
+
+IL COLORE
+Impostazioni, Generali, "Colore": sei pronti, e l'ultimo pulsante apre la tavolozza, dove puoi anche scrivere il codice.
+Il coltellino lo segue nell'app, nella barra delle applicazioni e vicino all'orologio. L'icona del file resta rossa.
+
 PULIZIA DISCO
 Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi solo quelli fermi da almeno
 una settimana; quelli che non so di chi siano partono senza spunta.
@@ -51,6 +60,8 @@ Se non lo installi, "Parte con Windows" e "Menu Invia a" ricordano la posizione 
 I FILE DELL'APP SUL PC
 Impostazioni, "File sul PC", mostra tutto quello che l'app tiene sul computer: dove sta, quanto pesa, un pulsante
 per aprire la cartella e il cestino per togliere i componenti. Se poi servono, si riscaricano da soli.
+I resti delle versioni vecchie li toglie da solo dopo un aggiornamento. Se una cartella potrebbe essere di un tuo
+yt-dlp o Deno, la lascia stare.
 
 COMPONENTI
 Video, audio e immagini: yt-dlp, ffmpeg e Deno, da GitHub (circa 160 MB). Testo: PP-OCRv6 e ONNX Runtime,

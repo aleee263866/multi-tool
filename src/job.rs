@@ -111,10 +111,9 @@ pub fn has_ffmpeg() -> bool {
     let d = tools_dir();
     d.join("ffmpeg.exe").exists() && d.join("ffprobe.exe").exists()
 }
-pub fn has_youtube() -> bool {
-    let d = tools_dir();
-    has_ffmpeg() && d.join("yt-dlp.exe").exists() && d.join("deno.exe").exists()
-}
+/// Per leggere un video, sottotitoli compresi, ffmpeg non serve
+pub fn has_captions() -> bool { let d = tools_dir(); d.join("yt-dlp.exe").exists() && d.join("deno.exe").exists() }
+pub fn has_youtube() -> bool { has_ffmpeg() && has_captions() }
 
 const YTDLP_SUM: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 const FFMPEG_SUM: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/checksums.sha256";
@@ -234,6 +233,10 @@ pub fn need_ffmpeg(job: &Job) -> Result<(), String> {
 
 pub fn need_youtube(job: &Job) -> Result<(), String> {
     need_ffmpeg(job)?;
+    need_captions(job)
+}
+
+pub fn need_captions(job: &Job) -> Result<(), String> {
     let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
     let d = tools_dir();
     if !d.join("yt-dlp.exe").exists() { get_checked(job, YTDLP, YTDLP_SUM, &d.join("yt-dlp.exe"), "yt-dlp")?; }
@@ -393,27 +396,8 @@ pub fn parse_time(s: &str) -> Result<Option<f64>, String> {
 
 pub fn youtube(job: &Job, urls: Vec<String>, v: Video) -> Res {
     need_youtube(job)?;
-    let n = urls.len();
-    let (mut files, mut errors, mut last) = (vec![], vec![], String::new());
-    let mut updated = false;
-    for (i, u) in urls.iter().enumerate() {
-        let tag = if n > 1 { format!("{} di {n}. ", i + 1) } else { String::new() };
-        let mut r = ytdlp(job, u, &v, &tag);
-        if matches!(&r, Err(e) if e != CANCELLED) && !updated {
-            // YouTube cambia spesso: se c'è una versione nuova di yt-dlp, aggiorna e riprova una volta
-            updated = true;
-            job.set(-1.0, "Non è andata: cerco un aggiornamento...");
-            let mut new = false;
-            run(job, tool("yt-dlp.exe").arg("-U"), |l| new |= l.contains("Updated yt-dlp"))?;
-            if new { r = ytdlp(job, u, &v, &tag); }
-        }
-        match r {
-            Ok((t, f)) => { last = t; files.extend(f); }
-            // Annullando, i video già finiti restano
-            Err(e) if e == CANCELLED => return Err(e),
-            Err(e) => errors.push(if n > 1 { format!("Link {}: {e}", i + 1) } else { e }),
-        }
-    }
+    let mut last = String::new();
+    let (files, errors) = each_link(job, &urls, |tag, u| ytdlp(job, u, &v, tag).map(|(t, f)| { last = t; f }))?;
     let mut t = match files.len() { 0 => String::new(), 1 => last, k => format!("Fatto: {k} file") };
     if !errors.is_empty() {
         if !t.is_empty() { t += ". "; }
@@ -422,8 +406,42 @@ pub fn youtube(job: &Job, urls: Vec<String>, v: Video) -> Res {
     if files.is_empty() { Err(t) } else { Ok((t, files)) }
 }
 
+/// Un link alla volta, senza fermarsi se uno non va. Ritorna quello che ha raccolto e gli errori.
+pub fn each_link<T>(job: &Job, urls: &[String], mut one: impl FnMut(&str, &str) -> Result<Vec<T>, String>) -> Result<(Vec<T>, Vec<String>), String> {
+    let n = urls.len();
+    let (mut out, mut errors) = (vec![], vec![]);
+    let mut updated = false;
+    for (i, u) in urls.iter().enumerate() {
+        let tag = if n > 1 { format!("{} di {n}. ", i + 1) } else { String::new() };
+        let mut r = one(&tag, u);
+        if matches!(&r, Err(e) if e != CANCELLED && e != crate::script::NONE) && !updated {
+            // YouTube cambia spesso: se c'è una versione nuova di yt-dlp, aggiorna e riprova una volta
+            updated = true;
+            job.set(-1.0, "Non è andata: cerco un aggiornamento...");
+            let mut new = false;
+            run(job, tool("yt-dlp.exe").arg("-U"), |l| new |= l.contains("Updated yt-dlp"))?;
+            if new { r = one(&tag, u); }
+        }
+        match r {
+            Ok(f) => out.extend(f),
+            // Annullando, i video già finiti restano
+            Err(e) if e == CANCELLED => return Err(e),
+            Err(e) => errors.push(if n > 1 { format!("Link {}: {e}", i + 1) } else { e }),
+        }
+    }
+    Ok((out, errors))
+}
+
 /// Cartella di lavoro che sparisce sempre, anche se si annulla: niente file a metà in giro.
-struct Work(PathBuf);
+pub struct Work(pub PathBuf);
+impl Work {
+    /// `name`: come comincia il nome della cartella. Lo riconosce `places`, se un giorno resta indietro.
+    pub fn new(dir: &Path, name: &str) -> Result<Work, String> {
+        let w = Work(dir.join(format!("{name}{}", std::process::id())));
+        std::fs::create_dir_all(&w.0).map_err(disk_error)?;
+        Ok(w)
+    }
+}
 impl Drop for Work {
     fn drop(&mut self) {
         for _ in 0..10 {
@@ -435,8 +453,7 @@ impl Drop for Work {
 
 fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     let (audio, height, folder) = (v.audio, v.height, v.folder.as_path());
-    let work = Work(folder.join(format!(".multi-tool-{}", std::process::id())));
-    std::fs::create_dir_all(&work.0).map_err(disk_error)?;
+    let work = Work::new(folder, ".multi-tool-")?;
     job.set(-1.0, format!("{tag}Leggo il video..."));
     let mut c = tool("yt-dlp.exe");
     c.args(["--ignore-config", "--no-playlist", "--windows-filenames", "--trim-filenames", "150", "--encoding", "utf-8", "--newline", "--progress"])
@@ -498,7 +515,7 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     Err(explain(&err))
 }
 
-fn explain(err: &str) -> String {
+pub fn explain(err: &str) -> String {
     let l = err.lines().rev().find(|l| l.starts_with("ERROR"))
         .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("WARNING"))).unwrap_or("Download non riuscito, senza spiegazioni da yt-dlp.");
     let low = l.to_lowercase();

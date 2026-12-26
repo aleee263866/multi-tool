@@ -7,6 +7,7 @@ Un coltellino svizzero per Windows: si installa con un clic e usa circa 2 MB di 
 ## Cosa fa
 
 - Scarica video e audio da YouTube, anche solo un pezzo
+- Trascrive i video di YouTube: testo da copiare o salvare, dai sottotitoli
 - Converte, comprime e taglia video, audio e immagini
 - Unisce, divide, alleggerisce e protegge i PDF
 - Legge il testo dallo schermo e dalle foto

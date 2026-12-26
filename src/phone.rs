@@ -42,7 +42,7 @@ pub struct Srv {
 
 pub type Server = Arc<Srv>;
 
-pub fn start(files: Vec<PathBuf>, id: usize, accent: u32) -> Result<Server, String> {
+pub fn start(files: Vec<PathBuf>, id: usize, accent: u32, ink: u32) -> Result<Server, String> {
     // Porta fissa quando si può; il permesso del firewall comunque vale per il programma
     let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 48620)).or_else(|_| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))).map_err(|e| format!("Non riesco ad aprire la condivisione: {e}"))?;
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
@@ -50,7 +50,7 @@ pub fn start(files: Vec<PathBuf>, id: usize, accent: u32) -> Result<Server, Stri
     let s = Arc::new(Srv {
         st: Mutex::new(St { files, text: String::new(), rev: 1, inbox: vec![], seen: None, last: now, moving: None, news: vec![] }),
         stop: AtomicBool::new(false), active: AtomicUsize::new(0), port, token: win::random_code(18), id,
-        page: include_str!("telefono.html").replace("#CF2C31", &format!("#{accent:06X}")),
+        page: include_str!("telefono.html").replace("#CF2C31", &format!("#{accent:06X}")).replace("--on:#fff", &format!("--on:#{ink:06X}")),
     });
     let me = s.clone();
     std::thread::spawn(move || {
