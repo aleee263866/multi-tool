@@ -26,10 +26,11 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: |
-          cargo test --release --locked -- --ignored --nocapture dal_vero
+          cargo test --release --locked -- --ignored dal_vero
           $d = "$env:LOCALAPPDATA/Multi-Tool/componenti"; $env:PATH = "$d;$env:PATH"
           & $d/yt-dlp.exe --ignore-config --skip-download --no-simulate --write-auto-subs --sub-langs 'en-orig' --sub-format json3 -o auto "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>&1 | Out-String | Write-Host
-          (Get-Content auto.en-orig.json3 -Raw).Substring(0, 1500)
+          $env:MT_FILE = 'auto.en-orig.json3'
+          cargo test --release --locked -- --ignored --nocapture dal_vero
       - run: cargo build --release --locked
       - name: Parte e resta accesa
         shell: pwsh

@@ -45,10 +45,10 @@ fn events(j: &str) -> Vec<Event> {
     v
 }
 
-/// Via i caratteri che non si vedono; ogni spazio, a capo compresi, diventa uno solo.
+/// Via i caratteri che non si vedono e le note che circondano i versi delle canzoni; ogni spazio, a capo compresi, diventa uno solo.
 fn plain(t: &str) -> String {
-    let t: String = t.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}')).collect();
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
+    let t: String = t.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}' | '♪' | '♫' | '♩' | '♬')).collect();
+    t.split_whitespace().filter(|w| !matches!(*w, "[]" | "()")).collect::<Vec<_>>().join(" ")
 }
 
 /// "[Musica]", "[Applausi]": rumori segnati da YouTube. "[ __ ]" è una parola coperta, e resta.
@@ -234,6 +234,11 @@ mod tests {
     fn scritti_a_mano() {
         let j = r#"{"events":[{"tStartMs":0,"dDurationMs":2000,"segs":[{"utf8":"Prima riga\nseconda"}]},{"tStartMs":2000,"dDurationMs":2000,"segs":[{"utf8":"Prima riga\nseconda"}]},{"tStartMs":4000,"dDurationMs":1000,"segs":[{"utf8":"e [ride] fine."}]}]}"#;
         assert_eq!(paragraphs(bits(events(j), false)), [(0, "Prima riga seconda e [ride] fine.".to_string())]);
+        let song = r#"{ "events" : [ {
+            "tStartMs": 0, "dDurationMs": 900, "segs": [ { "utf8": "[♪♪♪]" } ] }, {
+            "tStartMs": 1000, "dDurationMs": 900, "segs": [ {
+              "utf8": "♪ Prima ♪\n♪ seconda ♪" } ] } ] }"#;
+        assert_eq!(paragraphs(bits(events(song), false)), [(1, "Prima seconda".to_string())]);
         assert!(events("").is_empty() && events("<html>\"utf8\"").is_empty());
         assert_eq!(paragraphs(vec![Bit { at: 0, end: 1, text: "你好".into(), line: true }, Bit { at: 1, end: 2, text: "世界".into(), line: true }])[0].1, "你好世界");
     }
@@ -283,6 +288,8 @@ mod tests {
         let said = get(&Job::new(0), link.split(' ').map(String::from).collect(), out.clone()).map(|r| r.0);
         let t = text(&out.lock().unwrap().v, true);
         println!("{t}");
+        // Un file di sottotitoli automatici già scaricato
+        if let Ok(f) = std::env::var("MT_FILE") { println!("{:#?}", read(Path::new(&f), true)); }
         assert!(said.is_ok() && t.split_whitespace().count() > 10, "{said:?}\n{t}");
     }
 }
