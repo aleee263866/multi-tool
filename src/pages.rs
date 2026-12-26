@@ -82,7 +82,7 @@ pub enum Cmd {
     Record(usize), ClearKey(usize), ResetKeys,
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
-    Tint(Color), TintDone, Minutes, SaveText(String), ClearYt,
+    Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
 }
 
 /// Uno strumento al suo posto: pagina, visibile, sezione.
@@ -1440,14 +1440,23 @@ impl App {
                 self.ui.para(r(q.x, y + (42.0 - h) / 2.0, q.w, h), &st.text, 13.0, th.text);
             }
         }
-        let title = { let s = self.script.lock().unwrap(); match &s.v[..] { [] => return, [one] => one.title.clone(), _ => "Trascrizioni".into() } };
+        let (title, lang) = { let s = self.script.lock().unwrap(); match &s.v[..] { [] => return, [one] => (one.title.clone(), one.langs.get(one.at).filter(|_| one.langs.len() > 1).map(|l| l.name())), _ => ("Trascrizioni".into(), None) } };
         let t = self.ui.edit(script_edit(), r(b.x, b.y + 294.0, b.w, b.h - 294.0 - 50.0), "", true);
         let y = b.bottom() - 40.0;
         let (c, x) = self.btn(id("yt-copia", 0), b.x, y, 40.0, "Copia tutto", Some(ic::COPY));
         if c { self.cmds.push(Cmd::Copy(t.clone())); }
         let (c, x) = self.btn(id("yt-salva", 0), x + 10.0, y, 40.0, "Salva", Some(ic::SAVE));
         if c { self.cmds.push(Cmd::SaveText(t)); }
-        self.ui.text(r(x + 16.0, y, b.right() - x - 16.0, 40.0), &title, 13.0, 400, th.muted, Align::Left);
+        let mut end = b.right();
+        // Solo se c'è da scegliere: quasi tutti i video hanno una lingua sola
+        if let Some(l) = lang.filter(|_| !st.running) {
+            let t = format!("Lingua: {l}");
+            let w = self.ui.width(&t, 14.0, 400).ceil() + 57.0;
+            end -= w + 16.0;
+            let a = r(b.right() - w, y, w, 40.0);
+            if self.ui.button(id("yt-lingua", 0), a, &t, Some(ic::CAPTIONS)) { self.cmds.push(Cmd::Langs(a)); }
+        }
+        self.ui.text(r(x + 16.0, y, end - x - 16.0, 40.0), &title, 13.0, 400, th.muted, Align::Left);
     }
 
     /// Elenco dei file, o invito a trascinarli.

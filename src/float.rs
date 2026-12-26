@@ -5,6 +5,7 @@ use crate::icons::P;
 use crate::ui::*;
 use crate::update;
 use crate::win;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use windows::core::w;
@@ -22,9 +23,9 @@ const GAP: f32 = 9.0;
 const NEWS_W: f32 = 340.0;
 
 /// Una voce del menu. `icon` vuota: il logo.
-pub struct Item { pub n: u32, pub text: &'static str, pub icon: &'static [P], pub key: String, pub on: bool, pub line: bool }
+pub struct Item { pub n: u32, pub text: Cow<'static, str>, pub icon: &'static [P], pub key: String, pub on: bool, pub line: bool }
 
-pub fn item(n: u32, text: &'static str, icon: &'static [P]) -> Item { Item { n, text, icon, key: String::new(), on: true, line: false } }
+pub fn item(n: u32, text: impl Into<Cow<'static, str>>, icon: &'static [P]) -> Item { Item { n, text: text.into(), icon, key: String::new(), on: true, line: false } }
 
 /// A che punto sono gli aggiornamenti.
 #[derive(Clone, PartialEq)]
@@ -191,7 +192,7 @@ impl Float {
                 let (mut w, mut h) = (190.0f32, 2.0 * PAD);
                 for i in items {
                     let key = if i.key.is_empty() { 0.0 } else { self.ui.width(&i.key, 12.5, 400).ceil() + 28.0 };
-                    w = w.max(self.ui.width(i.text, 14.0, 400).ceil() + key + 2.0 * PAD + 56.0);
+                    w = w.max(self.ui.width(&i.text, 14.0, 400).ceil() + key + 2.0 * PAD + 56.0);
                     h += ROW + if i.line { GAP } else { 0.0 };
                 }
                 (w, h)
@@ -244,7 +245,7 @@ impl Float {
             let c = if i.on { th.text } else { mix(th.card, th.muted, 0.6) };
             if i.icon.is_empty() { ui.app_icon(q.x + 11.0, q.y + 8.0, 18.0, *logo); }
             else { ui.icon(i.icon, q.x + 12.0, q.y + (ROW - 16.0) / 2.0, 16.0, if i.on { mix(th.muted, th.acc_text, h) } else { c }); }
-            ui.text(r(q.x + 40.0, q.y, q.w - 50.0, q.h), i.text, 14.0, 400, c, Align::Left);
+            ui.text(r(q.x + 40.0, q.y, q.w - 50.0, q.h), &i.text, 14.0, 400, c, Align::Left);
             ui.text(r(q.x + 40.0, q.y, q.w - 52.0, q.h), &i.key, 12.5, 400, th.muted, Align::Right);
             if on && (ui.input.key == Key::Activate || (ui.input.release && q.has(m))) { chosen = Some(i.n); }
             y += ROW;

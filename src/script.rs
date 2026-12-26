@@ -1,12 +1,19 @@
 //! Trascrizione di un video: i sottotitoli che YouTube ha già, rimessi in forma di testo da leggere.
 use crate::job::{self, Job};
-use crate::peek;
+use crate::{peek, win};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Un video trascritto: i capoversi, ognuno col secondo in cui comincia.
+/// Un video trascritto: i capoversi, ognuno col secondo in cui comincia. `langs` sono le lingue in cui si può avere,
+/// `at` quella mostrata; `info` è quello che yt-dlp sa del video, per cambiare lingua senza richiedere tutto.
 #[derive(Clone, Default)]
-pub struct Script { pub title: String, pub parts: Vec<(u32, String)> }
+pub struct Script { pub title: String, pub parts: Vec<(u32, String)>, pub langs: Vec<Lang>, pub at: usize, id: String, info: Arc<Vec<u8>> }
+
+/// `parts` è vuoto finché non la si sceglie.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Lang { pub code: String, auto: bool, pub original: bool, parts: Vec<(u32, String)> }
+
+impl Lang { pub fn name(&self) -> String { win::language(self.code.trim_end_matches("-orig")) } }
 
 /// `fresh`: è appena arrivato e la pagina non l'ha ancora mostrato.
 #[derive(Default)]
@@ -159,34 +166,77 @@ fn choose(spoken: &str, own: &[&str], auto: &[&str]) -> Option<(String, bool)> {
         .or_else(|| ["it", "en"].iter().find_map(|w| own.iter().find(|l| base(l) == *w)).or(own.first()).map(|l| (l.to_string(), false)))
 }
 
+/// Le lingue da proporre, con quella già scelta per prima: i sottotitoli dell'autore e quelli automatici di ogni voce.
+/// Le traduzioni automatiche no: sono più di cento e peggiori.
+fn langs(first: &(String, bool), spoken: &str, own: &[&str], auto: &[&str]) -> Vec<Lang> {
+    let base = |l: &str| l.split('-').next().unwrap_or("").to_lowercase();
+    let mut v = vec![Lang { code: first.0.clone(), auto: first.1, original: !spoken.is_empty() && base(&first.0) == base(spoken), ..Default::default() }];
+    let mut rest: Vec<(&str, bool)> = own.iter().filter(|l| **l != "live_chat").map(|l| (*l, false)).chain(auto.iter().filter(|l| l.ends_with("-orig")).map(|l| (*l, true))).collect();
+    rest.sort_by_key(|l| match &*base(l.0) { "it" => 0, "en" => 1, _ => 2 });
+    for (code, auto) in rest {
+        let bare = code.trim_end_matches("-orig");
+        if v.len() < 12 && !v.iter().any(|l| l.code.trim_end_matches("-orig") == bare) { v.push(Lang { code: code.into(), auto, ..Default::default() }); }
+    }
+    v
+}
+
+/// Com'è andata, da scrivere accanto al pulsante.
+fn said(v: &[Script]) -> String {
+    let n: usize = v.iter().flat_map(|s| &s.parts).map(|p| p.1.split_whitespace().count()).sum();
+    let hand = v.iter().filter(|s| s.langs.get(s.at).is_some_and(|l| !l.auto)).count();
+    let from = if hand == v.len() { "Sottotitoli scritti dall'autore" } else if hand == 0 { "Sottotitoli automatici di YouTube: qualche parola può essere sbagliata" } else { "In parte sottotitoli automatici" };
+    format!("{n} parole. {from}.")
+}
+
+/// Lo stesso video in un'altra delle sue lingue. Se non va, resta il testo che c'era.
+pub fn switch(job: &Job, n: usize, out: Shared) -> job::Res {
+    let Some(mut s) = out.lock().unwrap().v.first().cloned().filter(|s| n < s.langs.len()) else { return Err(job::CANCELLED.into()) };
+    if s.langs[n].parts.is_empty() {
+        job.set(-1.0, "Scarico il testo...");
+        let work = job::Work::new(&std::env::temp_dir(), "multi-tool-")?;
+        std::fs::write(work.0.join(format!("{}.info.json", s.id)), &*s.info).map_err(|e| e.to_string())?;
+        s.langs[n].parts = fetch(job, &work, &s.id, &s.langs[n].code, s.langs[n].auto)?;
+    }
+    s.parts = s.langs[n].parts.clone();
+    s.at = n;
+    let v = vec![s];
+    let t = said(&v);
+    *out.lock().unwrap() = Sheet { v, fresh: true };
+    Ok((t, vec![]))
+}
+
 pub fn get(job: &Job, urls: Vec<String>, out: Shared) -> job::Res {
     if let Some(u) = urls.iter().find(|u| !peek::is_youtube(u)) { return Err(format!("La trascrizione funziona solo con YouTube, e questo link è di un altro sito: {}", u.chars().take(80).collect::<String>())); }
     job::need_captions(job)?;
-    let mut hand = 0;
-    let (v, errors) = job::each_link(job, &urls, |tag, u| {
-        let r = one(job, u, tag)?;
-        hand += r.iter().filter(|r| !r.1).count();
-        Ok(r.into_iter().map(|r| r.0).collect())
-    })?;
-    let mut t = String::new();
-    if !v.is_empty() {
-        let n: usize = v.iter().flat_map(|s| &s.parts).map(|p| p.1.split_whitespace().count()).sum();
-        let from = if hand == v.len() { "Sottotitoli scritti dall'autore" } else if hand == 0 { "Sottotitoli automatici di YouTube: qualche parola può essere sbagliata" } else { "In parte sottotitoli automatici" };
-        t = format!("{n} parole. {from}.");
-    }
+    let (v, errors) = job::each_link(job, &urls, |tag, u| one(job, u, tag))?;
+    let mut t = if v.is_empty() { String::new() } else { said(&v) };
     if !errors.is_empty() { t = format!("{t} {}", errors.iter().take(2).cloned().collect::<Vec<_>>().join(" ")).trim().to_string(); }
     if v.is_empty() { return Err(t); }
     *out.lock().unwrap() = Sheet { v, fresh: true };
     Ok((t, vec![]))
 }
 
-/// Un link: di solito un video, ma può essere una playlist. Ritorna anche se i sottotitoli sono automatici.
-fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<(Script, bool)>, String> {
+/// I sottotitoli di un video in una lingua. Le informazioni del video sono già in `work`.
+fn fetch(job: &Job, work: &job::Work, id: &str, lang: &str, robot: bool) -> Result<Vec<(u32, String)>, String> {
+    let mut c = job::tool("yt-dlp.exe");
+    base(&mut c, work);
+    c.args([if robot { "--write-auto-subs" } else { "--write-subs" }, "--sub-langs", lang, "--sub-format", "json3", "--load-info-json"]).arg(work.0.join(format!("{id}.info.json")));
+    let (_, err) = job::run(job, &mut c, |_| {})?;
+    let parts = read(&work.0.join(format!("{id}.{lang}.json3")), robot);
+    if !parts.is_empty() { return Ok(parts); }
+    Err(if err.contains("429") { job::explain("ERROR: 429") } else { "YouTube non mi ha dato il testo di questo video. Riprova tra poco.".into() })
+}
+
+fn base(c: &mut std::process::Command, work: &job::Work) {
+    c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "--skip-download", "--no-simulate", "--ignore-no-formats-error", "--no-write-playlist-metafiles", "-o", "%(id)s.%(ext)s", "-P"]).arg(&work.0);
+}
+
+/// Un link: di solito un video, ma può essere una playlist.
+fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<Script>, String> {
     let work = job::Work::new(&std::env::temp_dir(), "multi-tool-")?;
     job.set(-1.0, format!("{tag}Guardo che sottotitoli ha..."));
-    let base = |c: &mut std::process::Command| { c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "--skip-download", "--no-simulate", "--ignore-no-formats-error", "--no-write-playlist-metafiles", "-o", "%(id)s.%(ext)s", "-P"]).arg(&work.0); };
     let mut c = job::tool("yt-dlp.exe");
-    base(&mut c);
+    base(&mut c, &work);
     // missing_pot: fa elencare anche le tracce che non si potrebbero scaricare. Qui serve solo sapere che lingua hanno.
     c.args(["--extractor-args", "youtube:formats=missing_pot"]);
     // Le informazioni si salvano: così il secondo passo non deve richiedere tutto a YouTube
@@ -201,18 +251,18 @@ fn one(job: &Job, url: &str, tag: &str) -> Result<Vec<(Script, bool)>, String> {
         job.check()?;
         job.set(-1.0, if many > 1 { format!("{tag}Scarico il testo {} di {many}...", i + 1) } else { format!("{tag}Scarico il testo...") });
         let [id, guess, own, auto, formats, title] = &p[..] else { continue };
-        let auto = list(auto);
-        let Some((lang, robot)) = choose(spoken(formats, guess, &auto), &list(own), &auto) else {
+        let (own, auto) = (list(own), list(auto));
+        let spoken = spoken(formats, guess, &auto);
+        let Some(pick) = choose(spoken, &own, &auto) else {
             why = missing(&err);
             continue;
         };
-        let mut c = job::tool("yt-dlp.exe");
-        base(&mut c);
-        c.args([if robot { "--write-auto-subs" } else { "--write-subs" }, "--sub-langs", &lang, "--sub-format", "json3", "--load-info-json"]).arg(work.0.join(format!("{id}.info.json")));
-        let (_, err) = job::run(job, &mut c, |_| {})?;
-        let parts = read(&work.0.join(format!("{id}.{lang}.json3")), robot);
-        if parts.is_empty() { why = if err.contains("429") { job::explain("ERROR: 429") } else { "YouTube non mi ha dato il testo di questo video. Riprova tra poco.".into() }; continue; }
-        v.push((Script { title: title.clone(), parts }, robot));
+        let parts = match fetch(job, &work, id, &pick.0, pick.1) { Ok(p) => p, Err(e) if e == job::CANCELLED => return Err(e), Err(e) => { why = e; continue; } };
+        let mut langs = langs(&pick, spoken, &own, &auto);
+        langs[0].parts.clone_from(&parts);
+        // Con più video la lingua non si sceglie, e le informazioni di una playlist lunga peserebbero
+        let info = if many == 1 && langs.len() > 1 { std::fs::read(work.0.join(format!("{id}.info.json"))).unwrap_or_default() } else { vec![] };
+        v.push(Script { title: title.clone(), parts, langs, at: 0, id: id.clone(), info: Arc::new(info) });
     }
     if v.is_empty() { Err(why) } else { Ok(v) }
 }
@@ -251,7 +301,7 @@ mod tests {
             {"tStartMs":65000,"dDurationMs":4000,"segs":[{"utf8":">> altra"},{"utf8":" voce","tOffsetMs":400}]}]}"#;
         let v = paragraphs(bits(events(j), true));
         assert_eq!(v, [(1, "ciao a \"tutti\" perché [ __ ] oggi".to_string()), (65, "altra voce".to_string())]);
-        let s = [Script { title: "Uno".into(), parts: v }];
+        let s = [Script { title: "Uno".into(), parts: v, ..Default::default() }];
         assert_eq!(text(&s, false), "ciao a \"tutti\" perché [ __ ] oggi\r\n\r\naltra voce");
         assert!(text(&s, true).starts_with("[0:01] ciao") && text(&s, true).contains("\r\n\r\n[1:05] altra"));
         assert!(text(&[s[0].clone(), s[0].clone()], false).starts_with("UNO\r\n\r\nciao"));
@@ -311,6 +361,17 @@ mod tests {
         assert_eq!(original(r#"[{"language": "en", "language_preference": 5}, {"language": "de", "language_preference": -1}]"#), "en");
         // Una lingua sola: resta quella che dice yt-dlp
         assert_eq!([original(r#"[{"language": "en", "language_preference": -1}, {"language": "en"}]"#), original("[]"), original("")], [""; 3]);
+    }
+
+    #[test]
+    fn altre_lingue() {
+        let show = |v: Vec<Lang>| v.into_iter().map(|l| format!("{}{}{}", l.code, if l.auto { " auto" } else { "" }, if l.original { " originale" } else { "" })).collect::<Vec<_>>();
+        let auto = ["en-US-orig", "en-US", "en", "fr", "it-orig", "it"];
+        assert_eq!(show(langs(&("it-orig".into(), true), "it", &[], &auto)), ["it-orig auto originale", "en-US-orig auto"]);
+        // Quelli dell'autore vincono sugli automatici della stessa lingua, e la chat non è una lingua
+        assert_eq!(show(langs(&("en".into(), false), "en", &["en", "de", "live_chat", "it"], &["en-orig", "en", "ja"])), ["en originale", "it", "de"]);
+        assert_eq!(langs(&("en-orig".into(), true), "en", &[], &["en-orig", "en", "it"]).len(), 1);
+        for (c, n) in [("en-US-orig", "("), ("en-nP7-2PuUl7o", "")] { let t = Lang { code: c.into(), ..Default::default() }.name(); println!("{c}: {t}"); assert!(t.contains(n) && !t.contains("nP7") && t.len() > 3, "{t}"); }
     }
 
     #[test]
