@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.1
+MULTI-TOOL 1.5.2
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
