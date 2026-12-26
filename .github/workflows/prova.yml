@@ -24,7 +24,14 @@ jobs:
       - name: Trascrizione con YouTube vero
         continue-on-error: true
         timeout-minutes: 5
-        run: cargo test --release --locked -- --ignored --nocapture dal_vero
+        shell: pwsh
+        run: |
+          cargo test --release --locked -- --ignored --nocapture dal_vero
+          $d = "$env:LOCALAPPDATA/Multi-Tool/componenti"; $env:PATH = "$d;$env:PATH"
+          foreach ($v in 'jNQXAC9IVRw', 'arj7oStGLkU', 'dQw4w9WgXcQ') {
+            & $d/yt-dlp.exe --ignore-config --skip-download --no-simulate --ignore-no-formats-error --write-subs --write-auto-subs --sub-langs 'en.*orig,en,it' --sub-format json3 --print '@S|%(id)s|%(language|)s|%(subtitles|)l' "https://www.youtube.com/watch?v=$v" 2>&1 | Out-String | Write-Host
+          }
+          Get-ChildItem *.json3 | ForEach-Object { $_.Name; (Get-Content $_ -Raw).Substring(0, 900) }
       - run: cargo build --release --locked
       - name: Parte e resta accesa
         shell: pwsh

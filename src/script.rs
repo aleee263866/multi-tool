@@ -259,7 +259,7 @@ mod tests {
         let out = Shared::default();
         let said = get(&Job::new(0), link.split(' ').map(String::from).collect(), out.clone()).map(|r| r.0);
         let t = text(&out.lock().unwrap().v, true);
-        println!("{said:?}\n{t}");
-        assert!(said.is_ok() && t.split_whitespace().count() > 10);
+        println!("{t}");
+        assert!(said.is_ok() && t.split_whitespace().count() > 10, "{said:?}\n{t}");
     }
 }
