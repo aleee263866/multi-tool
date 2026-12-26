@@ -1,4 +1,2 @@
-Trascrizione dei video YouTube: incolla il link, scegli Trascrizione e hai il testo da copiare o salvare. Prende i sottotitoli scritti dall'autore; se non ci sono, quelli automatici ripuliti.
-Tutti i colori che vuoi: c'è il rosa tra quelli pronti, e l'ultimo pulsante apre la tavolozza.
-Il coltellino prende il colore che scegli: nell'app, nella barra delle applicazioni e vicino all'orologio.
-I resti delle versioni vecchie spariscono da soli al primo avvio.
+Le versioni nuove si vedono subito: l'app controlla un minuto dopo l'avvio del PC e ogni volta che apri la finestra, al massimo una volta all'ora.
+Quando ne esce una compare un piccolo avviso, anche con la finestra chiusa.

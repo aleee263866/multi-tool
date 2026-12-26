@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.3
+MULTI-TOOL 1.5.4
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -41,8 +41,9 @@ Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi
 una settimana; quelli che non so di chi siano partono senza spunta.
 
 AGGIORNAMENTI
-Quando apri la finestra, al massimo una volta al giorno, chiede a GitHub se è uscita una versione nuova. Se c'è,
-compare un pallino sul pulsante con le due frecce, in basso a sinistra: premilo per leggere le novità e aggiornare.
+Chiede a GitHub se è uscita una versione nuova un minuto dopo l'avvio del PC (se è acceso "Parte con Windows") e quando
+apri la finestra, al massimo una volta all'ora. Se c'è, esce un piccolo avviso e compare un pallino sul pulsante con le
+due frecce, in basso a sinistra: premilo per leggere le novità e aggiornare.
 Non installa mai niente da solo. Il controllo automatico si spegne da Impostazioni. La versione vecchia resta da parte finché
 la nuova non è partita: se qualcosa va storto torna quella di prima.
 
