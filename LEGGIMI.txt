@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.7
+MULTI-TOOL 1.5.8
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -36,7 +36,7 @@ Il testo esce nella lingua parlata nel video. Se ci sono anche altre lingue, "Li
 Se un video non ha sottotitoli te lo dice: senza quelli non può trascriverlo.
 
 TEMA E COLORE
-Il sole in basso a sinistra: chiaro, scuro o automatico, e il colore. Ce ne sono sei pronti, e l'ultimo pulsante apre
+Il sole in basso a sinistra, o la luna se è scuro: chiaro, scuro o automatico, e il colore. Ce ne sono sei pronti, e l'ultimo pulsante apre
 la tavolozza. In Impostazioni, Generali, puoi anche scrivere il codice.
 Il coltellino lo segue nell'app, nella barra delle applicazioni e vicino all'orologio. L'icona del file resta rossa.
 
@@ -49,8 +49,9 @@ Niente viene cancellato senza mostrarti prima l'elenco. Dei file temporanei vedi
 una settimana; quelli che non so di chi siano partono senza spunta.
 
 AGGIORNAMENTI
-Chiede a GitHub se è uscita una versione nuova un minuto dopo l'avvio del PC (se è acceso "Parte con Windows") e quando
-apri la finestra, al massimo una volta all'ora. Se c'è, compare un pallino sull'icona vicino all'orologio e
+Chiede a GitHub se è uscita una versione nuova un minuto dopo l'avvio del PC (se è acceso "Parte con Windows"), quando
+apri la finestra, al massimo una volta all'ora, e ogni 3 ore mentre sta vicino all'orologio. Lì aspetta se il PC è
+bloccato, se nessuno lo usa o se c'è qualcosa a schermo intero. Se ne esce una, compare un pallino sull'icona vicino all'orologio e
 sul pulsante con le due frecce, in basso a sinistra: premilo per leggere le novità e aggiornare.
 Non installa mai niente da solo. Il controllo automatico si spegne da Impostazioni. La versione vecchia resta da parte finché
 la nuova non è partita: se qualcosa va storto torna quella di prima.

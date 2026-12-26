@@ -184,6 +184,8 @@ pub struct Ui {
     brush: HBRUSH,
     // Animazioni: valore attuale di ogni cosa che si muove
     anims: HashMap<u32, f32>,
+    /// Quelle che vanno da un punto all'altro in un tempo fisso: da dove, verso dove, da quando
+    glides: HashMap<u32, (f32, f32, std::time::Instant)>,
     last: std::time::Instant,
     dt: f32,
     pub now: std::time::Instant,
@@ -268,7 +270,7 @@ impl Ui {
             hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
-            anims: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, dx: 0.0, old: vec![], melting: None, live: vec![], was_live: vec![], rows: HashMap::new(), hold: Hold::No, follow: false, chase: None,
+            anims: HashMap::new(), glides: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, dx: 0.0, old: vec![], melting: None, live: vec![], was_live: vec![], rows: HashMap::new(), hold: Hold::No, follow: false, chase: None,
         }
     }
 
@@ -313,6 +315,7 @@ impl Ui {
         self.short = HashMap::new();
         self.gdi = false;
         self.anims.clear();
+        self.glides.clear();
         self.rows.clear();
         self.still();
         // Il carattere delle caselle di testo è in uso: quello resta
@@ -347,7 +350,7 @@ impl Ui {
         }
         self.now = std::time::Instant::now();
         // Dopo una pausa si riparte con un passo normale, senza salti
-        self.dt = (self.now - self.last).as_secs_f32().min(0.034);
+        self.dt = (self.now - self.last).as_secs_f32().min(if self.busy { 0.034 } else { 1.0 / 60.0 });
         self.last = self.now;
         self.busy = false;
         (self.dx, self.dy) = (0.0, 0.0);
@@ -462,6 +465,19 @@ impl Ui {
         let near = 0.004 * to.abs().max(1.0);
         if (*v - to).abs() <= near { *v = to; } else { *v += (to - *v) * k; self.busy = true; }
         *v
+    }
+
+    /// Porta il valore `i` a `to` in `ms` millesimi giusti, partendo e arrivando piano: per i riquadri che cambiano misura.
+    /// Dice anche se si muove ancora: chi la chiama prima di `begin` deve segnarlo dopo in `busy`, che lì si azzera.
+    pub fn glide(&mut self, i: u32, to: f32, ms: f32) -> (f32, bool) {
+        let now = std::time::Instant::now();
+        let g = self.glides.entry(i).or_insert((to, to, now));
+        let at = |g: &(f32, f32, std::time::Instant)| { let t = ((now - g.2).as_secs_f32() * 1000.0 / ms).min(1.0); (g.0 + (g.1 - g.0) * t * t * (3.0 - 2.0 * t), t < 1.0) };
+        if g.1 != to { *g = (at(g).0, to, now); }
+        let (v, on) = at(g);
+        let on = on && self.motion && g.0 != g.1;
+        self.busy |= on;
+        (if on { v } else { to }, on)
     }
 
     /// Mette il valore `i` già arrivato a `v`.
@@ -678,7 +694,15 @@ impl Ui {
         z.cx as f32 / self.s
     }
 
-    fn set_clip(&mut self, a: Option<R>) {
+    /// Restringe la zona dove si disegna. Ritorna quella di prima, da ridare a `set_clip`.
+    pub fn clip_to(&mut self, a: R) -> Option<R> {
+        let was = self.clip;
+        let q = was.map_or(a, |c| { let (x, y) = (a.x.max(c.x), a.y.max(c.y)); r(x, y, (a.right().min(c.right()) - x).max(0.0), (a.bottom().min(c.bottom()) - y).max(0.0)) });
+        self.set_clip(Some(q));
+        was
+    }
+
+    pub fn set_clip(&mut self, a: Option<R>) {
         self.clip = a;
         unsafe {
             self.paint.clip(None);

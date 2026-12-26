@@ -60,7 +60,7 @@ const T_BORN: usize = 9;
 const T_PICK: usize = 2;
 const T_TRIM: usize = 3;
 const T_SWEEP: usize = 4;
-const T_BOOT: usize = 5;
+const T_WATCH: usize = 5;
 const T_FORGET: usize = 6;
 
 /// Quanto resta tutto com'era dopo che la finestra è stata chiusa: chi la riapre prima ha solo sbagliato clic.
@@ -88,8 +88,8 @@ thread_local! {
     static STALE: Cell<[bool; PAGES + 1]> = const { Cell::new([false; PAGES + 1]) };
     static PROGRESS: RefCell<Option<ITaskbarList3>> = const { RefCell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
-    /// Tentativi rimasti per il controllo dopo l'avvio del PC: internet può metterci un po' ad arrivare
-    static BOOT: Cell<u8> = const { Cell::new(0) };
+    /// Quando controllare da sola se è uscita una versione nuova
+    static WATCH: Cell<update::Watch> = Cell::new(Default::default());
     /// La versione nuova di cui dice il pallino sull'icona vicino all'orologio, vuota se non c'è
     static OUT: RefCell<String> = const { RefCell::new(String::new()) };
     /// Il posto di istanza unica: durante un aggiornamento passa alla versione nuova
@@ -196,8 +196,9 @@ fn main() {
 
         setup::keep_entry();
         if fresh { SetTimer(Some(hwnd), T_BORN, 700, None); }
-        // Partita insieme a Windows
-        else if quiet { BOOT.with(|b| b.set(3)); SetTimer(Some(hwnd), T_BOOT, 60_000, None); }
+        // Partita insieme a Windows: il primo controllo è comunque fra un minuto
+        else if quiet { WATCH.with(|w| w.set(update::Watch::boot())); }
+        SetTimer(Some(hwnd), T_WATCH, 60_000, None);
         if update::TRIAL && std::env::var_os("MT_AGGIORNA").is_some() && !fresh { exec(hwnd, Cmd::Update); }
         run(hwnd);
         std::process::exit(0);
@@ -219,11 +220,16 @@ fn check_on_show() {
     if with(|a| a.cfg.auto_check && update::due(a.cfg.checked, now())) == Some(true) { ask_news(); }
 }
 
-/// Un minuto dopo l'avvio del PC, anche con la finestra chiusa. Se intanto si è già controllato non serve più.
-fn check_on_boot() {
-    let go = with(|a| a.cfg.auto_check && a.news.lock().unwrap().ok != Some(true)) == Some(true);
-    BOOT.with(|b| b.set(if go { b.get().saturating_sub(1) } else { 0 }));
-    if go { ask_news(); }
+/// Suona la sveglia, anche con la finestra chiusa: chiede se è il momento, e si rimette da sola.
+fn watch(h: HWND) {
+    let nap = with(|a| {
+        if !a.cfg.auto_check { return Some(1800); }
+        let out = a.news.lock().unwrap().next.is_some();
+        WATCH.with(|w| w.get()).nap(a.cfg.checked, now(), out, win::away)
+    }).unwrap_or(Some(60));
+    if nap.is_none() { ask_news(); }
+    // La risposta dice da sola quando riprovare: intanto basta riguardare tra poco
+    unsafe { SetTimer(Some(h), T_WATCH, nap.unwrap_or(300) as u32 * 1000, None); }
 }
 
 /// Tiene in pari `OUT`. true se è cambiata.
@@ -233,19 +239,22 @@ fn out_now() -> bool {
 }
 fn ask_news() { if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
 
-/// Il controllo ha risposto: si segna quando e cosa.
+/// Se il controllo ha risposto, si segna quando e cosa.
 fn news_came(h: HWND) {
     let ok = with(|a| {
-        let n = a.news.lock().unwrap().clone();
-        if n.asking || n.ok != Some(true) { return n.asking; }
+        let n = { let mut n = a.news.lock().unwrap(); if !std::mem::take(&mut n.fresh) { return None; } n.clone() };
+        if n.ok != Some(true) { return Some(false); }
         let found = n.next.map(|r| r.version).unwrap_or_default();
         a.cfg.checked = now();
         a.cfg.found = found;
         a.cfg.save();
-        true
-    });
+        Some(true)
+    }).flatten();
     if out_now() { tray(h, NIM_MODIFY); }
-    if ok != Some(true) && BOOT.with(|b| b.get()) > 0 { unsafe { SetTimer(Some(h), T_BOOT, 300_000, None); } }
+    let Some(ok) = ok else { return };
+    WATCH.with(|w| { let mut v = w.get(); v.answered(ok, now()); w.set(v); });
+    // Quello che è servito per chiedere non resta in memoria
+    if unsafe { !IsWindowVisible(h).as_bool() } { unsafe { SetTimer(Some(h), T_TRIM, 3000, None); } }
 }
 
 /// La versione nuova è pronta: appena non c'è niente in corso prende il posto di questa.
@@ -261,12 +270,26 @@ fn install(h: HWND) {
         tray(h, NIM_DELETE);
         with(|a| keys::unregister(h, a.hotkeys.len()));
         let _ = CloseHandle(ONLY.with(|o| o.replace(HANDLE::default())));
-        let Err(why) = update::swap(&new, seen) else { std::process::exit(0) };
+        let job = std::thread::spawn(move || update::swap(&new, seen));
+        meanwhile(h, || job.is_finished());
+        let why = match job.join() { Ok(Ok(())) => std::process::exit(0), Ok(Err(why)) => why, Err(_) => "L'aggiornamento non è riuscito. Riprova.".into() };
         // Niente da fare: si riprende da dov'eravamo
         alone();
         tray(h, NIM_ADD);
         with(|a| { keys::register(h, &mut a.hotkeys); a.jobs[UPDATE].fail(&why); });
         if seen { show(h); go(h, SETTINGS); } else { overlay::toast(&why, None); }
+    }
+}
+
+/// Aspetta `done` con la finestra già chiusa. Riquadri e avvisi che stanno svanendo finiscono di farlo: fermi, resterebbero
+/// sullo schermo fino alla fine dell'attesa. Tutto il resto resta in coda.
+fn meanwhile(h: HWND, done: impl Fn() -> bool) {
+    let mut m = MSG::default();
+    while !done() {
+        unsafe {
+            while PeekMessageW(&mut m, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() { if m.hwnd != h { DispatchMessageW(&m); } }
+            MsgWaitForMultipleObjects(None, false, 15, QS_TIMER);
+        }
     }
 }
 
@@ -729,12 +752,12 @@ fn made(page: usize, files: Vec<PathBuf>) {
     if !files.is_empty() { with(|a| { recent::add(&mut a.recent, page, now(), files); recent::save(&a.recent); }); }
 }
 
-/// Il riquadro sopra il pulsante degli aggiornamenti. Se non c'è già qualcosa da dire, intanto controlla.
+/// Il riquadro sopra il pulsante degli aggiornamenti. Intanto controlla, a meno che non ci sia un aggiornamento in corso.
 fn show_news(h: HWND) {
     use float::News::*;
     let (Some(look), Some((s, th, p))) = (with(|a| a.news_now()), above_foot(h)) else { return };
-    // Della versione vista nei giorni scorsi si ricorda solo il numero: le novità vanno richieste
-    if matches!(look, Unknown | Latest | Silent | Failed(_) | Out(_, 0, _, None)) { exec(h, Cmd::CheckUpdate); }
+    // Anche se una versione è già nota: intanto può esserne uscita un'altra
+    if matches!(look, Unknown | Latest | Silent | Failed(_) | Out(_, _, _, None)) { exec(h, Cmd::CheckUpdate); }
     float::news(h, s, th, p, || with(|a| a.news_now()).unwrap_or(Unknown), |h, c| {
         match c { 1 => exec(h, Cmd::Update), 2 => exec(h, Cmd::StopUpdate), 3 => exec(h, Cmd::CheckUpdate), _ => {} }
         refresh(h);
@@ -1053,10 +1076,8 @@ fn exec(h: HWND, c: Cmd) {
             let jobs: Vec<job::Job> = with(|a| a.jobs.iter().filter(|j| j.running()).cloned().collect()).unwrap_or_default();
             for j in &jobs { j.cancel(); }
             let _ = std::fs::remove_dir_all(phone::waiting_room());
-            for _ in 0..40 {
-                if !jobs.iter().any(|j| j.running()) { break; }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+            let from = std::time::Instant::now();
+            meanwhile(h, || from.elapsed().as_secs() >= 4 || !jobs.iter().any(|j| j.running()));
             unsafe { let _ = DestroyWindow(h); }
         }
     }
@@ -1427,6 +1448,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        // Il PC si è svegliato: si riguarda fra un minuto, il tempo di ritrovare la rete
+        WM_POWERBROADCAST => {
+            if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC { WATCH.with(|w| { let mut v = w.get(); v.woke(); w.set(v); }); SetTimer(Some(h), T_WATCH, 60_000, None); }
+            return LRESULT(1);
+        }
         WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
         play::WM_PLAY_AT => play::moved(wp.0, lp.0),
         play::WM_PLAY_END => {
@@ -1468,7 +1494,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let before = std::time::SystemTime::now() - with(|a| a.born.elapsed()).unwrap_or_default() - std::time::Duration::from_secs(5);
                 std::thread::spawn(move || { let z = places::sweep(&dirs, before); let _ = PostMessageW(Some(HWND(job::MAIN.load(Ordering::Relaxed) as *mut _)), WM_SWEPT, WPARAM(z as usize), LPARAM(0)); });
             }
-            T_BOOT => { let _ = KillTimer(Some(h), T_BOOT); check_on_boot(); }
+            T_WATCH => watch(h),
             T_PICK => {
                 let _ = KillTimer(Some(h), T_PICK);
                 let _ = PostMessageW(Some(h), WM_PICK, WPARAM(0), LPARAM(0));

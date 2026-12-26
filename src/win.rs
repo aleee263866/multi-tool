@@ -442,6 +442,17 @@ fn set_number(key: PCWSTR, name: &str, v: u32) -> bool {
 /// La voce in Impostazioni di Windows, App installate.
 const ENTRY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Multi-Tool");
 
+/// Adesso non è il momento di fare altro: PC bloccato, gioco, video o presentazione a schermo intero, o nessuno davanti da 10 minuti.
+pub fn away() -> bool {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    unsafe {
+        if matches!(SHQueryUserNotificationState(), Ok(QUNS_NOT_PRESENT | QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)) { return true; }
+        let mut l = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        GetLastInputInfo(&mut l).as_bool() && GetTickCount().wrapping_sub(l.dwTime) > 10 * 60_000
+    }
+}
+
 /// Scrive o aggiorna quella voce. `size` in byte.
 pub fn set_entry(exe: &Path, version: &str, size: u64, remove: &str, quiet: &str) -> bool {
     let e = exe.display();
