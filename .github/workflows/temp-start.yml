@@ -1,0 +1,14 @@
+name: Temp start
+on:
+  push:
+    branches: [claude/project-thread-52ht0w]
+permissions:
+  contents: read
+jobs:
+  start:
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: ./prove/temp-start.ps1
