@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        caso: [scambio, lento, collegamento, replace, vera-app, vera-installa]
+        caso: [niente, avvio, scambio, lento, collegamento, replace, vera-app, vera-installa]
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
