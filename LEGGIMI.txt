@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.8
+MULTI-TOOL 1.5.9
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -64,6 +64,8 @@ PC E TELEFONO
 I due dispositivi devono stare sulla stessa rete. La prima volta Windows chiede il permesso per il firewall:
 accetta. La connessione non è cifrata: va bene a casa, evita le reti pubbliche per le cose delicate.
 Si spegne da sola dopo 10 minuti senza nessuno collegato.
+Il testo che scrivi sul PC compare subito sul telefono, e accanto vedi quando è arrivato. Se il telefono si blocca o
+cambia rete, la pagina si ricollega da sola. Se premi "Ferma la condivisione" quel codice non vale più.
 Le foto che arrivano dal telefono non si salvano da sole: premi "Copia" per incollarle dove vuoi, o "Salva" per metterle
 in Download. Quelle che non salvi non restano sul PC. Gli altri file vanno subito in Download.
 

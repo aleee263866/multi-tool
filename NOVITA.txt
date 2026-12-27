@@ -1,4 +1,5 @@
-Durante l'aggiornamento non resta più sullo schermo un riquadro bloccato: si vede dal prossimo aggiornamento.
-La tavolozza dei colori si apre e si chiude in modo fluido, senza scatti.
-Il pulsante del tema mostra il sole col tema chiaro e la luna con quello scuro.
-Le versioni nuove le cerca da sola ogni 3 ore anche vicino all'orologio, senza disturbare: si accende solo il pallino.
+PC e telefono: il testo scritto sul PC compare sul telefono mentre lo scrivi, e non resta più fermo a quello vecchio.
+Accanto al testo vedi se è arrivato sul telefono. Se il collegamento salta, la pagina si ricollega da sola.
+Sul telefono: miniature delle foto, link da toccare, Annulla e Riprova per i file che mandi al PC.
+Al telefono puoi mandare una cartella con dentro qualsiasi file, non solo foto, video e PDF.
+Le GIF animate restano animate quando le comprimi o le converti in WebP.

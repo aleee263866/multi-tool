@@ -24,6 +24,8 @@ fn save(d: &mut Document, out: &Path) -> Result<(), String> {
 
 fn dir(p: &Path) -> &Path { p.parent().unwrap_or(Path::new(".")) }
 
+fn count(n: usize) -> String { format!("{n} {}", if n == 1 { "pagina" } else { "pagine" }) }
+
 /// Copia le pagine scelte in un documento nuovo, portandosi dietro solo quello che usano.
 struct Builder { doc: Document, kids: Vec<Object>, root: ObjectId }
 
@@ -113,7 +115,7 @@ pub fn merge(job: &Job, files: Vec<PathBuf>) -> Res {
     let out = win::unique(dir(&files[0]), &format!("{}-unito", win::stem(&files[0])), "pdf");
     let n = b.kids.len();
     save(&mut b.finish(), &out)?;
-    Ok((format!("Fatto: {} ({n} pagine)", win::file_name(&out)), vec![out]))
+    Ok((format!("Fatto: {} ({})", win::file_name(&out), count(n)), vec![out]))
 }
 
 /// Mette la password con AES a 256 bit, lo standard più recente dei PDF.
@@ -199,7 +201,7 @@ pub fn from_images(job: &Job, files: Vec<PathBuf>) -> Res {
     let out = win::unique(dir(&files[0]), &win::stem(&files[0]), "pdf");
     let n = b.kids.len();
     save(&mut b.finish(), &out)?;
-    Ok((format!("Fatto: {} ({n} {})", win::file_name(&out), if n == 1 { "pagina" } else { "pagine" }), vec![out]))
+    Ok((format!("Fatto: {} ({})", win::file_name(&out), count(n)), vec![out]))
 }
 
 /// "1-3, 7, 10-" -> [1,2,3,7,10,...]
@@ -229,7 +231,7 @@ pub fn split(job: &Job, file: PathBuf, pages: &str) -> Res {
         b.add(&d, &want.iter().map(|n| ids[n]).collect::<Vec<_>>());
         let out = win::unique(dir(&file), &format!("{stem}-pagine"), "pdf");
         save(&mut b.finish(), &out)?;
-        return Ok((format!("Fatto: {} ({} pagine)", win::file_name(&out), want.len()), vec![out]));
+        return Ok((format!("Fatto: {} ({})", win::file_name(&out), count(want.len())), vec![out]));
     }
     // Nessuna pagina indicata: un file per pagina, in una cartella sua
     let mut folder = dir(&file).join(format!("{stem}-pagine"));

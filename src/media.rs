@@ -188,6 +188,9 @@ fn guarded(out: PathBuf, r: Result<(), String>) -> Result<Done, String> {
     }
 }
 
+/// Una GIF animata resta animata, e si ripete.
+const MOVING: [&str; 4] = ["-c:v", "libwebp_anim", "-loop", "0"];
+
 /// `side`: lato lungo massimo per le immagini (0 = com'è).
 pub fn convert(job: &Job, files: Vec<PathBuf>, fmt: &str, side: u32) -> Res {
     let fmt = fmt.to_lowercase();
@@ -203,6 +206,7 @@ pub fn convert(job: &Job, files: Vec<PathBuf>, fmt: &str, side: u32) -> Res {
         let even = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
         let v = |c: &mut Vec<String>, s: &[&str]| c.extend(args(s));
         match fmt.as_str() {
+            "webp" if win::ext(src) == "gif" => { if side > 0 { v(&mut c, &["-vf", &fit]); } v(&mut c, &MOVING); v(&mut c, &["-quality", "90"]); }
             // La trasparenza in JPG diventerebbe nera: la mettiamo su bianco
             "jpg" if ["png", "webp", "gif", "ico", "tif", "tiff"].contains(&win::ext(src).as_str()) => v(&mut c, &["-filter_complex", &format!("[0:v]{},format=rgba,split[a][b];[a]drawbox=c=white:t=fill:replace=1[w];[w][b]overlay=format=auto,format=yuvj444p", if side > 0 { &fit } else { "null" }), "-frames:v", "1", "-q:v", "2", "-update", "1"]),
             "jpg" | "png" | "bmp" | "webp" if side > 0 && c.len() == 2 => {
@@ -255,7 +259,8 @@ fn image(job: &Job, src: &Path, level: usize, a: f32, b: f32, label: &str) -> Re
     c.push(flat.as_ref().map_or(src, |t| &t.0).display().to_string());
     c.push("-vf".into());
     c.push(format!("scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos"));
-    c.extend(if jpg { args(&["-frames:v", "1", "-q:v", jq, "-update", "1"]) } else { args(&["-frames:v", "1", "-c:v", "libwebp", "-quality", wq, "-compression_level", "6"]) });
+    c.extend(if jpg { args(&["-frames:v", "1", "-q:v", jq, "-update", "1"]) } else { args(if win::ext(src) == "gif" { &MOVING } else { &["-frames:v", "1", "-c:v", "libwebp"] }) });
+    if !jpg { c.extend(args(&["-quality", wq, "-compression_level", "6"])); }
     c.push(out.display().to_string());
     let r = ffmpeg(job, &c, 0.0, a, b, label);
     let d = guarded(out.clone(), r)?;
