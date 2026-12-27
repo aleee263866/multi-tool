@@ -36,7 +36,7 @@ if($caso -like 'vera*') {
   Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.8.exe" '--installa --zitto' -Wait; Start-Sleep 4
 } elseif($caso -ne 'date') { Metti 'Caso' }
 if($caso -ne 'date') { Metti 'Uno' }
-Start-Sleep 10
+Start-Sleep 35
 Guarda 'prima'
 $x="$d\Caso\Prova Caso"
 if($caso -eq 'date') {
@@ -49,12 +49,14 @@ if($caso -eq 'date') {
   Start-Sleep 20; Guarda 'usato'; Start-Sleep 25; Guarda 'dopo'; exit 0
 }
 Stop-Service w32time -Force -EA 0
-$ora=Get-Date; Set-Date ($ora.AddDays(20)) | Out-Null
+$giorni = if($caso -match '^gg(\d+)'){[int]$Matches[1]}else{20}; $ora=Get-Date; Set-Date ($ora.AddDays($giorni)) | Out-Null
 Stop-Process -Name StartMenuExperienceHost -Force; Start-Sleep 4
 Guarda 'usato'
 function Date($q) { $f=if($caso -like 'vera*'){"$mt.exe"}else{"$x.exe"}; $i=gi $f; Write-Host "$q exe crea $($i.CreationTime) scrive $($i.LastWriteTime)" }
 Date 'prima'
 switch($caso) {
+  'ricrea' { rm "$prog\Prova Caso.lnk"; Start-Sleep 12; Lnk 'Caso' }
+  'assente' { mv "$x.exe" "$x.vecchio"; Menu $true; Start-Sleep 5; Menu $false; Start-Sleep 12; cp "$d\v2.exe" "$x.exe" }
   'nuovo' { [IO.File]::WriteAllBytes("$x.nuovo",[IO.File]::ReadAllBytes("$d\v2.exe")); mv "$x.exe" "$x.vecchio"; mv "$x.nuovo" "$x.exe"; (gi "$x.exe").CreationTime=Get-Date; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
   'scambio' { mv "$x.exe" "$x.vecchio"; [IO.File]::WriteAllBytes("$x.nuovo",[IO.File]::ReadAllBytes("$d\v2.exe")); mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
   'avvio' { Start-Process "$x.exe" }
@@ -65,8 +67,9 @@ switch($caso) {
   'vera-installa' { Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" '--installa --zitto' -Wait }
 }
 Date 'dopo'
+if($caso -notlike 'gg*'){ Metti 'Spia' }
 Start-Sleep 35
 Guarda 'dopo'
 Start-Sleep 30
 Guarda 'poi'
-Set-Date ((Get-Date).AddDays(-20)) | Out-Null
+Set-Date ((Get-Date).AddDays(-$giorni)) | Out-Null
