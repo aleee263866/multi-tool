@@ -10,17 +10,15 @@ function Foto($n) {
   $j = New-Object Drawing.Bitmap $i,([int]($b.Width*0.6)),([int]($b.Height*0.6)); $m = New-Object IO.MemoryStream; $j.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg)
   Write-Host "FOTO $n"; $s=[Convert]::ToBase64String($m.ToArray()); for($k=0;$k -lt $s.Length;$k+=4000){Write-Host ("B64 "+$s.Substring($k,[Math]::Min(4000,$s.Length-$k)))}; Write-Host 'FINE'
 }
+function Aperto { foreach($w in $U::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) { $p=(Get-Process -Id $w.Current.ProcessId -EA 0).Name; if($p -eq 'StartMenuExperienceHost' -and -not $w.Current.IsOffscreen -and $w.Current.BoundingRectangle.Height -gt 100) { return $w } } }
 function Guarda($n) {
-  Win; Start-Sleep 3
+  Stop-Process -Name wsl,WindowsTerminal,OpenConsole -Force -EA 0
   Write-Host "== $n =="
-  foreach($w in $U::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) {
-    $p = (Get-Process -Id $w.Current.ProcessId -EA 0).Name
-    if ($p -match 'StartMenu|SearchHost|ShellExp') {
-      foreach($e in $w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)) { $t=$e.Current.Name; if($t -match 'Prova|Multi|ecent|ecommend|New') { Write-Host "  [$p] $($e.Current.ClassName) $($e.Current.AutomationId): $t" } }
-    }
-  }
+  foreach($k in 1..3) { if(Aperto){break}; Win; Start-Sleep 3 }
+  $w = Aperto
+  if($w) { foreach($e in $w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)) { $t=$e.Current.Name; if($t) { Write-Host "  $($e.Current.ClassName) $($e.Current.AutomationId): $t" } } } else { Write-Host '  NON APERTO' }
   Foto $n
-  Win; Start-Sleep 2
+  if(Aperto) { Win; Start-Sleep 2 }
 }
 $d = "$env:LOCALAPPDATA\Programs\Prove"; ni -ItemType Directory -Force $d | Out-Null
 $prog = [Environment]::GetFolderPath('Programs')
