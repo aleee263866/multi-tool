@@ -1,3 +1,4 @@
+param([string]$caso)
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte a, byte b, uint c, IntPtr d); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
@@ -10,42 +11,37 @@ function Foto($n) {
   $j = New-Object Drawing.Bitmap $i,([int]($b.Width*0.6)),([int]($b.Height*0.6)); $m = New-Object IO.MemoryStream; $j.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg)
   Write-Host "FOTO $n"; $s=[Convert]::ToBase64String($m.ToArray()); for($k=0;$k -lt $s.Length;$k+=4000){Write-Host ("B64 "+$s.Substring($k,[Math]::Min(4000,$s.Length-$k)))}; Write-Host 'FINE'
 }
-function Aperto { foreach($w in $U::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) { $p=(Get-Process -Id $w.Current.ProcessId -EA 0).Name; if($p -eq 'StartMenuExperienceHost' -and -not $w.Current.IsOffscreen -and $w.Current.BoundingRectangle.Height -gt 100) { return $w } } }
 function Guarda($n) {
   Stop-Process -Name wsl,WindowsTerminal,OpenConsole -Force -EA 0
-  Write-Host "== $n =="
-  foreach($k in 1..3) { if(Aperto){break}; Win; Start-Sleep 3 }
-  $w = Aperto
-  if($w) { foreach($e in $w.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition)) { $t=$e.Current.Name; if($t) { Write-Host "  $($e.Current.ClassName) $($e.Current.AutomationId): $t" } } } else { Write-Host '  NON APERTO' }
-  Foto $n
-  if(Aperto) { Win; Start-Sleep 2 }
+  Win; Start-Sleep 3; Foto "$caso-$n-a"; Win; Start-Sleep 3; Foto "$caso-$n-b"
 }
 $d = "$env:LOCALAPPDATA\Programs\Prove"; ni -ItemType Directory -Force $d | Out-Null
 $prog = [Environment]::GetFolderPath('Programs')
 foreach($v in 1,2) { Add-Type -TypeDefinition "[assembly: System.Reflection.AssemblyVersion(`"$v.0.0.0`")] public class P$v { public static void Main(){ System.Threading.Thread.Sleep(1500); } }" -OutputAssembly "$d\v$v.exe" -OutputType WindowsApplication }
 $sh = New-Object -ComObject WScript.Shell
 function Lnk($n) { $l=$sh.CreateShortcut("$prog\Prova $n.lnk"); $l.TargetPath="$d\$n\Prova $n.exe"; $l.Description='x'; $l.Save() }
-$nomi = 'Ferma','Scambio','Collegamento','Copia'
-[Environment]::OSVersion.VersionString
-Get-Process | ? { $_.MainWindowTitle } | % { "$($_.Name): $($_.MainWindowTitle)" }
 New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Force | Out-Null
 Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' DisablePrivacyExperience 1 -Type DWord
-Foto 'oobe0'
 foreach($k in 1..4){ [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2 }
-Foto 'oobe1'
 Stop-Process -Name wsl,WWAHost,WindowsTerminal,OpenConsole -Force -EA 0
-Get-Process | ? { $_.MainWindowTitle -or $_.Name -match 'OOBE|Cloud|Start|Search' } | % { "$($_.Name): $($_.MainWindowTitle)" }
-Start-Sleep 2
-Guarda 'inizio'
-foreach($n in $nomi) { ni -ItemType Directory -Force "$d\$n" | Out-Null; cp "$d\v1.exe" "$d\$n\Prova $n.exe"; Lnk $n }
+Add-Type -Namespace W -Name R -MemberDefinition '[DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool ReplaceFile(string a,string b,string c,uint f,IntPtr d,IntPtr e);'
+function Metti($n) { ni -ItemType Directory -Force "$d\$n" | Out-Null; cp "$d\v1.exe" "$d\$n\Prova $n.exe"; Lnk $n; Start-Sleep 4 }
+$mt = "$env:LOCALAPPDATA\Programs\Multi-Tool\Multi-Tool"
+if($caso -like 'vera*') {
+  foreach($v in '1.5.8','1.5.9') { Invoke-WebRequest "https://github.com/aleee263866/multi-tool/releases/download/v$v/Multi-Tool-Installa.exe" -OutFile "$env:TEMP\Multi-Tool-Installa-$v.exe" -UseBasicParsing }
+  Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.8.exe" '--installa --zitto' -Wait; Start-Sleep 4
+} else { Metti 'Caso' }
+Metti 'Uno'; Metti 'Due'
+Start-Sleep 5
+Guarda 'prima'
+$x="$d\Caso\Prova Caso"
+switch($caso) {
+  'scambio' { mv "$x.exe" "$x.vecchio"; cp "$d\v2.exe" "$x.nuovo"; mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
+  'lento' { mv "$x.exe" "$x.vecchio"; Start-Sleep 3; cp "$d\v2.exe" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
+  'collegamento' { Lnk 'Caso' }
+  'replace' { cp "$d\v2.exe" "$x.nuovo"; [W.R]::ReplaceFile("$x.exe","$x.nuovo","$x.vecchio",0,[IntPtr]::Zero,[IntPtr]::Zero); Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
+  'vera-app' { $p=Start-Process "$mt.exe" '--tray' -PassThru; Start-Sleep 3; cp "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" "$mt.nuovo"; mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
+  'vera-installa' { Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" '--installa --zitto' -Wait }
+}
 Start-Sleep 10
-Guarda 'installate'
-function Avvia { $a=(New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder'); foreach($i in $a.Items()) { if($i.Name -like 'Prova *'){ Write-Host "avvio $($i.Name) = $($i.Path)"; $i.InvokeVerb('open'); Start-Sleep 3 } } }
-Avvia
-Start-Sleep 4
-Guarda 'usate'
-$x="$d\Scambio\Prova Scambio"; mv "$x.exe" "$x.vecchio"; cp "$d\v2.exe" "$x.nuovo"; mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe" ; Start-Sleep 3; rm "$x.vecchio"
-Lnk 'Collegamento'
-cp -Force "$d\v2.exe" "$d\Copia\Prova Copia.exe"
-Start-Sleep 12
-Guarda 'aggiornate'
+Guarda 'dopo'
