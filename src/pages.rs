@@ -82,7 +82,7 @@ pub enum Cmd {
     PickLockFile, PickLockFolder, CloseHolder(lock::Holder), LockAgain,
     PickDisk, ScanDisk(PathBuf), DiskBack, Trash, EmptyBin, CleanTemp, Theme, Autostart(bool), SendTo(bool), Place(PathBuf), DropPlaces(Vec<PathBuf>), Quit, GoTo(usize), SaveConfig,
     Record(usize), ClearKey(usize), ResetKeys,
-    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, NextNet, ShowNews, Install, NoInstall,
+    Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, ClearPhone, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
     Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
     ShowLook, ShowFiles, CopyPhoto(Arc<phone::Photo>), SavePhotos(Vec<Arc<phone::Photo>>), DropPhoto(Arc<phone::Photo>),
@@ -356,6 +356,8 @@ pub struct App {
     pub view: R,
     pub cut: cut::Shared,
     pub srv: Option<phone::Server>,
+    /// Il codice dell'ultima condivisione, se si è spenta da sola
+    pub code: Option<String>,
     pub outbox: Vec<PathBuf>,
     /// Quello che è arrivato resta in elenco anche a condivisione spenta
     pub arrived: Vec<phone::Item>,
@@ -492,12 +494,21 @@ fn tile_at(c: R, n: usize) -> R {
     r(c.x + (n % 2) as f32 * (w + 12.0), 98.0 + (n / 2) as f32 * 88.0, w, 76.0)
 }
 
-/// Una cartella vale per i file che contiene (solo il primo livello).
-pub fn expand(list: Vec<PathBuf>) -> Vec<PathBuf> {
+/// Una cartella vale per i file che contiene (solo il primo livello) e che gli strumenti sanno trattare.
+pub fn expand(list: Vec<PathBuf>) -> Vec<PathBuf> { open_up(list, |p| media::kind(p).is_some() || win::ext(p) == "pdf") }
+
+/// Al telefono va bene qualsiasi file, tranne quelli che Windows tiene nascosti nelle cartelle.
+pub fn sendable(list: Vec<PathBuf>) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 2 | 4;
+    open_up(list, |p| p.metadata().is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM == 0))
+}
+
+fn open_up(list: Vec<PathBuf>, good: impl Fn(&std::path::Path) -> bool) -> Vec<PathBuf> {
     let mut out = vec![];
     for p in list {
         if p.is_dir() {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(&p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && (media::kind(p).is_some() || win::ext(p) == "pdf")).collect()).unwrap_or_default();
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && good(p)).collect()).unwrap_or_default();
             v.sort();
             out.extend(v);
         } else if p.is_file() { out.push(p); }
@@ -538,7 +549,7 @@ impl App {
     fn takes(&self, l: &Load) -> bool {
         if self.ask.is_some() { return false; }
         let Load::Files(v) = l else { return self.page == YOUTUBE };
-        let all = expand(v.clone());
+        let all = if self.page == PHONE { sendable(v.clone()) } else { expand(v.clone()) };
         if all.is_empty() { return false; }
         match self.page {
             CONVERT | COMPRESS | PDF => { let s = self.slot(); all.iter().all(|p| self.fits(s, p, None)) }
@@ -556,7 +567,7 @@ impl App {
         if !always_ask && self.takes(&l) {
             let Load::Files(v) = l else { self.ask = Some(l); self.cmds.push(Cmd::Do(self.page, 0)); return };
             match self.page {
-                PHONE => self.share(expand(v)),
+                PHONE => self.share(sendable(v)),
                 CUT | LOCK | OCR | DISK => { self.ask = Some(Load::Files(v)); self.cmds.push(Cmd::Do(self.page, 0)); }
                 _ => { let s = self.slot(); self.add(s, v); }
             }
@@ -665,7 +676,7 @@ impl App {
             if one { v.push(("Taglia", "Tieni solo un pezzo", ic::SCISSORS, CUT, 0)); }
             v.push(("Converti", "MP3, WAV, M4A e altri", ic::ARROW_LEFT_RIGHT, CONVERT, 0));
         }
-        if !f.is_empty() { v.push(("Manda al telefono", "Lo scarichi inquadrando un QR", ic::SMARTPHONE, PHONE, 0)); }
+        if !f.is_empty() || !sendable(list.clone()).is_empty() { v.push(("Manda al telefono", "Lo scarichi inquadrando un QR", ic::SMARTPHONE, PHONE, 0)); }
         if folder { v.push(("Vedi cosa occupa spazio", "Le cartelle e i file più grandi", ic::HARD_DRIVE, DISK, 0)); }
         if list.len() == 1 { v.push((if folder { "Vedi chi la blocca" } else { "Vedi chi lo blocca" }, "Se Windows dice che è in uso", ic::LOCK_KEYHOLE, LOCK, 0)); }
         v
@@ -2085,6 +2096,18 @@ impl App {
         self.head(lx, b.y + 180.0, "Testo per il telefono");
         let t = self.ui.edit(id("ph-text", 0), r(lx, b.y + 206.0, lw, 62.0), "Scrivi qui un link o un testo: lo copi dal telefono", true);
         if let Some(s) = &srv { s.set_text(&t.replace("\r\n", "\n")); }
+        if !t.is_empty() {
+            use phone::Sent::*;
+            let (say, c) = match srv.as_ref().map(|s| s.sent()) {
+                None => ("Premi Avvia per mandarlo", th.muted),
+                Some(Never) => ("Lo vede appena inquadra il codice", th.muted),
+                Some(Asleep) => ("Lo vede appena riapre la pagina", th.muted),
+                Some(Going) => ("Lo mando...", th.muted),
+                Some(There) => ("Arrivato sul telefono", th.ok),
+            };
+            self.ui.text(r(b.right() - 270.0, b.y + 180.0, 236.0, 20.0), say, 13.0, 400, c, Align::Right);
+            if self.ui.icon_button(id("ph-svuota", 0), r(b.right() - 28.0, b.y + 176.0, 28.0, 28.0), ic::X, true) { self.cmds.push(Cmd::ClearPhone); }
+        }
         self.head(lx, b.y + 284.0, "Arrivati dal telefono");
         let a = r(lx, b.y + 310.0, lw, b.h - 310.0);
         self.ui.card(a);
@@ -2096,20 +2119,23 @@ impl App {
             top += 40.0;
         } else if inbox.is_empty() { self.ui.text(a, "Le foto le copi o le salvi tu, il resto va in Download", 14.0, 400, th.muted, Align::Center); }
         let mut act = None;
-        // I file si riconoscono dal posto; i testi si contano dal fondo, perché i più nuovi stanno in cima
-        let keys: Vec<u32> = inbox.iter().enumerate().map(|(i, x)| match x {
+        let keys: Vec<u32> = inbox.iter().map(|x| match x {
             phone::Item::File(p) => id(&p.to_string_lossy(), 0),
             phone::Item::Photo(p) => id(&p.path.to_string_lossy(), 0),
-            phone::Item::Text(_) => id("arrivato", inbox.len() - i),
+            phone::Item::Text(t) => id("arrivato", t.as_ptr() as usize),
         }).collect();
         let photos: Vec<_> = inbox.iter().filter_map(|x| if let phone::Item::Photo(p) = x { Some(p.clone()) } else { None }).collect();
         if photos.len() > 1 && self.ui.button(id("ph-tutte", 0), r(b.right() - 112.0, b.y + 278.0, 112.0, 28.0), "Salva tutte", None) { act = Some(Cmd::SavePhotos(photos.clone())); }
         let rh = if photos.is_empty() { 38.0 } else { 52.0 };
         self.ui.rows("ph-in", r(a.x + 6.0, top, a.w - 12.0, a.bottom() - 6.0 - top), &keys, rh, th.card, |ui, i, q| {
             let m = q.y + q.h / 2.0;
-            let (t, icon, go) = match &inbox[i] {
-                phone::Item::File(p) => (win::file_name(p), ic::FOLDER_OPEN, Cmd::Reveal(p.clone())),
-                phone::Item::Text(t) => (t.replace('\n', " "), ic::COPY, Cmd::CopyPrivate(t.clone())),
+            let (t, tools) = match &inbox[i] {
+                phone::Item::File(p) => (win::file_name(p), vec![(ic::FOLDER_OPEN, Cmd::Reveal(p.clone())), (ic::COPY, Cmd::CopyFiles(vec![p.clone()]))]),
+                phone::Item::Text(t) => {
+                    let mut v = vec![(ic::COPY, Cmd::CopyPrivate(t.to_string()))];
+                    if win::is_url(t) { v.push((ic::EXTERNAL_LINK, Cmd::OpenUrl(t.to_string()))); }
+                    (t.replace('\n', " "), v)
+                }
                 phone::Item::Photo(p) => {
                     // Un clic sulla foto la apre grande
                     let pic = r(q.x + 6.0, m - 21.0, 42.0, 42.0);
@@ -2127,8 +2153,10 @@ impl App {
                     return ui.path_text(r(pic.right() + 12.0, q.y, x - pic.right() - 22.0, q.h), &win::file_name(&p.path), 14.0, th.text);
                 }
             };
-            ui.text(r(q.x + 10.0, q.y, q.w - 52.0, q.h), &t, 14.0, 400, ui.th.text, Align::Left);
-            if ui.icon_button(id("ph-go", i), r(q.right() - 36.0, m - 15.0, 30.0, 30.0), icon, true) { act = Some(go); }
+            ui.text(r(q.x + 10.0, q.y, q.w - 20.0 - 32.0 * tools.len() as f32, q.h), &t, 14.0, 400, ui.th.text, Align::Left);
+            for (n, (icon, go)) in tools.into_iter().enumerate() {
+                if ui.icon_button(id("ph-go", i * 2 + n), r(q.right() - 36.0 - 32.0 * n as f32, m - 15.0, 30.0, 30.0), icon, true) { act = Some(go); }
+            }
         });
         if let Some(c) = act { self.cmds.push(c); }
     }
@@ -2611,6 +2639,16 @@ mod tests {
     fn names_of(o: &Order) -> String { write_order(o).1 }
     const NEW: &str = "0,1,2,11,3|4,5,6,7|13,8,9";
     const THREE: &str = "File e video|Schermo|Computer";
+
+    #[test]
+    fn una_cartella_per_il_telefono() {
+        let d = std::env::temp_dir().join(format!("prova-cartella-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("dentro")).unwrap();
+        for n in ["foto.jpg", "tema.docx", "appunti.pdf"] { std::fs::write(d.join(n), b"x").unwrap(); }
+        assert_eq!(expand(vec![d.clone()]).len(), 2);
+        assert_eq!(sendable(vec![d.clone()]).iter().map(|p| win::file_name(p)).collect::<Vec<_>>(), ["appunti.pdf", "foto.jpg", "tema.docx"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn strumenti_salvati() {

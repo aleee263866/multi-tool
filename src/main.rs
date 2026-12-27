@@ -172,7 +172,7 @@ fn main() {
         let (page, spot) = (HOME, cfg.place);
         let known = update::known(&cfg.found);
         let app = App {
-            ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, outbox: vec![], arrived: vec![], recent: recent::load(), nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
+            ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, code: None, outbox: vec![], arrived: vec![], recent: recent::load(), nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
             recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
@@ -1008,13 +1008,16 @@ fn exec(h: HWND, c: Cmd) {
         Cmd::PhoneOn => {
             if with(|a| a.srv.is_some()) == Some(true) { return; }
             let Some((f, acc)) = with(|a| (std::mem::take(&mut a.outbox), a.ui.th)) else { return };
-            match phone::start(f.clone(), PHONE, acc.acc, acc.on_acc) {
+            match phone::start(f.clone(), with(|a| a.code.take()).flatten(), PHONE, acc.acc, acc.on_acc) {
                 Ok(s) => { with(|a| { s.st().inbox = std::mem::take(&mut a.arrived); a.srv = Some(s); a.nets = phone::addresses(); a.net = 0; }); }
                 Err(e) => { with(|a| a.outbox = f); overlay::toast(&e, None); }
             }
         }
         Cmd::PhoneOff => {
             with(|a| if let Some(s) = a.srv.take() {
+                // Spenta da sola per il troppo silenzio: riaccendendola, la pagina già aperta sul telefono torna a funzionare.
+                // Fermata apposta: il codice vecchio non vale più.
+                a.code = s.stopped().then(|| s.token.clone());
                 s.stop();
                 let mut t = s.st();
                 a.outbox = std::mem::take(&mut t.files);
@@ -1024,6 +1027,7 @@ fn exec(h: HWND, c: Cmd) {
             job::wake(false, UPDATE);
         }
         Cmd::PhoneAdd => { let f = win::pick_files(h, "Tutti i file", "*.*", true); with(|a| a.share(f)); }
+        Cmd::ClearPhone => set_text(ui::id("ph-text", 0), ""),
         Cmd::NextNet => { with(|a| { let old = a.nets.len(); a.nets = phone::addresses(); a.net = if a.nets.len() == old && old > 0 { (a.net + 1) % old } else { 0 }; }); }
         Cmd::DiskBack => {
             with(|a| { *a.scan.lock().unwrap() = None; a.kids = None; a.picked.clear(); a.jobs[DISK].clear(); });
@@ -1109,7 +1113,7 @@ fn act(h: HWND, page: usize, mode: usize) {
         DISK => { go(h, DISK); if let Some(p) = list.into_iter().next() { exec(h, Cmd::ScanDisk(p)); } }
         CUT => { go(h, CUT); if let Some(p) = expand(list).into_iter().next() { open_cut(p); } }
         OCR => { go(h, OCR); if let Some(p) = expand(list).into_iter().next() { read_text(ocr::From::File(p), true); } }
-        PHONE => { go(h, PHONE); with(|a| a.share(expand(list))); exec(h, Cmd::PhoneOn); }
+        PHONE => { go(h, PHONE); with(|a| a.share(sendable(list))); exec(h, Cmd::PhoneOn); }
         _ => {
             if page == PDF { with(|a| a.pdf_mode = mode); }
             go(h, page);

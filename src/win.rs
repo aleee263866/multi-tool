@@ -170,6 +170,8 @@ fn set_clipboard(owner: HWND, format: u32, bytes: &[u8], private: bool) -> bool 
                 }
                 let ok = SetClipboardData(format, Some(HANDLE(mem.0))).is_ok();
                 let _ = CloseClipboard();
+                // Se non se la sono presa gli appunti, la memoria è ancora nostra
+                if !ok { let _ = GlobalFree(Some(mem)); }
                 return ok;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
