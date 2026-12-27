@@ -28,6 +28,14 @@ Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' DisablePrivacy
 foreach($k in 1..4){ [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2 }
 Stop-Process -Name wsl,WWAHost,WindowsTerminal,OpenConsole -Force -EA 0
 Add-Type -Namespace W -Name R -MemberDefinition '[DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool ReplaceFile(string a,string b,string c,uint f,IntPtr d,IntPtr e);'
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential,Pack=4)] public struct PK { public Guid g; public uint p; }
+[StructLayout(LayoutKind.Explicit,Size=24)] public struct PV { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public short b; [FieldOffset(16)] public long z; }
+[ComImport,Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IPS { void GetCount(out uint c); void GetAt(uint i,out PK k); void GetValue(ref PK k,out PV v); void SetValue(ref PK k,ref PV v); void Commit(); }
+public static class Prop { [DllImport("shell32.dll",CharSet=CharSet.Unicode,PreserveSig=false)] static extern void SHGetPropertyStoreFromParsingName(string p,IntPtr b,uint f,ref Guid r,[MarshalAs(UnmanagedType.Interface)] out IPS s);
+ public static string Escludi(string f){ var r=typeof(IPS).GUID; IPS s; SHGetPropertyStoreFromParsingName(f,IntPtr.Zero,2,ref r,out s); var k=new PK{g=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),p=8}; var v=new PV{vt=11,b=-1}; s.SetValue(ref k,ref v); s.Commit(); PV o; s.GetValue(ref k,out o); Marshal.ReleaseComObject(s); return o.vt+" "+o.b; } }
+'@
 function Metti($n) { ni -ItemType Directory -Force "$d\$n" | Out-Null; cp "$d\v1.exe" "$d\$n\Prova $n.exe"; Lnk $n; Start-Sleep 4 }
 $mt = "$env:LOCALAPPDATA\Programs\Multi-Tool\Multi-Tool"
 Menu $true; Start-Sleep 2; Menu $false
@@ -39,14 +47,10 @@ if($caso -ne 'date') { Metti 'Uno' }
 Start-Sleep 35
 Guarda 'prima'
 $x="$d\Caso\Prova Caso"
-if($caso -eq 'date') {
-  $v=(Get-Date).AddDays(-30)
-  function Vecchia($n,$q) { ni -ItemType Directory -Force "$d\$n" | Out-Null; $e="$d\$n\Prova $n.exe"; cp "$d\v1.exe" $e
-    $l=$sh.CreateShortcut("$d\Prova $n.lnk"); $l.TargetPath=$e; $l.Save()
-    if($q -match 'c'){ (gi "$d\Prova $n.lnk").CreationTime=$v }; if($q -match 'm'){ (gi "$d\Prova $n.lnk").LastWriteTime=$v }; if($q -match 'x'){ (gi $e).CreationTime=$v }; if($q -match 'y'){ (gi $e).LastWriteTime=$v }
-    mv "$d\Prova $n.lnk" "$prog\Prova $n.lnk"; Start-Sleep 2 }
-  Vecchia 'Exe crea' 'x'; Vecchia 'Exe scrive' 'y'; Vecchia 'Exe due' 'xy'; Vecchia 'Nuova' '-'
-  Start-Sleep 20; Guarda 'usato'; Start-Sleep 25; Guarda 'dopo'; exit 0
+if($caso -like 'escludi*') {
+  if($caso -eq 'escludi-dopo') { [Prop]::Escludi("$prog\Prova Caso.lnk") }
+  else { ni -ItemType Directory -Force "$d\Zitta" | Out-Null; cp "$d\v1.exe" "$d\Zitta\Prova Zitta.exe"; $l=$sh.CreateShortcut("$d\Prova Zitta.lnk"); $l.TargetPath="$d\Zitta\Prova Zitta.exe"; $l.Save(); [Prop]::Escludi("$d\Prova Zitta.lnk"); mv "$d\Prova Zitta.lnk" "$prog\" }
+  Start-Sleep 5; Metti 'Spia'; Start-Sleep 30; Guarda 'dopo'; Start-Sleep 20; Guarda 'poi'; exit 0
 }
 Stop-Service w32time -Force -EA 0
 $giorni = if($caso -match '^gg(\d+)'){[int]$Matches[1]}else{20}; $ora=Get-Date; Set-Date ($ora.AddDays($giorni)) | Out-Null

@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        caso: [gg2, gg4, gg6, gg8, ricrea, assente, collegamento, vera-app, vera-installa]
+        caso: [escludi, escludi-dopo]
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
