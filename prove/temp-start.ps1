@@ -34,8 +34,8 @@ Menu $true; Start-Sleep 2; Menu $false
 if($caso -like 'vera*') {
   foreach($v in '1.5.8','1.5.9') { Invoke-WebRequest "https://github.com/aleee263866/multi-tool/releases/download/v$v/Multi-Tool-Installa.exe" -OutFile "$env:TEMP\Multi-Tool-Installa-$v.exe" -UseBasicParsing }
   Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.8.exe" '--installa --zitto' -Wait; Start-Sleep 4
-} else { Metti 'Caso' }
-Metti 'Uno'; Metti 'Due'
+} elseif($caso -ne 'date') { Metti 'Caso' }
+if($caso -ne 'date') { Metti 'Uno' }
 Start-Sleep 10
 Guarda 'prima'
 $x="$d\Caso\Prova Caso"
@@ -43,26 +43,30 @@ if($caso -eq 'date') {
   $v=(Get-Date).AddDays(-30)
   function Vecchia($n,$q) { ni -ItemType Directory -Force "$d\$n" | Out-Null; $e="$d\$n\Prova $n.exe"; cp "$d\v1.exe" $e
     $l=$sh.CreateShortcut("$d\Prova $n.lnk"); $l.TargetPath=$e; $l.Save()
-    if($q -match 'c'){ (gi "$d\Prova $n.lnk").CreationTime=$v }; if($q -match 'm'){ (gi "$d\Prova $n.lnk").LastWriteTime=$v }; if($q -match 'e'){ (gi $e).CreationTime=$v; (gi $e).LastWriteTime=$v }
+    if($q -match 'c'){ (gi "$d\Prova $n.lnk").CreationTime=$v }; if($q -match 'm'){ (gi "$d\Prova $n.lnk").LastWriteTime=$v }; if($q -match 'x'){ (gi $e).CreationTime=$v }; if($q -match 'y'){ (gi $e).LastWriteTime=$v }
     mv "$d\Prova $n.lnk" "$prog\Prova $n.lnk"; Start-Sleep 2 }
-  Vecchia 'Creata' 'c'; Vecchia 'Modificata' 'm'; Vecchia 'Exe' 'e'; Vecchia 'Tutto' 'cme'
-  Start-Sleep 5; Guarda 'usato'; Guarda 'dopo'; exit 0
+  Vecchia 'Exe crea' 'x'; Vecchia 'Exe scrive' 'y'; Vecchia 'Exe due' 'xy'; Vecchia 'Nuova' '-'
+  Start-Sleep 20; Guarda 'usato'; Start-Sleep 25; Guarda 'dopo'; exit 0
 }
 Stop-Service w32time -Force -EA 0
 $ora=Get-Date; Set-Date ($ora.AddDays(20)) | Out-Null
 Stop-Process -Name StartMenuExperienceHost -Force; Start-Sleep 4
 Guarda 'usato'
+function Date($q) { $f=if($caso -like 'vera*'){"$mt.exe"}else{"$x.exe"}; $i=gi $f; Write-Host "$q exe crea $($i.CreationTime) scrive $($i.LastWriteTime)" }
+Date 'prima'
 switch($caso) {
-  'scambio' { mv "$x.exe" "$x.vecchio"; cp "$d\v2.exe" "$x.nuovo"; mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
+  'nuovo' { [IO.File]::WriteAllBytes("$x.nuovo",[IO.File]::ReadAllBytes("$d\v2.exe")); mv "$x.exe" "$x.vecchio"; mv "$x.nuovo" "$x.exe"; (gi "$x.exe").CreationTime=Get-Date; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
+  'scambio' { mv "$x.exe" "$x.vecchio"; [IO.File]::WriteAllBytes("$x.nuovo",[IO.File]::ReadAllBytes("$d\v2.exe")); mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
   'avvio' { Start-Process "$x.exe" }
   'lento' { mv "$x.exe" "$x.vecchio"; Start-Sleep 3; cp "$d\v2.exe" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
   'collegamento' { Lnk 'Caso' }
   'replace' { cp "$d\v2.exe" "$x.nuovo"; [W.R]::ReplaceFile("$x.exe","$x.nuovo","$x.vecchio",0,[IntPtr]::Zero,[IntPtr]::Zero); Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
-  'vera-app' { $p=Start-Process "$mt.exe" '--tray' -PassThru; Start-Sleep 3; cp "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" "$mt.nuovo"; mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
+  'vera-app' { $p=Start-Process "$mt.exe" '--tray' -PassThru; Start-Sleep 3; [IO.File]::WriteAllBytes("$mt.nuovo",[IO.File]::ReadAllBytes("$env:TEMP\Multi-Tool-Installa-1.5.9.exe")); mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
   'vera-installa' { Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" '--installa --zitto' -Wait }
 }
-Start-Sleep 20
+Date 'dopo'
+Start-Sleep 35
 Guarda 'dopo'
-Start-Sleep 8
+Start-Sleep 30
 Guarda 'poi'
 Set-Date ((Get-Date).AddDays(-20)) | Out-Null
