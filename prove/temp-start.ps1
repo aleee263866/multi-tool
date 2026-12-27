@@ -13,6 +13,7 @@ function Foto($n) {
 }
 function Guarda($n) {
   Stop-Process -Name wsl,WindowsTerminal,OpenConsole -Force -EA 0
+foreach($k in 1..4) { Win; Start-Sleep 4 }
   Win; Start-Sleep 3; Foto "$caso-$n-a"; Win; Start-Sleep 3; Foto "$caso-$n-b"
 }
 $d = "$env:LOCALAPPDATA\Programs\Prove"; ni -ItemType Directory -Force $d | Out-Null
@@ -33,7 +34,7 @@ if($caso -like 'vera*') {
   Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.8.exe" '--installa --zitto' -Wait; Start-Sleep 4
 } else { Metti 'Caso' }
 Metti 'Uno'; Metti 'Due'
-Start-Sleep 30
+Start-Sleep 10
 Guarda 'prima'
 $x="$d\Caso\Prova Caso"
 switch($caso) {
@@ -44,5 +45,7 @@ switch($caso) {
   'vera-app' { $p=Start-Process "$mt.exe" '--tray' -PassThru; Start-Sleep 3; cp "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" "$mt.nuovo"; mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
   'vera-installa' { Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" '--installa --zitto' -Wait }
 }
-Start-Sleep 40
+Start-Sleep 20
 Guarda 'dopo'
+Start-Sleep 25
+Guarda 'poi'
