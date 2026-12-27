@@ -39,8 +39,18 @@ Metti 'Uno'; Metti 'Due'
 Start-Sleep 10
 Guarda 'prima'
 $x="$d\Caso\Prova Caso"
-Menu $true; Start-Sleep 1; [W.M]::SetCursorPos(300,502); Start-Sleep -Milliseconds 300; [W.M]::mouse_event(2,0,0,0,[IntPtr]::Zero); [W.M]::mouse_event(4,0,0,0,[IntPtr]::Zero)
-Start-Sleep 1; Write-Host "acceso: $((Get-Process | ? { $_.Name -like 'Prova*' -or $_.Name -like 'Multi-Tool*' }).Name)"; Start-Sleep 5
+if($caso -eq 'date') {
+  $v=(Get-Date).AddDays(-30)
+  function Vecchia($n,$q) { ni -ItemType Directory -Force "$d\$n" | Out-Null; $e="$d\$n\Prova $n.exe"; cp "$d\v1.exe" $e
+    $l=$sh.CreateShortcut("$d\Prova $n.lnk"); $l.TargetPath=$e; $l.Save()
+    if($q -match 'c'){ (gi "$d\Prova $n.lnk").CreationTime=$v }; if($q -match 'm'){ (gi "$d\Prova $n.lnk").LastWriteTime=$v }; if($q -match 'e'){ (gi $e).CreationTime=$v; (gi $e).LastWriteTime=$v }
+    mv "$d\Prova $n.lnk" "$prog\Prova $n.lnk"; Start-Sleep 2 }
+  Vecchia 'Creata' 'c'; Vecchia 'Modificata' 'm'; Vecchia 'Exe' 'e'; Vecchia 'Tutto' 'cme'
+  Start-Sleep 5; Guarda 'usato'; Guarda 'dopo'; exit 0
+}
+Stop-Service w32time -Force -EA 0
+$ora=Get-Date; Set-Date ($ora.AddDays(20)) | Out-Null
+Stop-Process -Name StartMenuExperienceHost -Force; Start-Sleep 4
 Guarda 'usato'
 switch($caso) {
   'scambio' { mv "$x.exe" "$x.vecchio"; cp "$d\v2.exe" "$x.nuovo"; mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
@@ -48,10 +58,11 @@ switch($caso) {
   'lento' { mv "$x.exe" "$x.vecchio"; Start-Sleep 3; cp "$d\v2.exe" "$x.exe"; Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
   'collegamento' { Lnk 'Caso' }
   'replace' { cp "$d\v2.exe" "$x.nuovo"; [W.R]::ReplaceFile("$x.exe","$x.nuovo","$x.vecchio",0,[IntPtr]::Zero,[IntPtr]::Zero); Start-Process "$x.exe"; Start-Sleep 3; rm "$x.vecchio" }
-  'vera-app' { $p=Get-Process Multi-Tool; cp "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" "$mt.nuovo"; mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
+  'vera-app' { $p=Start-Process "$mt.exe" '--tray' -PassThru; Start-Sleep 3; cp "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" "$mt.nuovo"; mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
   'vera-installa' { Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" '--installa --zitto' -Wait }
 }
 Start-Sleep 20
 Guarda 'dopo'
-Start-Sleep 25
+Start-Sleep 8
 Guarda 'poi'
+Set-Date ((Get-Date).AddDays(-20)) | Out-Null
