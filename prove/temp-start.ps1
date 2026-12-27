@@ -27,12 +27,13 @@ Stop-Process -Name wsl,WWAHost,WindowsTerminal,OpenConsole -Force -EA 0
 Add-Type -Namespace W -Name R -MemberDefinition '[DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool ReplaceFile(string a,string b,string c,uint f,IntPtr d,IntPtr e);'
 function Metti($n) { ni -ItemType Directory -Force "$d\$n" | Out-Null; cp "$d\v1.exe" "$d\$n\Prova $n.exe"; Lnk $n; Start-Sleep 4 }
 $mt = "$env:LOCALAPPDATA\Programs\Multi-Tool\Multi-Tool"
+Win; Start-Sleep 3; Win; Start-Sleep 2
 if($caso -like 'vera*') {
   foreach($v in '1.5.8','1.5.9') { Invoke-WebRequest "https://github.com/aleee263866/multi-tool/releases/download/v$v/Multi-Tool-Installa.exe" -OutFile "$env:TEMP\Multi-Tool-Installa-$v.exe" -UseBasicParsing }
   Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.8.exe" '--installa --zitto' -Wait; Start-Sleep 4
 } else { Metti 'Caso' }
 Metti 'Uno'; Metti 'Due'
-Start-Sleep 5
+Start-Sleep 30
 Guarda 'prima'
 $x="$d\Caso\Prova Caso"
 switch($caso) {
@@ -43,5 +44,5 @@ switch($caso) {
   'vera-app' { $p=Start-Process "$mt.exe" '--tray' -PassThru; Start-Sleep 3; cp "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" "$mt.nuovo"; mv "$mt.exe" "$mt.vecchio"; mv "$mt.nuovo" "$mt.exe"; $p | Stop-Process; Start-Process "$mt.exe" '--aggiornato 0'; Start-Sleep 5; ls (Split-Path $mt) | % { "$($_.Name) $($_.Length)" } }
   'vera-installa' { Start-Process "$env:TEMP\Multi-Tool-Installa-1.5.9.exe" '--installa --zitto' -Wait }
 }
-Start-Sleep 10
+Start-Sleep 40
 Guarda 'dopo'
