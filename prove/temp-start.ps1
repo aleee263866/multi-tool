@@ -11,7 +11,7 @@ function Foto($n) {
   Write-Host "FOTO $n"; $s=[Convert]::ToBase64String($m.ToArray()); for($k=0;$k -lt $s.Length;$k+=4000){Write-Host ("B64 "+$s.Substring($k,[Math]::Min(4000,$s.Length-$k)))}; Write-Host 'FINE'
 }
 function Guarda($n) {
-  Win; Start-Sleep 5
+  Win; Start-Sleep 3
   Write-Host "== $n =="
   foreach($w in $U::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)) {
     $p = (Get-Process -Id $w.Current.ProcessId -EA 0).Name
@@ -30,19 +30,24 @@ function Lnk($n) { $l=$sh.CreateShortcut("$prog\Prova $n.lnk"); $l.TargetPath="$
 $nomi = 'Ferma','Scambio','Collegamento','Copia'
 [Environment]::OSVersion.VersionString
 Get-Process | ? { $_.MainWindowTitle } | % { "$($_.Name): $($_.MainWindowTitle)" }
+New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Force | Out-Null
+Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' DisablePrivacyExperience 1 -Type DWord
+Foto 'oobe0'
+foreach($k in 1..4){ [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2 }
+Foto 'oobe1'
+Stop-Process -Name wsl,WWAHost,WindowsTerminal,OpenConsole -Force -EA 0
+Get-Process | ? { $_.MainWindowTitle -or $_.Name -match 'OOBE|Cloud|Start|Search' } | % { "$($_.Name): $($_.MainWindowTitle)" }
+Start-Sleep 2
 Guarda 'inizio'
 foreach($n in $nomi) { ni -ItemType Directory -Force "$d\$n" | Out-Null; cp "$d\v1.exe" "$d\$n\Prova $n.exe"; Lnk $n }
-Start-Sleep 20
+Start-Sleep 10
 Guarda 'installate'
 function Avvia { $a=(New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder'); foreach($i in $a.Items()) { if($i.Name -like 'Prova *'){ Write-Host "avvio $($i.Name) = $($i.Path)"; $i.InvokeVerb('open'); Start-Sleep 3 } } }
-Avvia; Avvia
-Start-Sleep 10
+Avvia
+Start-Sleep 4
 Guarda 'usate'
 $x="$d\Scambio\Prova Scambio"; mv "$x.exe" "$x.vecchio"; cp "$d\v2.exe" "$x.nuovo"; mv "$x.nuovo" "$x.exe"; Start-Process "$x.exe" ; Start-Sleep 3; rm "$x.vecchio"
 Lnk 'Collegamento'
 cp -Force "$d\v2.exe" "$d\Copia\Prova Copia.exe"
-Start-Sleep 25
+Start-Sleep 12
 Guarda 'aggiornate'
-Get-ChildItem "$env:LOCALAPPDATA\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy" -Recurse -File -EA 0 | % { "$($_.FullName) $($_.Length) $($_.LastWriteTime)" }
-$a=(New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder')
-foreach($i in $a.Items()) { if($i.Name -like 'Prova *'){ $i.Name; foreach($k in 'System.DateCreated','System.DateModified','System.DateAccessed','System.ItemDate','System.AppUserModel.ID','System.Link.TargetParsingPath','System.AppUserModel.InstalledDate','System.Launcher.AppState','System.DateImported'){ "   $k = $($i.ExtendedProperty($k))" } } }
