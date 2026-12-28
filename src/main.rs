@@ -615,9 +615,12 @@ fn draw(h: HWND, i: Input) {
         let _ = GetClientRect(h, &mut r);
         if r.right < 1 || r.bottom < 1 { return vec![]; }
         hand.0 = a.ui.hand;
+        let t0 = std::time::Instant::now();
         a.frame(r.right, r.bottom, i);
+        let t1 = t0.elapsed();
         let dc = GetDC(Some(h));
         a.ui.blit(dc);
+        bench(t1, t0.elapsed() - t1, r.right, r.bottom);
         ReleaseDC(Some(h), dc);
         let _ = ValidateRect(Some(h), None);
         hand.1 = a.ui.hand;
@@ -1383,7 +1386,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
             if r.right > 0 && r.bottom > 0 {
-                with(|a| { a.frame(r.right, r.bottom, Input::default()); a.ui.blit(dc); });
+                with(|a| { let t0 = std::time::Instant::now(); a.frame(r.right, r.bottom, Input::default()); let t1 = t0.elapsed(); a.ui.blit(dc); bench(t1, t0.elapsed() - t1, r.right, r.bottom); });
                 animate(h);
                 DRAWN.with(|c| c.set(true));
             }
@@ -1578,4 +1581,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     LRESULT(0)
+}
+
+// Solo per la misura: non va su main
+fn bench(frame: std::time::Duration, blit: std::time::Duration, w: i32, h: i32) {
+    use std::io::Write;
+    let Ok(p) = std::env::var("MT_BENCH") else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{} {} {w} {h}", frame.as_micros(), blit.as_micros()); }
 }
