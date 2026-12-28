@@ -1,4 +1,4 @@
-MULTI-TOOL 1.5.9
+MULTI-TOOL 1.5.10
 
 INSTALLARLO
 Apri Multi-Tool-Installa.exe e premi Installa. Non chiede permessi: si mette in %LOCALAPPDATA%\Programs\Multi-Tool
@@ -38,6 +38,7 @@ Se un video non ha sottotitoli te lo dice: senza quelli non può trascriverlo.
 TEMA E COLORE
 Il sole in basso a sinistra, o la luna se è scuro: chiaro, scuro o automatico, e il colore. Ce ne sono sei pronti, e l'ultimo pulsante apre
 la tavolozza. In Impostazioni, Generali, puoi anche scrivere il codice.
+"Sfondo colorato" tinge tutta l'app con il colore scelto. Si accende dal sole o dalle Impostazioni.
 Il coltellino lo segue nell'app, nella barra delle applicazioni e vicino all'orologio. L'icona del file resta rossa.
 
 ULTIMI FILE

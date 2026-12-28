@@ -218,7 +218,7 @@ pub struct Rename { pub key: usize, pub new: bool, pub ready: bool }
 
 #[derive(Default)]
 pub struct Config {
-    pub theme: usize, pub accent: Color, pub yt_audio: usize, pub yt_quality: usize, pub yt_folder: Option<PathBuf>, pub colors: Vec<Color>,
+    pub theme: usize, pub accent: Color, pub tinted: bool, pub yt_audio: usize, pub yt_quality: usize, pub yt_folder: Option<PathBuf>, pub colors: Vec<Color>,
     pub told_tray: bool, pub join_lines: bool, pub private: bool, pub fast_cut: usize,
     /// Strumenti nella barra laterale e nella Home, sempre in ordine di sezione
     pub order: Order,
@@ -256,6 +256,7 @@ impl Config {
             match k {
                 "tema" => c.theme = v.parse().unwrap_or(0).min(2),
                 "colore" => c.accent = read_accent(v),
+                "sfondo_colorato" => c.tinted = v == "1",
                 "riservati" => c.private = v == "1",
                 "taglio_veloce" => c.fast_cut = v.parse().unwrap_or(0).min(1),
                 "strumenti" => tools = v.to_string(),
@@ -293,7 +294,7 @@ impl Config {
     pub fn save(&self) {
         let cols: Vec<String> = self.colors.iter().map(|c| format!("{c:06X}")).collect();
         let f = self.yt_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        let mut t = format!("tema={}\ncolore={:06X}\nunisci_righe={}\nyt_audio={}\nyt_qualita={}\nyt_cartella={f}\ncolori={}\navviso_tray={}\n", self.theme, self.accent, self.join_lines as u8, self.yt_audio, self.yt_quality, cols.join(","), self.told_tray as u8);
+        let mut t = format!("tema={}\ncolore={:06X}\nsfondo_colorato={}\nunisci_righe={}\nyt_audio={}\nyt_qualita={}\nyt_cartella={f}\ncolori={}\navviso_tray={}\n", self.theme, self.accent, self.tinted as u8, self.join_lines as u8, self.yt_audio, self.yt_quality, cols.join(","), self.told_tray as u8);
         let (tools, names) = write_order(&self.order);
         t += &format!("riservati={}\ntaglio_veloce={}\nstrumenti={tools}\nsezioni={names}\n", self.private as u8, self.fast_cut);
         if let Some(p) = self.place { t += &format!("finestra={}\n", p.map(|x| x.to_string()).join(",")); }
@@ -434,11 +435,11 @@ pub struct Scene {
     tab: (usize, usize, bool, u32),
     /// Tutto il resto che può comparire o sparire dentro una pagina
     rest: u64,
-    /// Tema e colore
-    look: (bool, Color),
+    /// Tema, colore e sfondo
+    look: (bool, Color, Color),
 }
 
-impl Scene { pub fn none() -> Scene { Scene { page: usize::MAX, tab: Default::default(), rest: 0, look: (false, 0) } } }
+impl Scene { pub fn none() -> Scene { Scene { page: usize::MAX, tab: Default::default(), rest: 0, look: (false, 0, 0) } } }
 
 /// La tavolozza: aperta o no, il punto scelto, e il colore scritto nella casella del codice.
 #[derive(Default)]
@@ -732,7 +733,7 @@ impl App {
     }
 
     /// Il colore è cambiato sotto la mano: non è una scena nuova, e non deve sfumare.
-    pub fn look_is(&mut self, t: Theme) { self.scene.look = (t.dark, t.acc); }
+    pub fn look_is(&mut self, t: Theme) { self.scene.look = (t.dark, t.acc, t.bg); }
 
     fn scene(&self) -> Scene {
         let page = if self.ask.is_some() { 999 } else { self.page };
@@ -769,7 +770,7 @@ impl App {
         }
         let deep = page == DISK && self.scan.lock().unwrap().is_some();
         let tab = if page == SETTINGS { (self.set_tab, 0, false, 0) } else if page == DISK { (0, self.disk_sub, deep, if deep && self.disk_view == 1 { self.disk_at } else { 0 }) } else { Default::default() };
-        Scene { page, tab, rest: h.finish(), look: (self.ui.th.dark, self.ui.th.acc) }
+        Scene { page, tab, rest: h.finish(), look: (self.ui.th.dark, self.ui.th.acc, self.ui.th.bg) }
     }
 
     /// Si passa da una scena all'altra. Quella di prima è già stata messa da parte e svanisce; la nuova arriva
@@ -2320,14 +2321,15 @@ impl App {
     /// Riquadro con un titolo sopra e `n` righe alte `rh` divise da un filo. Ritorna le righe e dove finisce.
     fn group(&mut self, b: R, y: f32, title: &str, n: usize, rh: f32) -> (Vec<R>, f32) { self.group_with(b, y, title, n, rh, 0.0) }
 
-    /// Come `group`, con altro spazio sotto l'ultima riga.
+    /// Come `group`, con altro spazio prima dell'ultima riga.
     fn group_with(&mut self, b: R, y: f32, title: &str, n: usize, rh: f32, more: f32) -> (Vec<R>, f32) {
         let th = self.ui.th;
         self.ui.text(r(b.x + 2.0, y, b.w - 4.0, 18.0), title, 13.0, 600, th.muted, Align::Left);
         let a = r(b.x, y + 25.0, b.w, n as f32 * rh + more);
         self.ui.card(a);
-        for i in 1..n { self.ui.fill(r(a.x + 16.0, a.y + i as f32 * rh, a.w - 32.0, 1.0), mix(th.card, th.line, 0.7)); }
-        ((0..n).map(|i| r(a.x + 16.0, a.y + i as f32 * rh, a.w - 32.0, rh)).collect(), a.bottom() + 14.0)
+        let top = |i: usize| a.y + i as f32 * rh + if i + 1 == n { more } else { 0.0 };
+        for i in 1..n { self.ui.fill(r(a.x + 16.0, top(i), a.w - 32.0, 1.0), mix(th.card, th.line, 0.7)); }
+        ((0..n).map(|i| r(a.x + 16.0, top(i), a.w - 32.0, rh)).collect(), a.bottom() + 14.0)
     }
 
     /// Nome e spiegazione a sinistra. `room`: quanto spazio serve al comando a destra.
@@ -2354,7 +2356,7 @@ impl App {
     fn general(&mut self, area: R) {
         const RH: f32 = 48.0;
         let more = PALETTE * self.ui.glide(id("tavolozza", 0), self.tint.open as u32 as f32, 220.0).0;
-        let total = (7.0 + self.loose as u8 as f32) * RH + 3.0 * (25.0 + 14.0) + 38.0 + 16.0 + more;
+        let total = (8.0 + self.loose as u8 as f32) * RH + 3.0 * (25.0 + 14.0) + 38.0 + 16.0 + more;
         let th = self.ui.th;
         // Quando scorre arriva fino al bordo della finestra
         let area = r(area.x, area.y, area.w, area.h + 16.0);
@@ -2363,7 +2365,7 @@ impl App {
         let bar = self.ui.glide(id("generali", 1), if total > area.h { 16.0 } else { 0.0 }, 220.0).0;
         let b = r(area.x, area.y - off, area.w - bar, area.h);
 
-        let (q, y) = self.group_with(b, b.y, "Aspetto", 2, RH, more);
+        let (q, y) = self.group_with(b, b.y, "Aspetto", 3, RH, more);
         const LOOKS: [&str; 3] = ["Come Windows", "Chiaro", "Scuro"];
         let w = self.ui.choice_width(&LOOKS);
         self.label(q[0], "Tema", "Lo cambi anche dalla barra, in basso", w);
@@ -2387,6 +2389,8 @@ impl App {
             self.ui.hold = hold;
             self.ui.set_clip(was);
         }
+        let on = self.cfg.tinted;
+        if self.toggle(q[2], "Sfondo colorato", "Il colore scelto tinge tutta l'app", "sfondo", on) { self.cfg.tinted = !on; self.cmds.push(Cmd::Theme); }
 
         let (q, y) = self.group(b, y, "Windows", 3 + self.loose as usize, RH);
         let on = self.autostart;

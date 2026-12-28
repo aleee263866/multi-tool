@@ -68,23 +68,34 @@ pub fn contrast(a: Color, b: Color) -> f32 { let (a, b) = (light(a) + 0.05, ligh
 /// Bianco o quasi nero: quello che si legge meglio sopra `c`. A parità quasi vince il bianco.
 pub fn ink(c: Color) -> Color { if contrast(c, 0xFFFFFF) >= 3.4 { 0xFFFFFF } else { 0x1E1C20 } }
 
-pub fn theme(dark: bool, accent: Color) -> Theme {
-    let base = if dark {
+/// Tutti i colori dell'app. `tinted`: il colore scelto tinge anche lo sfondo.
+pub fn theme(dark: bool, accent: Color, tinted: bool) -> Theme {
+    let mut base = if dark {
         Theme { dark, bg: 0x1C1B1E, side: 0x151417, card: 0x272529, hover: 0x333036, line: 0x3B383F, text: 0xF3F1F4, muted: 0xABA6B0, acc: accent, on_acc: ink(accent), acc_hover: 0, acc_text: 0, acc_soft: 0, err: 0xFF8583, ok: 0x6CCB94 }
     } else {
         Theme { dark, bg: 0xFCFBFB, side: 0xF2F0F1, card: 0xFFFFFF, hover: 0xEAE7E9, line: 0xDAD6D9, text: 0x1E1C20, muted: 0x67626B, acc: accent, on_acc: ink(accent), acc_hover: 0, acc_text: 0, acc_soft: 0, err: 0xB31D23, ok: 0x1B7A45 }
     };
-    if let Some(n) = ACCENTS.iter().position(|a| a.1 == accent) {
+    let away = if dark { 0xFFFFFF } else { 0x000000 };
+    let until = |c: Color, ok: &dyn Fn(Color) -> bool| (0..=32).map(|n| mix(c, away, n as f32 / 32.0)).find(|c| ok(*c)).unwrap_or(away);
+    if tinted {
+        // Le stesse dosi della web app, più la barra laterale che lì non c'è
+        let [bg, side, card, hover, line] = if dark { [0.12, 0.10, 0.17, 0.24, 0.30] } else { [0.09, 0.13, 0.025, 0.17, 0.24] };
+        let t = |c: Color, k: f32| mix(c, accent, k);
+        base = Theme { bg: t(base.bg, bg), side: t(base.side, side), card: t(base.card, card), hover: t(base.hover, hover), line: t(base.line, line), ..base };
+        // Grigio, rosso e verde delle scritte devono restare leggibili anche qui
+        let under = [base.bg, base.side, base.card, base.hover];
+        let clear = |c: Color| until(c, &|c| under.iter().all(|u| contrast(c, *u) >= 4.5));
+        base = Theme { muted: clear(base.muted), err: clear(base.err), ok: clear(base.ok), ..base };
+    } else if let Some(n) = ACCENTS.iter().position(|a| a.1 == accent) {
         let [acc_hover, acc_text, acc_soft] = if dark { TINTS[n].0 } else { TINTS[n].1 };
         return Theme { acc_hover, acc_text, acc_soft, ..base };
     }
     // Un colore qualsiasi: resta quello scelto, ma i pulsanti devono staccarsi dallo sfondo e le scritte leggersi
-    let away = if dark { 0xFFFFFF } else { 0x000000 };
-    let until = |c: Color, ok: &dyn Fn(Color) -> bool| (0..=32).map(|n| mix(c, away, n as f32 / 32.0)).find(|c| ok(*c)).unwrap_or(away);
     let acc = until(accent, &|c| contrast(c, base.bg).min(contrast(c, base.card)) >= 1.45);
     let l = light(acc);
     let acc_hover = mix(acc, if l > 0.5 || (!dark && l > 0.03) { 0x000000 } else { 0xFFFFFF }, 0.12);
-    let acc_soft = mix(base.card, acc, if dark { 0.2 } else { 0.13 });
+    // Sullo sfondo tinto il tenue deve staccare di più, o la voce scelta nella barra non si vede
+    let acc_soft = mix(base.card, acc, if dark { 0.2 } else if tinted { 0.24 } else { 0.13 });
     // Un grigio a metà sembrerebbe una voce spenta: meno c'è colore, più la scritta deve staccare
     let [r, g, b] = [16, 8, 0].map(|s| (acc >> s & 255) as f32 / 255.0);
     let pale = (1.0 - (r.max(g).max(b) - r.min(g).min(b)) * 4.0).max(0.0);
@@ -275,8 +286,8 @@ impl Ui {
     }
 
     pub fn set_theme(&mut self, th: Theme) {
-        // Alle caselle di testo il colore scelto non interessa
-        let same = !self.brush.is_invalid() && self.th.dark == th.dark;
+        // Alle caselle di testo interessano solo il loro fondo e la scritta
+        let same = !self.brush.is_invalid() && (self.th.dark, self.th.card, self.th.text) == (th.dark, th.card, th.text);
         self.th = th;
         if same { return; }
         unsafe {
@@ -1323,14 +1334,21 @@ mod tests {
             let extra = [0x000000, 0xFFFFFF, 0x808080, 0xFFFF00, 0x00FF00, 0x0000FF, 0xFF00FF, 0x1C1B1E, 0x272529, 0xFCFBFB, 0xFFC0CB];
             let all = (0..36).flat_map(|h| [0.2, 0.6, 1.0].into_iter().flat_map(move |s| [0.1, 0.5, 1.0].map(|v| hsv(h as f32 / 36.0, s, v))));
             for c in all.chain(extra).chain(ACCENTS.map(|a| a.1)) {
-                let t = theme(dark, c);
-                assert!(contrast(t.on_acc, t.acc) >= 3.4, "scritta sul pulsante {c:06X} {dark}");
-                assert!(contrast(t.acc_text, t.acc_soft) >= 4.4, "scritta sul tenue {c:06X} {dark}");
-                assert!(contrast(t.acc_text, t.card) >= 4.4, "scritta sulla scheda {c:06X} {dark}");
-                assert!(contrast(t.acc, t.bg) >= 1.4, "pulsante sullo sfondo {c:06X} {dark}");
+                for tinted in [false, true] {
+                    let t = theme(dark, c, tinted);
+                    assert!(contrast(t.on_acc, t.acc) >= 3.4, "scritta sul pulsante {c:06X} {dark}");
+                    assert!(contrast(t.acc_text, t.acc_soft) >= 4.4, "scritta sul tenue {c:06X} {dark}");
+                    assert!(contrast(t.acc_text, t.card) >= 4.4, "scritta sulla scheda {c:06X} {dark}");
+                    assert!(contrast(t.acc, t.bg) >= 1.4, "pulsante sullo sfondo {c:06X} {dark}");
+                    for (n, under) in [t.bg, t.side, t.card, t.hover].into_iter().enumerate() {
+                        assert!(contrast(t.text, under) >= 4.5, "scritta su {n} {c:06X} {dark} {tinted}");
+                        assert!(contrast(t.muted, under) >= 4.4, "grigio su {n} {c:06X} {dark} {tinted}");
+                    }
+                    assert!(contrast(t.err, t.card).min(contrast(t.ok, t.card)) >= 4.4, "esito {c:06X} {dark} {tinted}");
+                }
             }
             // Finché si può resta esattamente quello scelto
-            assert_eq!(theme(dark, 0x18A0A0).acc, 0x18A0A0);
+            assert_eq!([false, true].map(|t| theme(dark, 0x18A0A0, t).acc), [0x18A0A0; 2]);
         }
     }
 

@@ -341,7 +341,7 @@ fn adopt_old_components() {
 }
 
 fn theme(c: &Config) -> Theme {
-    ui::theme(match c.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, c.accent)
+    ui::theme(match c.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, c.accent, c.tinted)
 }
 
 /// Barra del titolo dello stesso colore della finestra (Windows 11) o almeno chiara/scura (Windows 10).
@@ -714,12 +714,13 @@ fn above_foot(h: HWND) -> Option<(f32, Theme, POINT)> {
 
 fn show_look(h: HWND) {
     let Some((s, _, p)) = above_foot(h) else { return };
-    let now = || with(|a| float::Look { theme: a.cfg.theme, accent: a.cfg.accent, th: a.ui.th }).unwrap_or(float::Look { theme: 0, accent: ui::ACCENTS[0].1, th: ui::theme(false, ui::ACCENTS[0].1) });
+    let now = || with(|a| float::Look { theme: a.cfg.theme, accent: a.cfg.accent, tinted: a.cfg.tinted, th: a.ui.th }).unwrap_or(float::Look { theme: 0, accent: ui::ACCENTS[0].1, tinted: false, th: ui::theme(false, ui::ACCENTS[0].1, false) });
     float::look(h, s, p, now, |h, c| {
         let v = c & 0xFF_FFFF;
         match c & !0xFF_FFFF {
             float::THEME => { with(|a| a.cfg.theme = v as usize); exec(h, Cmd::Theme); }
             float::ACCENT => { with(|a| a.cfg.accent = v); exec(h, Cmd::Theme); }
+            float::TINTED => { with(|a| a.cfg.tinted = v == 1); exec(h, Cmd::Theme); }
             float::TINT => exec(h, Cmd::Tint(v)),
             float::TINT_DONE => { exec(h, Cmd::Tint(v)); exec(h, Cmd::TintDone); }
             _ => {}
@@ -860,7 +861,11 @@ fn exec(h: HWND, c: Cmd) {
             }
         }
         // Tutta l'app segue la tavolozza senza dissolvenze; icone fuori dalla finestra e file aspettano che si lasci
-        Cmd::Tint(c) => { with(|a| { a.cfg.accent = c; let t = theme(&a.cfg); a.ui.set_theme(t); a.look_is(t); }); }
+        Cmd::Tint(c) => {
+            let new = with(|a| { a.cfg.accent = c; let t = theme(&a.cfg); let was = a.ui.th.side; a.ui.set_theme(t); a.look_is(t); (t.side != was).then_some(t) }).flatten();
+            // Con lo sfondo colorato anche la barra del titolo va dietro alla mano
+            if let Some(t) = new { paint_frame(h, t); }
+        }
         Cmd::TintDone => { with(|a| a.cfg.save()); redress(h); }
         Cmd::Convert => {
             let Some((v, f, side)) = with(|a| { let (f, k) = a.formats(); (a.files[CONVERT].v.clone(), f[a.fmt[k].min(f.len() - 1)], SIDES[a.side]) }) else { return };
