@@ -16,7 +16,9 @@ const HOME: Pose = Pose { x: 0.0, y: 0.0, turn: 0.0, size: 1.0, pin: (0.0, 0.0) 
 #[derive(Clone, Copy, PartialEq)]
 enum Now { Home, Falling(Instant, f32, f32), Down, Held, Gone }
 
-struct Piece { px: [i32; 4], at: R, rad: f32, hole: u32, raw: Vec<u32>, cut: Sprite, pose: Pose, now: Now }
+struct Piece { px: [i32; 4], at: R, rad: f32, hole: u32, raw: Vec<u32>, cut: Sprite, pose: Pose, now: Now,
+    /// Quando è caduto, contando i pezzi: l'ultimo sta sopra
+    turn: u32 }
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -47,6 +49,7 @@ pub struct Show {
     bare: Vec<u32>,
     still: Vec<u32>,
     stale: bool,
+    fallen: u32,
     pieces: Vec<Piece>,
     prey: Vec<usize>,
     paws: Vec<(f32, f32, f32)>,
@@ -100,6 +103,10 @@ fn shape(n: i32, color: u32, inside: impl Fn(f32, f32) -> bool) -> Sprite {
 }
 
 impl Piece {
+    /// I riquadri larghi fanno da sfondo agli altri, anche quando cadono.
+    fn wide(&self) -> bool { self.at.w > 300.0 }
+    fn holds(&self, p: &Piece) -> bool { self.wide() && p.at.w < self.at.w && self.at.has((p.at.x + p.at.w / 2.0, p.at.y + p.at.h / 2.0)) }
+
     /// Rifà il pezzo intero, senza morsi.
     fn whole(&mut self) {
         let (w, h) = (self.px[2] - self.px[0], self.px[3] - self.px[1]);
@@ -153,12 +160,14 @@ impl Show {
                 raw.extend_from_slice(row);
                 row.fill(q.hole);
             }
-            let mut p = Piece { px: b, at: q.at, rad: q.rad * s, hole: q.hole & 0xFFFFFF, raw, cut: Sprite::default(), pose: HOME, now: Now::Home };
+            let mut p = Piece { px: b, at: q.at, rad: q.rad * s, hole: q.hole & 0xFFFFFF, raw, cut: Sprite::default(), pose: HOME, now: Now::Home, turn: 0 };
             p.whole();
             pieces.push((p, q.prey));
         }
         pieces.reverse();
-        let prey: Vec<usize> = pieces.iter().enumerate().filter(|p| p.1 .1).map(|p| p.0).collect();
+        let mut prey: Vec<usize> = pieces.iter().enumerate().filter(|p| p.1 .1).map(|p| p.0).collect();
+        // Prima vengono le voci della barra: si alternano con i pulsanti della Home
+        if prey.len() > 3 { prey.swap(1, 3); }
         let pieces: Vec<Piece> = pieces.into_iter().map(|p| p.0).collect();
         let z = |v: f32| (v * s).round() as i32;
         let paw = shape(z(24.0), 0x8A5A3C, |x, y| [(0.0f32, 0.32f32, 0.44f32, 0.38f32), (-0.6, -0.12, 0.18, 0.24), (-0.22, -0.5, 0.18, 0.25), (0.22, -0.5, 0.18, 0.25), (0.6, -0.12, 0.18, 0.24)].iter().any(|e| ((x - e.0) / e.2).powi(2) + ((y - e.1) / e.3).powi(2) < 1.0));
@@ -168,7 +177,7 @@ impl Show {
             load(include_bytes!("../assets/simba/seduto.png"), z(SEAT.0))?, load(include_bytes!("../assets/simba/felice.png"), z(SEAT.0))?,
         ];
         let mut me = Show {
-            px, s, still: bare.clone(), bare, stale: true, pieces, prey, paws: vec![], paw, heart, dog, step: Step::Rest, since: Instant::now(), mouth: (0.0, 0.0), way: -1.0, lean: 0.0,
+            px, s, still: bare.clone(), bare, stale: true, fallen: 0, pieces, prey, paws: vec![], paw, heart, dog, step: Step::Rest, since: Instant::now(), mouth: (0.0, 0.0), way: -1.0, lean: 0.0,
             walked: 0.0, next_paw: 0.0, crumbs: vec![], hearts: vec![], strokes: 0, stroked: None, hand: None, rubbed: 0.0, calm, dice: 0x2F6E_2B1,
         };
         if calm || me.prey.is_empty() {
@@ -190,17 +199,21 @@ impl Show {
         a + (b - a) * (self.dice >> 8) as f32 / 16_777_216.0
     }
 
-    /// Dove morde il pezzo `n`, e da che parte guarda: una volta arriva da destra, una da sinistra.
+    /// Dove morde il pezzo `n`, e da che parte guarda: una volta arriva da destra, una da sinistra, ma sempre tutto dentro la finestra.
     fn grip(&self, n: usize) -> ((f32, f32), f32) {
-        let (a, way) = (self.pieces[self.prey[n]].at, if n % 2 == 0 { -1.0 } else { 1.0 });
+        let a = self.pieces[self.prey[n]].at;
+        let fits = |way: f32| if way < 0.0 { a.right() + LONG * MOUTH.0 < self.size().0 + 24.0 } else { a.x - LONG * MOUTH.0 > -24.0 };
+        let way = if n % 2 == 0 { -1.0 } else { 1.0 };
+        let way = if fits(way) || !fits(-way) { way } else { -way };
         ((if way < 0.0 { a.right() - 8.0 } else { a.x + 8.0 }, a.y + a.h / 2.0), way)
     }
 
-    fn outside(&self, way: f32) -> f32 { if way < 0.0 { self.size().0 + LONG * 1.2 } else { -LONG * 1.2 } }
+    /// Fuori dalla finestra, dal lato `side`: -1 a sinistra, 1 a destra.
+    fn outside(&self, side: f32) -> f32 { if side > 0.0 { self.size().0 + LONG * 1.3 } else { -LONG * 1.3 } }
 
     fn go_for(&mut self, n: usize) {
         let (to, way) = self.grip(n);
-        self.step = Step::Run { from: (self.outside(way), to.1), to, prey: n, loaded: false };
+        self.step = Step::Run { from: (self.outside(-way), to.1), to, prey: n, loaded: false };
     }
 
     /// Quello che resta finisce storto, un gruppo a ogni furto; `usize::MAX` tutto quello che manca.
@@ -209,19 +222,24 @@ impl Show {
         let groups = self.prey.len().saturating_sub(n).max(1);
         // Ogni volta i più vicini a dove è passato
         let y = if n < self.prey.len() { self.pieces[self.prey[n]].at.y } else { 0.0 };
-        let mut near = left.clone();
+        // Un riquadro non cade finché ha sopra qualcosa da rubare, e quando cade si porta dietro il resto
+        let mut near: Vec<usize> = left.iter().copied().filter(|i| !self.prey.iter().any(|q| self.pieces[*q].now == Now::Home && self.pieces[*i].holds(&self.pieces[*q]))).collect();
         near.sort_by(|a, b| (self.pieces[*a].at.y - y).abs().total_cmp(&(self.pieces[*b].at.y - y).abs()));
         near.truncate(left.len().div_ceil(groups));
+        for i in left { if !near.contains(&i) && near.iter().any(|n| self.pieces[*n].holds(&self.pieces[i])) { near.push(i); } }
         for (k, i) in near.into_iter().enumerate() {
-            let wide = self.pieces[i].at.w > 300.0;
+            let (wide, word) = (self.pieces[i].wide(), self.pieces[i].rad <= 0.0);
             let side = if (k + n.min(9)) % 2 == 0 { -1.0 } else { 1.0 };
-            let (turn, down) = if wide { (self.roll(1.5, 3.0), self.roll(6.0, 14.0)) } else { (self.roll(7.0, 20.0), self.roll(6.0, 26.0)) };
+            // Le scritte sono fitte: cadono di poco, o finirebbero una sull'altra
+            let (turn, down) = if wide { (self.roll(1.5, 3.0), self.roll(6.0, 14.0)) } else if word { (self.roll(4.0, 11.0), self.roll(1.0, 6.0)) } else { (self.roll(7.0, 18.0), self.roll(6.0, 22.0)) };
             let (s, y) = (self.s, self.roll(0.4, 0.7));
+            self.fallen += 1;
             let p = &mut self.pieces[i];
+            p.turn = self.fallen;
             p.pose.pin = (if side > 0.0 { 0.0 } else { p.at.w }, 0.0);
             p.now = Now::Falling(now, side * turn.to_radians(), down);
             // Si morde dove c'è un riquadro: una scritta coi buchi non si capirebbe
-            if p.rad > 0.0 && p.at.h > 48.0 && (wide || k % 2 == 0) { p.bite(side, y, s); }
+            if !word && p.at.h > 48.0 && (wide || k % 2 == 0) { p.bite(side, y, s); }
         }
         self.stale = true;
     }
@@ -233,15 +251,25 @@ impl Show {
         }
     }
 
-    /// Ridisegna in `still` tutto quello che non si muove.
+    /// L'ordine in cui si disegnano: i riquadri larghi, quelli ancora a posto, poi i caduti, l'ultimo più in alto di tutti.
+    fn order(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.pieces.len()).filter(|i| self.pieces[*i].now != Now::Gone).collect();
+        v.sort_by_key(|i| { let p = &self.pieces[*i]; (!p.wide(), p.now == Now::Held, p.turn) });
+        v
+    }
+
+    /// Da quale posto dell'ordine in poi si disegna a ogni fotogramma: dal primo che si muove. Prima è tutto fermo.
+    fn first(&self, order: &[usize]) -> usize { order.iter().position(|i| matches!(self.pieces[*i].now, Now::Falling(..) | Now::Held)).unwrap_or(order.len()) }
+
+    /// Ridisegna in `still` tutto quello che sta sotto al primo pezzo che si muove.
     fn settle(&mut self) {
         self.stale = false;
         self.still.copy_from_slice(&self.bare);
         let mut p = Paint::new();
         // `still` non cambia misura e vive più di `p`
         p.target(self.still.as_mut_ptr(), self.px.0, self.px.1);
-        for q in self.pieces.iter().filter(|q| matches!(q.now, Now::Home | Now::Down)) { q.draw(&mut p, self.s); }
-        for &w in &self.paws { stamp(&mut p, &self.paw, w, self.s, 130); }
+        let order = self.order();
+        for i in &order[..self.first(&order)] { self.pieces[*i].draw(&mut p, self.s); }
     }
 
     /// Un fotogramma, dopo `ui.begin`. false quando è finito e può tornare l'app vera.
@@ -254,18 +282,17 @@ impl Show {
         match self.step {
             Step::Run { from, to, prey, loaded } => {
                 let d = (to.0 - from.0).hypot(to.1 - from.1);
-                let k = (t / (d / 1.75).max(160.0)).min(1.0);
+                let k = (t / (d / 1.5).max(160.0)).min(1.0);
                 let gone = self.walked + d * k;
                 self.way = if to.0 > from.0 { 1.0 } else { -1.0 };
                 self.lean = 0.0;
                 let y = from.1 + (to.1 - from.1) * k;
-                self.mouth = (from.0 + (to.0 - from.0) * k, y - (gone / 42.0).sin().abs() * 13.0);
+                self.mouth = (from.0 + (to.0 - from.0) * k, y - (gone / 58.0).sin().abs() * 13.0);
                 if gone > self.next_paw {
                     self.next_paw = gone + 74.0;
                     let q = (self.mouth.0 - self.way * LONG * 0.5, y + TALL * 0.44, self.way * std::f32::consts::FRAC_PI_2 + self.roll(-0.25, 0.25));
                     if q.0 > 0.0 && q.0 < w {
                         self.paws.push(q);
-                        if !self.stale { let mut p = Paint::new(); p.target(self.still.as_mut_ptr(), self.px.0, self.px.1); stamp(&mut p, &self.paw, q, self.s, 130); }
                     }
                 }
                 if loaded {
@@ -295,7 +322,7 @@ impl Show {
                     if self.pieces[n].rad > 0.0 { self.pieces[n].bite(way, 0.5, s); }
                     self.crumble(g, [th.acc, th.muted], now);
                     self.wreck(prey, now);
-                    // Scappa da dove è venuto, col pezzo in bocca
+                    // Tira dritto col pezzo in bocca, davanti a sé: così si vede cosa si porta via
                     next = Some(Step::Run { from: self.mouth, to: (self.outside(way), g.1 - 20.0), prey, loaded: true });
                 }
             }
@@ -349,7 +376,10 @@ impl Show {
         p.patch([0, 0, self.px.0, self.px.1], if mending { &self.bare } else { &self.still });
         if mending {
             let done = !matches!(self.step, Step::Mend) || self.calm;
-            for (n, q) in self.pieces.iter_mut().enumerate() {
+            let mut order: Vec<usize> = (0..self.pieces.len()).collect();
+            order.sort_by_key(|i| (!self.pieces[*i].wide(), self.pieces[*i].turn));
+            for (n, i) in order.into_iter().enumerate() {
+                let q = &mut self.pieces[i];
                 let k = if done { 1.0 } else { ((t - n as f32 * 16.0) / 620.0).clamp(0.0, 1.0) };
                 let was = q.pose;
                 if k >= 1.0 { q.pose = HOME; } else {
@@ -364,10 +394,13 @@ impl Show {
             let k = if done { 0.0 } else { 1.0 - t / 400.0 };
             if k > 0.0 { for &w in &self.paws { stamp(p, &self.paw, w, s, (130.0 * k) as u32); } }
         } else {
-            for q in self.pieces.iter().filter(|q| matches!(q.now, Now::Falling(..) | Now::Held)) { q.draw(p, s); }
+            let order = self.order();
+            for i in &order[self.first(&order)..] { if self.pieces[*i].now != Now::Held { self.pieces[*i].draw(p, s); } }
+            for &w in &self.paws { stamp(p, &self.paw, w, s, 130); }
+            for q in self.pieces.iter().filter(|q| q.now == Now::Held) { q.draw(p, s); }
         }
         if matches!(self.step, Step::Run { .. } | Step::Tug { .. }) {
-            let run = matches!(self.step, Step::Run { .. }) && ((self.walked + t * 1.75) / 70.0) as i32 % 2 == 0;
+            let run = matches!(self.step, Step::Run { .. }) && ((self.walked + t * 1.5) / 135.0) as i32 % 2 == 0;
             let g = &self.dog[run as usize];
             p.sprite(g, (self.mouth.0 * s, self.mouth.1 * s), (g.w as f32 * MOUTH.0, g.h as f32 * MOUTH.1), self.lean, (self.way, 1.0), 256);
         }

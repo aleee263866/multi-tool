@@ -1305,8 +1305,7 @@ impl App {
         for (k, &(n, a, _)) in tiles.iter().enumerate() {
             if a.bottom() < zone.bottom() { let w = self.ui.width(all[n].name, 14.0, 400); self.part(r(a.x + 8.0, a.y, w + 42.0, a.h), 0.0, th.side, k % 6 == 2); }
         }
-        self.part(r(LOGO.x + 4.0, LOGO.y + 6.0, 34.0, 34.0), 0.0, th.hover, false);
-        self.part(r(LOGO.x + 40.0, LOGO.y + 3.0, 100.0, 40.0), 0.0, th.hover, false);
+        self.part(LOGO, 8.0, th.side, false);
         for k in 0..FOOTERS.len() { let a = foot(k); self.part(r(a.x + 8.0, a.y + 3.0, 28.0, 26.0), 0.0, th.side, false); }
 
         let look = self.news_now();
