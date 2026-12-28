@@ -22,8 +22,8 @@ const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
 const NEWS_W: f32 = 340.0;
 const LOOK_W: f32 = 6.0 * SWATCH + 28.0 + 36.0;
-/// Alto quanto tema e colori pronti, e quanto cresce con la tavolozza
-const LOOK_H: f32 = 160.0;
+/// Alto quanto tema, colori pronti e sfondo colorato, e quanto cresce con la tavolozza
+const LOOK_H: f32 = 206.0;
 const TINT_H: f32 = 186.0;
 /// Righe degli ultimi file: quanto sono alte, e quante se ne vedono senza scorrere
 const FILE: f32 = 50.0;
@@ -34,6 +34,8 @@ pub const THEME: u32 = 1 << 24;
 pub const ACCENT: u32 = 2 << 24;
 pub const TINT: u32 = 3 << 24;
 pub const TINT_DONE: u32 = 4 << 24;
+/// Sfondo colorato: sotto c'è 1 se va acceso
+pub const TINTED: u32 = 5 << 24;
 // Quelle degli ultimi file; sotto c'è il numero della riga
 pub const OPEN: u32 = 1 << 24;
 pub const COPY: u32 = 2 << 24;
@@ -63,7 +65,7 @@ pub enum News {
 
 /// Tema e colore come sono adesso. `theme`: 0 come Windows, 1 chiaro, 2 scuro.
 #[derive(Clone, Copy)]
-pub struct Look { pub theme: usize, pub accent: Color, pub th: Theme }
+pub struct Look { pub theme: usize, pub accent: Color, pub tinted: bool, pub th: Theme }
 
 /// Un lavoro finito: il suo numero, l'icona, il nome del file e da dove viene.
 pub struct Row { pub n: u32, pub icon: &'static [P], pub name: String, pub sub: String }
@@ -394,6 +396,10 @@ impl Float {
             ui.veil(q.inset(-4.0, -4.0), th.card, 1.0 - e);
             ui.set_clip(was);
         }
+        let y = a.bottom() - 50.0;
+        ui.fill(r(x, y, w, 1.0), mix(th.card, th.line, 0.7));
+        ui.text(r(x, y + 1.0, w - 52.0, 48.0), "Sfondo colorato", 14.0, 400, th.text, Align::Left);
+        if ui.switch(id("sfondo", 0), a.right() - 18.0 - 42.0, y + 13.0, last.tinted) { chosen = Some(TINTED | !last.tinted as u32); }
         chosen
     }
 

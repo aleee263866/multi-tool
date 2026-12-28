@@ -323,7 +323,7 @@ pub fn toast(text: &str, swatch: Option<Color>) {
         let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, w!("MultiToolToast"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap_or_default();
         if hwnd.is_invalid() { return; }
         // Scuro anche col tema chiaro: sta sopra a qualsiasi cosa
-        let th = theme(true, 0);
+        let th = theme(true, 0, false);
         let mut ui = Ui::bare(hwnd, s, th);
         let q = mi.rcWork;
         ui.begin(8, 8, Default::default());

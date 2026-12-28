@@ -278,7 +278,7 @@ unsafe fn window(o: Order) -> i32 {
     let (w, h) = pixels(s, o.what);
     let title = if o.what == What::Install { w!("Installa Multi-Tool") } else { w!("Disinstalla Multi-Tool") };
     let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("MultiToolSetup"), title, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, (q.left + q.right - w) / 2, (q.top + q.bottom - h) / 2, w, h, None, None, Some(inst), None) else { return 1 };
-    let th = theme(match cfg.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, cfg.accent);
+    let th = theme(match cfg.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, cfg.accent, cfg.tinted);
     let mut ui = Ui::bare(hwnd, s, th);
     // Invio preme subito il pulsante
     ui.focus = id("setup", 0);
