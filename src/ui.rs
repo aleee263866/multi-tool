@@ -531,6 +531,9 @@ impl Ui {
     }
 
     /// I pixel sono nostri: GDI ha finito di scriverci.
+    /// I pixel della finestra, per chi disegna da sé: in pixel veri, non nelle misure dell'app.
+    pub fn paper(&mut self) -> &mut Paint { self.ready(); &mut self.paint }
+
     fn ready(&mut self) { if std::mem::take(&mut self.gdi) { unsafe { let _ = GdiFlush(); } } }
 
     fn sides(&self, a: R) -> [i32; 4] { let q = self.px_rect(a); [q.left, q.top, q.right, q.bottom] }

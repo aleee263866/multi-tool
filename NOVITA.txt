@@ -1,2 +1,1 @@
-Sfondo colorato: il colore che scegli può tingere tutta l'app, in chiaro e in scuro.
-Si accende dal pulsante del tema in basso a sinistra, o da Impostazioni, Generali.
+Miglioramenti e correzioni di bug.

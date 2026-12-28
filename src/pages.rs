@@ -16,6 +16,7 @@ use crate::places::{self, Group};
 use crate::qr;
 use crate::recent::Recent;
 use crate::script;
+use crate::simba;
 use crate::ui::*;
 use crate::update;
 use crate::play;
@@ -425,7 +426,16 @@ pub struct App {
     pub tip: Option<(String, R, Instant)>,
     /// L'ultimo che si è visto: resta mentre svanisce
     pub tip_was: (String, R),
+    /// Simba in giro per la finestra
+    pub simba: Option<Box<simba::Show>>,
+    /// Clic di fila sul logo, e quando è stato l'ultimo
+    pub taps: (u32, Instant),
+    /// I pezzi della finestra che Simba può strappare: si contano solo quando sta per arrivare
+    pub parts: Vec<simba::Part>,
 }
+
+/// Clic di fila sul logo per chiamare Simba.
+const CALL: u32 = 7;
 
 /// Quello che si vede, ridotto all'osso: quando cambia, il vecchio sfuma nel nuovo.
 #[derive(Clone, PartialEq)]
@@ -794,6 +804,11 @@ impl App {
     }
 
     pub fn frame(&mut self, w: i32, h: i32, input: Input) {
+        if self.wild(w, h, input) { return; }
+        let called = self.taps.0 >= CALL;
+        self.parts.clear();
+        // Nella copia che fa a pezzi il logo non deve restare acceso
+        if called { self.ui.move_mouse((-1.0, -1.0)); }
         // Se è già cambiato qualcosa, o sta per farlo un clic, quello che si vede adesso va messo da parte
         let scene = self.scene();
         let moved = scene != self.scene;
@@ -836,6 +851,9 @@ impl App {
             let sub = if self.page == HOME && self.tidy { "Nella barra si spostano anche i titoli. Tasto destro su un titolo per cambiargli nome." } else { tool.sub };
             self.ui.text(r(c.x, 57.0, c.w, 22.0), sub, 14.0, 400, th.muted, Align::Left);
             let body = r(c.x, 98.0, c.w, fh - 98.0 - 24.0);
+            let (tw, sw) = (self.ui.width(tool.title, 23.0, 600), self.ui.width(sub, 14.0, 400));
+            self.part(r(c.x - 2.0, 24.0, tw + 6.0, 34.0), 0.0, th.bg, false);
+            self.part(r(c.x - 2.0, 58.0, sw + 6.0, 22.0), 0.0, th.bg, false);
             // Le schede stanno accanto al titolo, e con lui restano ferme
             let set = r(c.x, 84.0, c.w.min(900.0), fh - 84.0 - 16.0);
             if self.page == SETTINGS {
@@ -871,7 +889,31 @@ impl App {
         }
         self.show_tip();
         self.ui.end();
+        if called {
+            // Aspetta che la Home sia ferma, ma non per sempre: un lavoro in corso la muove di continuo
+            if (self.ui.busy || self.ui.melting()) && self.taps.1.elapsed().as_millis() < 900 { self.ui.busy = true; return; }
+            self.taps.0 = 0;
+            if self.page == HOME && !sheet && !cover && !self.tidy {
+                let seen = self.ui.paper().copy();
+                self.simba = simba::Show::new(seen, (w, h), self.ui.s, &self.parts, !self.ui.motion).map(Box::new);
+                self.ui.busy = true;
+            }
+        }
     }
+
+    /// Finché c'è Simba la finestra è sua. false se non c'è, o se deve andarsene perché serve l'app vera.
+    fn wild(&mut self, w: i32, h: i32, input: Input) -> bool {
+        let Some(mut s) = self.simba.take() else { return false };
+        if !s.fits(w, h) || self.page != HOME || self.ask.is_some() || self.drag.is_some() { return false; }
+        self.ui.begin(w, h, input);
+        self.spin = false;
+        if s.frame(&mut self.ui, input) { self.simba = Some(s); } else { self.ui.busy = true; }
+        self.ui.end();
+        true
+    }
+
+    /// Un pezzo per Simba: dal più dietro al più davanti.
+    fn part(&mut self, at: R, rad: f32, hole: Color, prey: bool) { if self.taps.0 >= CALL { self.parts.push(simba::Part { at, rad, hole, prey }); } }
 
     fn home(&mut self, b: R) {
         let th = self.ui.th;
@@ -889,11 +931,14 @@ impl App {
         self.ui.round(z, 14.0, Some(th.card), None);
         self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0, 0.0);
         let m = z.y + z.h / 2.0;
+        self.part(z, 14.0, th.bg, false);
         self.ui.text(r(z.x, m - 50.0, z.w, 28.0), "Trascina qui un file, una cartella o un link", 17.0, 600, th.text, Align::Center);
         self.ui.text(r(z.x, m - 22.0, z.w, 22.0), "Ti mostro subito cosa ci puoi fare", 14.0, 400, th.muted, Align::Center);
         let cx = z.x + z.w / 2.0;
         if self.ui.primary(id("home", 0), r(cx - 146.0, m + 12.0, 146.0, 40.0), "Scegli file", Some(ic::FOLDER_OPEN), true) { self.cmds.push(Cmd::PickAny); }
         if self.ui.button(id("home", 1), r(cx + 10.0, m + 12.0, 136.0, 40.0), "Incolla", Some(ic::CLIPBOARD_PASTE)) { self.cmds.push(Cmd::PasteAny); }
+        self.part(r(cx - 146.0, m + 12.0, 146.0, 40.0), 8.0, th.card, true);
+        self.part(r(cx + 10.0, m + 12.0, 136.0, 40.0), 8.0, th.card, false);
         let mut y = z.bottom() + 12.0;
         // Chiudendosi si vede ancora, ma non si preme più
         let mouse = self.ui.mouse();
@@ -915,8 +960,10 @@ impl App {
         }
         self.ui.move_mouse(mouse);
         self.ui.veil(r(b.x - 3.0, y, b.w + 6.0, 56.0), th.bg, (1.0 - open) * 1.6);
+        if what > 0 { self.part(r(b.x, y, b.w, 56.0), 10.0, th.bg, false); }
         y += link;
         self.head(b.x, y + 4.0, "Strumenti");
+        self.part(r(b.x - 2.0, y + 2.0, 90.0, 24.0), 0.0, th.bg, false);
         let hidden = self.cfg.order.0.iter().filter(|t| !t.on).count();
         let label = match (self.tidy, hidden) { (true, _) => "Fatto".to_string(), (_, 0) => "Personalizza".into(), (_, 1) => "Personalizza (1 nascosto)".into(), (_, n) => format!("Personalizza ({n} nascosti)") };
         let bw = self.ui.width(&label, 14.0, if self.tidy { 600 } else { 400 }).ceil() + 28.0;
@@ -933,11 +980,13 @@ impl App {
             }
             self.ui.text(r(b.x + 84.0, y + 4.0, end - b.x - 96.0, 20.0), "Trascina per spostare, clicca per nascondere", 13.0, 400, th.muted, Align::Left);
         } else if self.ui.button(id("tidy", 0), at, &label, None) { self.tidy = true; }
+        self.part(at, 8.0, th.bg, false);
         y += 38.0;
         let w = (b.w - 36.0) / 4.0;
         let h = ((b.bottom() - y) / rows - 10.0).clamp(56.0, 120.0);
         let all = tools();
         let slots: Vec<(usize, R)> = shown.iter().enumerate().map(|(k, t)| (t.page, r(b.x + (k % 4) as f32 * (w + 12.0), y + (k / 4) as f32 * (h + 10.0), w, h))).collect();
+        for (k, &(_, a)) in slots.iter().enumerate() { self.part(a, 10.0, th.bg, [1, 7, 10].contains(&k)); }
         let held = self.carry_home(&slots);
         let mut flip = None;
         // Quello in mano si disegna per ultimo, sopra gli altri
@@ -1248,7 +1297,16 @@ impl App {
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 24.0, LOGO.w - 50.0, 17.0), all[HOME].name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
         self.ui.outline(id("nav", HOME), LOGO, 8.0);
-        if home { self.cmds.push(Cmd::GoTo(HOME)); }
+        if home {
+            self.cmds.push(Cmd::GoTo(HOME));
+            self.taps = (if self.taps.1.elapsed().as_millis() < 600 { self.taps.0 + 1 } else { 1 }, self.ui.now);
+        }
+        for &(k, a, _) in &titles { let w = self.ui.width(&blocks[k].name, 12.0, 600); self.part(r(20.0, a.y + 3.0, w + 6.0, a.h - 4.0), 0.0, th.side, false); }
+        for (k, &(n, a, _)) in tiles.iter().enumerate() {
+            if a.bottom() < zone.bottom() { let w = self.ui.width(all[n].name, 14.0, 400); self.part(r(a.x + 8.0, a.y, w + 42.0, a.h), 0.0, th.side, k % 6 == 2); }
+        }
+        self.part(LOGO, 8.0, th.side, false);
+        for k in 0..FOOTERS.len() { let a = foot(k); self.part(r(a.x + 8.0, a.y + 3.0, 28.0, 26.0), 0.0, th.side, false); }
 
         let look = self.news_now();
         let out = match &look { float::News::Out(v, ..) => Some(v.clone()), _ => None };

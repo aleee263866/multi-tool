@@ -26,6 +26,7 @@ mod recent;
 mod reader;
 mod script;
 mod setup;
+mod simba;
 mod ui;
 mod update;
 mod win;
@@ -176,7 +177,7 @@ fn main() {
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
             recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
-            drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), simba: None, taps: (0, std::time::Instant::now()), parts: vec![], undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -652,7 +653,7 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
         VK_TAB if !ctrl => i.key = if shift { Key::BackTab } else { Key::Tab },
         VK_ESCAPE if with(|a| a.rename.is_some()) == Some(true) => { end_rename(false); refresh(h); return true; }
         VK_RETURN if in_edit && with(|a| a.rename.is_some() && a.ui.edit_handle(rename_edit()) == Some(m.hwnd)) == Some(true) => { end_rename(true); refresh(h); return true; }
-        VK_ESCAPE => { if with(|a| a.put_back() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
+        VK_ESCAPE => { if with(|a| a.put_back() || a.simba.take().is_some() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
         // Tasto tenuto premuto: vale una volta sola
         VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
         VK_SPACE | VK_RETURN if !in_edit => i.key = Key::Activate,
@@ -1323,6 +1324,7 @@ unsafe fn tray_menu(h: HWND) {
 /// Tasto destro su uno strumento, sul titolo di una sezione o su un punto vuoto della barra.
 /// `keys`: chiesto da tastiera, vale per lo strumento scelto con Tab.
 unsafe fn tool_menu(h: HWND, keys: bool) {
+    if with(|a| a.simba.is_some()) == Some(true) { return; }
     if with(|a| a.rename.is_some()) == Some(true) { end_rename(true); }
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
