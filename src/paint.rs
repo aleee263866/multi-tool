@@ -47,7 +47,84 @@ fn lay(row: &mut [u32], to: &[u32], k: u32) {
 
 fn parts(v: f32) -> u32 { (v.clamp(0.0, 1.0) * 256.0 + 0.5) as u32 }
 
+/// Un'immagine con la trasparenza: 0xAARRGGBB, colori già moltiplicati per l'opacità.
+#[derive(Default)]
+pub struct Sprite { pub w: i32, pub h: i32, pub px: Vec<u32> }
+
+impl Sprite {
+    /// `p` per `k` parti su 256.
+    #[inline(always)]
+    pub fn thin(p: u32, k: u32) -> u32 { ((p >> 8 & 0xFF00FF) * k & 0xFF00FF00) | ((p & 0xFF00FF) * k >> 8 & 0xFF00FF) }
+
+    /// La stessa immagine larga `w`: ogni pixel nuovo è la media di quelli che copre.
+    pub fn fit(self, w: i32) -> Sprite {
+        if w < 1 || w == self.w { return self; }
+        let k = self.w as f32 / w as f32;
+        let h = ((self.h as f32 / k).round() as i32).max(1);
+        let n = k.ceil().max(2.0) as i32;
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0u32; 4];
+                for j in 0..n {
+                    for i in 0..n {
+                        let at = |v: i32, m: i32| ((v as f32 + (m as f32 + 0.5) / n as f32) * k - 0.5) * 256.0;
+                        let c = self.at(at(x, i) as i32, at(y, j) as i32);
+                        for (b, s) in sum.iter_mut().enumerate() { *s += c >> (b * 8) & 255; }
+                    }
+                }
+                let n = (n * n) as u32;
+                px.push(sum.iter().enumerate().fold(0, |p, (b, s)| p | ((s + n / 2) / n) << (b * 8)));
+            }
+        }
+        Sprite { w, h, px }
+    }
+
+    /// Il colore in un punto, in 256esimi di pixel, mescolando i quattro vicini. Fuori è trasparente.
+    #[inline]
+    fn at(&self, x: i32, y: i32) -> u32 {
+        let (i, j, fx, fy) = (x >> 8, y >> 8, (x & 255) as u32, (y & 255) as u32);
+        let g = |i: i32, j: i32| if i < 0 || j < 0 || i >= self.w || j >= self.h { 0 } else { self.px[(j * self.w + i) as usize] };
+        let (a, b, c, d) = (g(i, j), g(i + 1, j), g(i, j + 1), g(i + 1, j + 1));
+        if a == b && a == c && a == d { return a; }
+        let two = |a, b, k| Sprite::thin(a, 256 - k) + Sprite::thin(b, k);
+        two(two(a, b, fx), two(c, d, fx), fy)
+    }
+}
+
 impl Paint {
+    /// Rimette dei pixel così come sono, grandi quanto il riquadro.
+    pub fn patch(&mut self, [l, t, r, b]: [i32; 4], px: &[u32]) {
+        let w = (r - l) as usize;
+        if w == 0 || l < 0 || r > self.w || px.len() != w * (b - t) as usize { return; }
+        for (y, from) in (t..b).zip(px.chunks_exact(w)) { let q = self.row(y, l, r); if q.len() == w { q.copy_from_slice(from); } }
+    }
+
+    /// Un'immagine girata di `turn` radianti attorno al suo punto `pin`, che finisce in `at`. `size` negativo la specchia.
+    pub fn sprite(&mut self, q: &Sprite, at: (f32, f32), pin: (f32, f32), turn: f32, size: (f32, f32), alpha: u32) {
+        let (sin, cos) = turn.sin_cos();
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for (x, y) in [(0, 0), (q.w, 0), (0, q.h), (q.w, q.h)] {
+            let (x, y) = ((x as f32 - pin.0) * size.0, (y as f32 - pin.1) * size.1);
+            let (x, y) = (at.0 + x * cos - y * sin, at.1 + x * sin + y * cos);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        let (l, r) = ((b[0].floor() as i32 - 1).max(self.clip[0]), (b[2].ceil() as i32 + 1).min(self.clip[2]));
+        // Di quanto ci si sposta nell'immagine a ogni pixel verso destra
+        let (ux, uy) = ((cos / size.0 * 256.0), (-sin / size.1 * 256.0));
+        for y in (b[1].floor() as i32 - 1).max(self.clip[1])..(b[3].ceil() as i32 + 1).min(self.clip[3]) {
+            let (dx, dy) = (l as f32 + 0.5 - at.0, y as f32 + 0.5 - at.1);
+            let (x0, y0) = (((dx * cos + dy * sin) / size.0 + pin.0 - 0.5) * 256.0, ((dy * cos - dx * sin) / size.1 + pin.1 - 0.5) * 256.0);
+            for (i, p) in self.row(y, l, r).iter_mut().enumerate() {
+                let mut c = q.at((x0 + ux * i as f32).floor() as i32, (y0 + uy * i as f32).floor() as i32);
+                if c == 0 { continue; }
+                if alpha < 256 { c = Sprite::thin(c, alpha); }
+                let a = c >> 24;
+                *p = if a == 255 { c & 0xFFFFFF } else { (c & 0xFFFFFF) + Sprite::thin(*p & 0xFFFFFF, 256 - a - (a >> 7)) };
+            }
+        }
+    }
+
     pub fn new() -> Paint { Paint { bits: std::ptr::null_mut(), w: 0, h: 0, clip: [0; 4], fade: 256, icons: HashMap::new() } }
 
     /// `bits` deve restare valido, e grande w per h, finché non si chiama di nuovo.
