@@ -40,16 +40,18 @@ pub const SETTINGS: usize = 10;
 pub const CUT: usize = 11;
 pub const HOME: usize = 12;
 pub const PHONE: usize = 13;
-pub const PAGES: usize = 14;
+pub const AVVIO: usize = 14;
+pub const APPS: usize = 15;
+pub const PAGES: usize = 16;
 /// Non è una pagina: è il lavoro che aggiorna il programma
-pub const UPDATE: usize = 14;
+pub const UPDATE: usize = 16;
 /// Le sezioni iniziali della barra laterale. Poi decide l'utente: nomi, ordine, quante e cosa ci sta dentro.
 const GROUPS: [&str; 3] = ["File e video", "Schermo", "Computer"];
 /// Quante sezioni al massimo, e quanto può essere lungo un nome
 const MOST: usize = 12;
 pub const NAME: usize = 24;
 /// Ordine iniziale degli strumenti, con la loro sezione
-const ORDER: [(usize, usize); 12] = [(YOUTUBE, 0), (CONVERT, 0), (COMPRESS, 0), (CUT, 0), (PDF, 0), (COLOR, 1), (OCR, 1), (PIN, 1), (QR, 1), (PHONE, 2), (LOCK, 2), (DISK, 2)];
+const ORDER: [(usize, usize); 14] = [(YOUTUBE, 0), (CONVERT, 0), (COMPRESS, 0), (CUT, 0), (PDF, 0), (COLOR, 1), (OCR, 1), (PIN, 1), (QR, 1), (PHONE, 2), (LOCK, 2), (DISK, 2), (AVVIO, 2), (APPS, 2)];
 /// Le immagini da mettere in un PDF hanno un elenco loro
 pub const PICS: usize = 4;
 /// Il terzo formato di YouTube: la trascrizione
@@ -73,6 +75,8 @@ fn tools() -> [Tool; PAGES] {
         t("Taglia", ic::SCISSORS, "Taglia", "Tieni solo il pezzo che ti serve. L'originale resta com'è."),
         t("Home", ic::HOUSE, "Cosa facciamo?", "Parti da un file oppure scegli uno strumento."),
         t("Telefono", ic::SMARTPHONE, "PC e telefono", "File e testi da una parte all'altra, sulla stessa rete Wi-Fi."),
+        t("Avvio", ic::POWER, "Avvio pulito", "Cosa parte insieme a Windows. Quello che spegni resta al suo posto e si riaccende quando vuoi."),
+        t("Aggiorna app", ic::PACKAGE_CHECK, "Aggiorna app", "I programmi del PC, non Multi-Tool. Scegli tu quali."),
     ]
 }
 
@@ -86,6 +90,7 @@ pub enum Cmd {
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, ClearPhone, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
     Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
+    Startup(crate::startup::Place, String, bool), StartupSettings, UpgradeSearch, Upgrade,
     YtWave(String), YtWatch(String), YtClose, YtPiece(f64, f64),
     ShowLook, ShowFiles, CopyPhoto(Arc<phone::Photo>), SavePhotos(Vec<Arc<phone::Photo>>), DropPhoto(Arc<phone::Photo>),
 }
@@ -395,6 +400,8 @@ pub struct App {
     pub key_note: String,
     pub set_tab: usize,
     pub autostart: bool,
+    pub startup: crate::startup::Shared,
+    pub upgrades: crate::winget::Shared,
     /// Il video che si sta guardando per scegliere il pezzo
     pub yt: Option<Box<crate::ytview::View>>,
     pub send_to: bool,
@@ -879,6 +886,8 @@ impl App {
                 DISK => self.disk(body),
                 CUT => self.cutter(body),
                 PHONE => self.phone(body),
+                AVVIO => self.startup_page(body),
+                APPS => self.upgrades_page(body),
                 _ => self.settings(set),
             }
         }
@@ -2725,7 +2734,7 @@ mod tests {
 
     fn tools_of(o: &Order) -> String { write_order(o).0 }
     fn names_of(o: &Order) -> String { write_order(o).1 }
-    const NEW: &str = "0,1,2,11,3|4,5,6,7|13,8,9";
+    const NEW: &str = "0,1,2,11,3|4,5,6,7|13,8,9,14,15";
     const THREE: &str = "File e video|Schermo|Computer";
 
     #[test]
@@ -2743,26 +2752,26 @@ mod tests {
         let new = read_order("", None);
         assert_eq!(write_order(&new), (NEW.into(), THREE.into()));
         // Dalla 1.4.1: ordine e strumenti nascosti restano, ognuno nel suo gruppo
-        assert_eq!(tools_of(&read_order("9,x1,0,2,11,3,13,4,5,x6,7,8", None)), "x1,0,2,11,3|4,5,x6,7|9,13,8");
+        assert_eq!(tools_of(&read_order("9,x1,0,2,11,3,13,4,5,x6,7,8", None)), "x1,0,2,11,3|4,5,x6,7|9,14,15,13,8");
         // Dalla 1.4.3: gruppi scelti a mano, e roba che non esiste
-        let v = "9,0,1,2,11,3|x4,5,6,7|13,8";
+        let v = "9,14,15,0,1,2,11,3|x4,5,6,7|13,8";
         assert_eq!(write_order(&read_order(v, None)), (v.into(), THREE.into()));
         assert_eq!(tools_of(&read_order("99,x,0,0|4||", None)), NEW);
         // Un gruppo svuotato nella 1.4.3 non si vedeva, e non torna
-        assert_eq!(write_order(&read_order("0,1,2,11,3,4,5,6,7||13,8,9", None)), ("0,1,2,11,3,4,5,6,7|13,8,9".into(), "File e video|Computer".into()));
+        assert_eq!(write_order(&read_order("0,1,2,11,3,4,5,6,7||13,8,9,14,15", None)), ("0,1,2,11,3,4,5,6,7|13,8,9,14,15".into(), "File e video|Computer".into()));
     }
 
     #[test]
     fn sezioni_salvate() {
         // Quelle scelte dall'utente restano come sono, anche vuote o una sola
-        for (t, n) in [("0,1,2,11,3|4,5,6,7||13,8,9", "Uno|Due|Vuota|Tre"), ("0,1,2,11,3,4,5,6,7,13,8,x9", "Tutto")] {
+        for (t, n) in [("0,1,2,11,3|4,5,6,7||13,8,9,14,15", "Uno|Due|Vuota|Tre"), ("0,1,2,11,3,4,5,6,7,13,8,x9,14,15", "Tutto")] {
             assert_eq!(write_order(&read_order(t, Some(n))), (t.into(), n.into()));
         }
         // File rovinato: niente si perde
-        assert_eq!(write_order(&read_order(NEW, Some("Una"))), ("0,1,2,11,3,4,5,6,7,13,8,9".into(), "Una".into()));
+        assert_eq!(write_order(&read_order(NEW, Some("Una"))), ("0,1,2,11,3,4,5,6,7,13,8,9,14,15".into(), "Una".into()));
         assert_eq!(names_of(&read_order(NEW, Some("||"))), THREE);
         // Uno strumento nuovo va accanto al suo vicino, ovunque sia finito
-        assert_eq!(tools_of(&read_order("4,5,6,7|13,8,9,0,1,11,3", Some("A|B"))), "4,5,6,7|13,8,9,0,1,2,11,3");
+        assert_eq!(tools_of(&read_order("4,5,6,7|13,8,9,0,1,11,3", Some("A|B"))), "4,5,6,7|13,8,9,14,15,0,1,2,11,3");
         assert_eq!(clean("  Le mie|cose\n belle  "), "Le mie cose belle");
         assert_eq!(clean(&"à".repeat(40)).chars().count(), NAME);
     }
@@ -2771,43 +2780,43 @@ mod tests {
     fn strumenti_spostati() {
         let mut t = read_order("", None);
         move_tool(&mut t.0, YOUTUBE, COLOR);
-        assert_eq!(tools_of(&t), "1,2,11,3|4,0,5,6,7|13,8,9");
+        assert_eq!(tools_of(&t), "1,2,11,3|4,0,5,6,7|13,8,9,14,15");
         move_tool(&mut t.0, DISK, CONVERT);
-        assert_eq!(tools_of(&t), "9,1,2,11,3|4,0,5,6,7|13,8");
-        let mut t = read_order("0|4,5,6,7,1,2,11,3|13,8,9", None);
+        assert_eq!(tools_of(&t), "9,1,2,11,3|4,0,5,6,7|13,8,14,15");
+        let mut t = read_order("0|4,5,6,7,1,2,11,3|13,8,9,14,15", None);
         step_tool(&mut t.0, 0, true, 3);
-        assert_eq!(tools_of(&t), "|0,4,5,6,7,1,2,11,3|13,8,9");
+        assert_eq!(tools_of(&t), "|0,4,5,6,7,1,2,11,3|13,8,9,14,15");
         step_tool(&mut t.0, 0, false, 3);
         step_tool(&mut t.0, 0, false, 3);
-        assert_eq!(tools_of(&t), "0|4,5,6,7,1,2,11,3|13,8,9");
+        assert_eq!(tools_of(&t), "0|4,5,6,7,1,2,11,3|13,8,9,14,15");
         // Al posto esatto, contando solo quelli che si vedono
-        let mut t = read_order("0,x1,2,11,3|4,5,6,7||13,8,9", Some("A|B|C|D"));
+        let mut t = read_order("0,x1,2,11,3|4,5,6,7||13,8,9,14,15", Some("A|B|C|D"));
         place_tool(&mut t.0, COLOR, 0, 1);
-        assert_eq!(tools_of(&t), "0,x1,4,2,11,3|5,6,7||13,8,9");
+        assert_eq!(tools_of(&t), "0,x1,4,2,11,3|5,6,7||13,8,9,14,15");
         place_tool(&mut t.0, COLOR, 2, 0);
-        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7|4|13,8,9");
+        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7|4|13,8,9,14,15");
         place_tool(&mut t.0, COLOR, 3, 9);
-        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7||13,8,9,4");
+        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7||13,8,9,14,15,4");
     }
 
     #[test]
     fn sezioni_cambiate() {
         let mut t = read_order("", None);
         move_section(&mut t, 0, 2);
-        assert_eq!(write_order(&t), ("4,5,6,7|13,8,9|0,1,2,11,3".into(), "Schermo|Computer|File e video".into()));
+        assert_eq!(write_order(&t), ("4,5,6,7|13,8,9,14,15|0,1,2,11,3".into(), "Schermo|Computer|File e video".into()));
         move_section(&mut t, 2, 0);
         assert_eq!(write_order(&t), (NEW.into(), THREE.into()));
         let key = add_section(&mut t, 0, "Mia");
-        assert_eq!(write_order(&t), ("0,1,2,11,3||4,5,6,7|13,8,9".into(), "File e video|Mia|Schermo|Computer".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3||4,5,6,7|13,8,9,14,15".into(), "File e video|Mia|Schermo|Computer".into()));
         assert!(t.1.iter().filter(|s| s.key == key).count() == 1);
         // Gli strumenti di una sezione eliminata passano a quella accanto
         drop_section(&mut t, 2);
-        assert_eq!(write_order(&t), ("0,1,2,11,3|4,5,6,7|13,8,9".into(), "File e video|Mia|Computer".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3|4,5,6,7|13,8,9,14,15".into(), "File e video|Mia|Computer".into()));
         drop_section(&mut t, 0);
-        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7|13,8,9".into(), "Mia|Computer".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7|13,8,9,14,15".into(), "Mia|Computer".into()));
         drop_section(&mut t, 1);
         drop_section(&mut t, 0);
-        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7,13,8,9".into(), "Mia".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7,13,8,9,14,15".into(), "Mia".into()));
     }
 
     #[test]

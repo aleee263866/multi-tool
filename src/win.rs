@@ -370,6 +370,12 @@ pub fn open_url(u: &str) {
     unsafe { ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
 }
 
+/// Una pagina delle Impostazioni di Windows.
+pub fn open_settings(page: &str) {
+    let w = wide(format!("ms-settings:{page}"));
+    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
+}
+
 pub fn is_url(u: &str) -> bool {
     let l = u.to_lowercase();
     (l.starts_with("https://") || l.starts_with("http://")) && u.len() > 10 && !u.contains(char::is_whitespace)
@@ -420,13 +426,17 @@ fn set_link(link: Option<PathBuf>, exe: Option<&Path>, about: &str) -> bool {
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, PCWSTR(wide(crate::ident::NAME).as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok() }
+    // Spenta da Gestione attività o da Avvio vuol dire spenta anche qui
+    crate::startup::enabled(crate::startup::Place::RunUser, crate::ident::NAME) && unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, PCWSTR(wide(crate::ident::NAME).as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
 /// Fa partire `exe` insieme a Windows, o niente.
 pub fn set_autostart(exe: Option<&Path>) {
     match exe {
-        Some(exe) => { set_text(RUN, crate::ident::NAME, &format!("\"{}\" --tray", exe.display())); }
+        Some(exe) => {
+            set_text(RUN, crate::ident::NAME, &format!("\"{}\" --tray", exe.display()));
+            crate::startup::set(crate::startup::Place::RunUser, crate::ident::NAME, true);
+        }
         None => unsafe { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, PCWSTR(wide(crate::ident::NAME).as_ptr())); },
     }
 }
