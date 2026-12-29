@@ -13,20 +13,16 @@ jobs:
         run: |
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
           winget list --source winget --accept-source-agreements | Out-Null
-          foreach ($prova in @(@('LLVM.LLVM', 14), @('GitHub.cli', 25), @('Google.Chrome', 25), @('Kitware.CMake', 25))) {
-            $id = $prova[0]; "=== $id"
-            $i = [Diagnostics.ProcessStartInfo]::new((Get-Command winget).Source)
-            foreach ($a in 'upgrade','--id',$id,'--exact','--source','winget','--silent','--accept-package-agreements','--accept-source-agreements','--disable-interactivity') { $i.ArgumentList.Add($a) }
-            $i.RedirectStandardOutput = $true; $i.UseShellExecute = $false; $i.StandardOutputEncoding = [Text.Encoding]::UTF8
-            $t = [Diagnostics.Stopwatch]::StartNew(); $p = [Diagnostics.Process]::Start($i)
-            $s = $p.StandardOutput.BaseStream; $b = [byte[]]::new(65536); $r = $s.ReadAsync($b, 0, $b.Length); $dir = 0; $n = 0
-            while ($t.Elapsed.TotalSeconds -lt $prova[1]) {
-              if ($r.Wait(150)) { if ($r.Result -eq 0) { break }
-                $x = [Text.Encoding]::UTF8.GetString($b, 0, $r.Result); $c = ($x -split "[\r\n]" | Where-Object { $_.Trim().Length -gt 1 } | Select-Object -Last 1)
-                if ($n++ -lt 40) { "{0,6:N2}s letti {1,5} | {2}" -f $t.Elapsed.TotalSeconds, $r.Result, ($c -replace '[█▒▓░▉▊▋▌▍▎▏]+', '#') }
-                $r = $s.ReadAsync($b, 0, $b.Length) }
-              $d = Get-ChildItem "$env:TEMP\WinGet" -Recurse -File -ErrorAction SilentlyContinue | Where-Object FullName -match ([regex]::Escape($id))
-              $z = ($d | Measure-Object Length -Sum).Sum; if ($z -and $z -ne $dir) { $dir = $z; if ($n -lt 60) { "{0,6:N2}s cartella {1:N1} MB {2}" -f $t.Elapsed.TotalSeconds, ($z / 1e6), ($d[0].FullName) } }
+          foreach ($prova in @(@('Google.Chrome', 110), @('Kitware.CMake', 20), @('LLVM.LLVM', 20))) {
+            $id = $prova[0]; "=== $id"; $f = "$env:RUNNER_TEMP\righe.txt"
+            $p = Start-Process winget -PassThru -NoNewWindow -RedirectStandardOutput $f -ArgumentList "upgrade --id $id --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity"
+            $t = [Diagnostics.Stopwatch]::StartNew(); $prima = ''
+            while ($t.Elapsed.TotalSeconds -lt $prova[1] -and -not $p.HasExited) {
+              Start-Sleep -Milliseconds 500
+              $h = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite'); $r = [IO.StreamReader]::new($h, [Text.Encoding]::UTF8); $x = $r.ReadToEnd(); $r.Close()
+              $c = ($x -split "[\r\n]" | Where-Object { $_.Trim().Length -gt 2 } | Select-Object -Last 1) -replace '[█▒▓░▉▊▋▌▍▎▏]+', '#'
+              $d = try { Get-DeliveryOptimizationStatus -ErrorAction Stop | ForEach-Object { "$($_.Status) $($_.TotalBytesDownloaded)/$($_.FileSize) $($_.SourceURL)" } | Select-Object -Last 1 } catch { "DO: $($_.Exception.Message)" }
+              $ora = "$c || $d"; if ($ora -ne $prima) { $prima = $ora; "{0,6:N2}s {1}" -f $t.Elapsed.TotalSeconds, $ora }
             }
             if (-not $p.HasExited) { $p.Kill() }; "fine {0:N1}s codice {1}" -f $t.Elapsed.TotalSeconds, $p.ExitCode
           }
