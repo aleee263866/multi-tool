@@ -291,8 +291,12 @@ mod tests {
         let big = std::env::var("STOP_ID").unwrap();
         let small = std::env::var("AGGIORNA_ID").unwrap();
         let version = |id: &str| {
-            let o = Command::new(&winget).args(["list", "--id", id, "--exact", "--disable-interactivity"]).output().unwrap();
-            String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").trim().to_string()
+            let o = Command::new(&winget).args(["list", "--id", id, "--exact", "--source", "winget", "--accept-source-agreements", "--disable-interactivity"]).output().unwrap();
+            let line = String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").trim().to_string();
+            // Se non è la riga del programma, il confronto non vorrebbe dire niente
+            assert!(line.contains(id), "winget list: {line}");
+            println!("{line}");
+            line
         };
         // Fermato mentre scarica: smette subito e il programma resta com'era
         let before = version(&big);
