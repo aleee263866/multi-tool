@@ -32,8 +32,8 @@ impl Drop for Row {
 pub struct State {
     /// None: non si è ancora cercato
     pub list: Option<Vec<Row>>,
-    /// Trovati ma con il codice tagliato: non si possono aggiornare da qui
-    pub hidden: usize,
+    /// I nomi di quelli che da qui non si possono aggiornare
+    pub cant: Vec<String>,
     /// Su questo PC winget non c'è
     pub missing: bool,
 }
@@ -60,15 +60,15 @@ fn columns(header: &[char]) -> Vec<usize> {
 /// Quello che si vede di una riga: la rotellina di avanzamento la riscrive da capo con un ritorno.
 fn shown(l: &str) -> &str { l.trim_end_matches(['\r', '\n']).rsplit('\r').next().unwrap_or("") }
 
-/// L'elenco, e quanti si sono dovuti lasciare fuori. Si ferma alla fine della prima tabella: quelle dopo sono i
+/// L'elenco, e i nomi di quelli che da qui non si possono aggiornare. Si ferma alla fine della prima tabella: quelle dopo sono i
 /// programmi che vanno chiesti uno per uno, e restano fuori.
-pub fn parse(lines: &[String]) -> (Vec<Found>, usize) {
-    let (mut out, mut hidden) = (vec![], 0);
-    let Some(rule) = lines.iter().position(|l| { let l = shown(l).trim(); l.len() >= 10 && l.chars().all(|c| c == '-') }) else { return (out, hidden) };
-    if rule == 0 { return (out, hidden); }
+pub fn parse(lines: &[String]) -> (Vec<Found>, Vec<String>) {
+    let (mut out, mut cant) = (vec![], vec![]);
+    let Some(rule) = lines.iter().position(|l| { let l = shown(l).trim(); l.len() >= 10 && l.chars().all(|c| c == '-') }) else { return (out, cant) };
+    if rule == 0 { return (out, cant); }
     let header: Vec<char> = shown(&lines[rule - 1]).chars().collect();
     let at = columns(&header);
-    if at.len() < 4 { return (out, hidden); }
+    if at.len() < 4 { return (out, cant); }
     for l in &lines[rule + 1..] {
         let c: Vec<char> = shown(l).chars().collect();
         // Ogni colonna deve cominciare dopo uno spazio, al suo posto
@@ -76,14 +76,15 @@ pub fn parse(lines: &[String]) -> (Vec<Found>, usize) {
         let field = |n: usize| c[at[n]..at.get(n + 1).map_or(c.len(), |&e| e.min(c.len()))].iter().collect::<String>().trim().to_string();
         let f = Found { name: field(0), id: field(1), have: field(2), new: field(3) };
         if f.id.is_empty() || f.have.is_empty() || f.new.is_empty() { break; }
-        if f.id.ends_with('…') { hidden += 1; continue; }
+        // Con il codice tagliato da qui non si possono aggiornare
+        if f.id.ends_with('…') { cant.push(f.name); continue; }
         if f.id.contains(' ') || f.id.starts_with('-') { break; }
         out.push(f);
     }
-    (out, hidden)
+    (out, cant)
 }
 
-/// Quelli che winget ha già detto di non poter aggiornare: "codice, tabulazione, versione". Non si mostrano più,
+/// Quelli che winget ha già detto di non poter aggiornare: "codice, tabulazione, versione". Non stanno più nell'elenco,
 /// finché non esce una versione diversa.
 fn cant_file() -> PathBuf { win::local_data().join("non-aggiornabili.txt") }
 fn key(id: &str, new: &str) -> String { format!("{id}\t{new}") }
@@ -91,17 +92,18 @@ fn remember(id: &str, new: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(cant_file()) { let _ = writeln!(f, "{}", key(id, new)); }
 }
-/// Toglie quelli ricordati e dice quanti erano.
-fn without(found: &mut Vec<Found>, cant: &str) -> usize {
-    let before = found.len();
-    found.retain(|f| !cant.lines().any(|l| l == key(&f.id, &f.new)));
-    before - found.len()
+/// Toglie quelli ricordati e ne dà i nomi.
+fn without(found: &mut Vec<Found>, cant: &str) -> Vec<String> {
+    let known = |f: &Found| cant.lines().any(|l| l == key(&f.id, &f.new));
+    let names = found.iter().filter(|f| known(f)).map(|f| f.name.clone()).collect();
+    found.retain(|f| !known(f));
+    names
 }
 
 /// Cerca cosa c'è da aggiornare.
 pub fn search(job: &Job, out: Shared) -> job::Res {
     let Some(winget) = exe() else {
-        *out.lock().unwrap() = State { list: Some(vec![]), missing: true, hidden: 0 };
+        *out.lock().unwrap() = State { list: Some(vec![]), missing: true, cant: vec![] };
         return Ok((String::new(), vec![]));
     };
     PAUSE.store(false, Relaxed);
@@ -110,18 +112,18 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
     c.args(["upgrade", "--source", "winget", "--accept-source-agreements", "--disable-interactivity"]);
     let mut lines = vec![];
     let (ok, err) = job::run(job, &mut c, |l| lines.push(l.to_string()))?;
-    let (mut found, mut hidden) = parse(&lines);
+    let (mut found, mut cant) = parse(&lines);
     if !ok && found.is_empty() {
         let why = lines.iter().map(|l| shown(l).trim()).filter(|l| l.len() > 8).last().unwrap_or_else(|| err.trim()).to_string();
         return Err(format!("winget non ha risposto: {why}"));
     }
-    hidden += without(&mut found, &std::fs::read_to_string(cant_file()).unwrap_or_default());
+    cant.extend(without(&mut found, &std::fs::read_to_string(cant_file()).unwrap_or_default()));
     let installed = installed();
     let list = found.into_iter().map(|app| {
         let icon = picture(&installed, &app.name).map_or(0, |f| crate::startup::icon(&f));
         Row { app, on: false, status: Status::Idle, icon }
     }).collect();
-    *out.lock().unwrap() = State { list: Some(list), hidden, missing: false };
+    *out.lock().unwrap() = State { list: Some(list), cant, missing: false };
     Ok((String::new(), vec![]))
 }
 
@@ -290,17 +292,29 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
             Err(e) if e == CANT => {
                 gone += 1;
                 let mut l = st.lock().unwrap();
+                let l = &mut *l;
                 if let Some(list) = l.list.as_mut() {
-                    if let Some(at) = list.iter().position(|r| r.app.id == id) { remember(&id, &list.remove(at).app.new); l.hidden += 1; }
+                    // Non sparisce e basta: il nome passa nell'avviso sopra l'elenco
+                    if let Some(at) = list.iter().position(|r| r.app.id == id) { let r = list.remove(at); remember(&id, &r.app.new); l.cant.push(r.app.name.clone()); }
                 }
             }
             Err(e) => { failed += 1; set(&id, Status::Failed(e)); }
         }
     }
     let mut t = match done { 1 => "1 programma aggiornato".to_string(), n => format!("{n} programmi aggiornati") };
-    if failed > 0 { t += &format!(", {failed} non riusciti"); }
-    if gone > 0 { t += &format!(". Tolti dall'elenco quelli che winget non può aggiornare: {gone}"); }
+    if failed > 0 { t += &if failed == 1 { ", 1 non riuscito".to_string() } else { format!(", {failed} non riusciti") }; }
+    if gone > 0 { t += &if gone == 1 { ", 1 non si può aggiornare da qui".to_string() } else { format!(", {gone} non si possono aggiornare da qui") }; }
     Ok((t, vec![]))
+}
+
+/// L'avviso per quelli che da qui non si possono aggiornare.
+pub fn cant_text(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [a] => format!("{a} non si può aggiornare da qui: aggiornalo dal programma stesso o dal suo sito."),
+        [a, b] => format!("{a} e {b} non si possono aggiornare da qui: aggiornali dai programmi stessi o dai loro siti."),
+        [a, b, rest @ ..] => format!("{a}, {b} e {} non si possono aggiornare da qui: aggiornali dai programmi stessi o dai loro siti.", if rest.len() == 1 { rest[0].clone() } else { format!("altri {}", rest.len()) }),
+    }
 }
 
 /// La pagina di Microsoft per avere winget.
@@ -322,8 +336,8 @@ mod tests {
                  Nome                 Id                  Versione  Disponibile Origine\n\
                  -------------------------------------------------------------------------\n\
                  Discord              Discord.Discord     1.0       1.1         winget\n";
-        let (v, hidden) = parse(&lines(t));
-        assert_eq!(hidden, 1);
+        let (v, cant) = parse(&lines(t));
+        assert_eq!(cant, ["Programma dal nom…"]);
         assert_eq!(v.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["7zip.7zip", "Git.Git"]);
         assert_eq!(v[0], Found { name: "7-Zip 23.01 (x64)".into(), id: "7zip.7zip".into(), have: "23.01".into(), new: "24.08".into() });
         assert_eq!(v[1].have, "< 2.40");
@@ -370,10 +384,10 @@ mod tests {
         assert!(why(1).is_none());
     }
     #[test]
-    fn quelli_che_winget_non_puo_non_si_mostrano() {
+    fn quelli_che_winget_non_puo_stanno_a_parte() {
         let f = |id: &str, new: &str| Found { name: id.into(), id: id.into(), have: "1".into(), new: new.into() };
         let mut l = vec![f("Epic", "2"), f("Git", "3"), f("Epic2", "2")];
-        assert_eq!(without(&mut l, "Epic\t2\nGit\t2\n"), 1);
+        assert_eq!(without(&mut l, "Epic\t2\nGit\t2\n"), ["Epic"]);
         // Di Git è uscita una versione diversa: si riprova
         assert_eq!(l.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["Git", "Epic2"]);
     }
@@ -386,7 +400,7 @@ mod tests {
     }
     #[test]
     fn senza_niente_da_fare() {
-        assert_eq!(parse(&lines("Nessun pacchetto installato corrispondente ai criteri di input.\n")), (vec![], 0));
-        assert_eq!(parse(&[]), (vec![], 0));
+        assert_eq!(parse(&lines("Nessun pacchetto installato corrispondente ai criteri di input.\n")), (vec![], vec![]));
+        assert_eq!(parse(&[]), (vec![], vec![]));
     }
 }

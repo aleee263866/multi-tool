@@ -102,7 +102,7 @@ impl App {
         };
         let left = list.iter().filter(|r| r.status != Status::Done).count();
         let chosen = list.iter().filter(|r| r.on && r.status != Status::Done).count();
-        let title = match (list.is_empty(), left) { (true, _) => "È tutto aggiornato".to_string(), (_, 0) => "Fatto, è tutto aggiornato".into(), (_, n) => count(n, "aggiornamento", "aggiornamenti") };
+        let title = match (list.is_empty(), left) { (true, _) => "Niente da aggiornare".to_string(), (_, 0) => "Fatto, niente altro da aggiornare".into(), (_, n) => count(n, "aggiornamento", "aggiornamenti") };
         self.ui.text(r(b.x, b.y - 4.0, b.w - 300.0, 32.0), &title, 17.0, 600, th.text, Align::Left);
         if !running {
             if self.ui.button(id("up-again", 0), r(b.right() - 130.0, b.y - 4.0, 130.0, 32.0), "Cerca di nuovo", None) { self.cmds.push(Cmd::UpgradeSearch); }
@@ -111,7 +111,17 @@ impl App {
                 if self.ui.button(id("up-all", 0), r(b.right() - 290.0, b.y - 4.0, 152.0, 32.0), if all { "Deseleziona tutti" } else { "Seleziona tutti" }, None) { for r in list.iter_mut() { r.on = !all; } }
             }
         }
-        let a = r(b.x, b.y + 40.0, b.w, b.h - 40.0 - 84.0);
+        // Quelli che winget non può toccare si dicono, con il nome e con cosa fare
+        let warn = if st.cant.is_empty() { 0.0 } else { 56.0 };
+        if warn > 0.0 {
+            let q = r(b.x, b.y + 40.0, b.w, 48.0);
+            self.ui.round(q, 8.0, Some(th.acc_soft), None);
+            self.ui.icon(ic::TRIANGLE_ALERT, q.x + 14.0, q.y + 15.0, 18.0, th.acc_text);
+            let (t, w) = (winget::cant_text(&st.cant), q.w - 58.0);
+            let h = self.ui.para_height(w, &t, 13.0).min(38.0);
+            self.ui.para(r(q.x + 44.0, q.y + (q.h - h) / 2.0, w, h), &t, 13.0, th.text);
+        }
+        let a = r(b.x, b.y + 40.0 + warn, b.w, b.h - 40.0 - 84.0 - warn);
         let mut flip = None;
         let mut one = None;
         let mut out = None;
@@ -173,9 +183,7 @@ impl App {
         if let Some(n) = out { list[n].status = Status::Idle; }
         if let Some(id) = one { self.cmds.push(Cmd::Upgrade(Some(id))); }
         let y = b.bottom() - 74.0;
-        let mut note = "Un programma aperto può chiudersi. Aggiornando accetti le sue licenze.".to_string();
-        if st.hidden > 0 { note = format!("{} da fare a mano. {note}", count(st.hidden, "altro", "altri")); }
-        self.ui.text(r(b.x, y, b.w, 20.0), &note, 12.5, 400, th.muted, Align::Left);
+        if left > 0 { self.ui.text(r(b.x, y, b.w, 20.0), "Un programma aperto può chiudersi. Aggiornando accetti le sue licenze.", 12.5, 400, th.muted, Align::Left); }
         let y = y + 28.0;
         if running {
             self.spin = true;
