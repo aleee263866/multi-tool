@@ -938,7 +938,8 @@ impl App {
         if what > 0 { self.notice = what; }
         let open = self.ui.anim(id("avviso", 0), (what > 0) as u32 as f32, 190.0);
         let link = 68.0 * open;
-        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
+        // Il riquadro cede spazio se no le righe di strumenti, con l'avviso aperto, finiscono fuori dalla finestra
+        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0)).min(b.h - link - 50.0 - rows * 66.0).max(116.0);
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
         self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0, 0.0);
