@@ -1,11 +1,13 @@
 [package]
 name = "multi-tool"
-version = "1.5.12"
+version = "1.6.0"
 edition = "2021"
 
 [features]
 # Segnala le scritte tagliate o coperte: serve solo durante le prove
 controllo = []
+# Beta da provare accanto al Multi-Tool installato
+beta = []
 
 [dependencies]
 windows-core = "0.61"

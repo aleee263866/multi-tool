@@ -45,7 +45,8 @@ const ALL: [(&str, &str, Combo); 15] = [
 /// L'ordine in cui si vedono nelle impostazioni
 pub const SHOWN: [usize; 15] = [0, 1, 2, 3, 4, 12, 5, 6, 7, 13, 8, 14, 9, 10, 11];
 
-pub fn defaults() -> Vec<Hotkey> { ALL.iter().map(|&(what, id, combo)| Hotkey { what, id, combo, ok: true }).collect() }
+pub fn defaults() -> Vec<Hotkey> { // La beta parte senza: le scorciatoie di sempre restano al Multi-Tool vero
+    ALL.iter().map(|&(what, id, combo)| Hotkey { what, id, combo: if crate::ident::BETA { NONE } else { combo }, ok: true }).collect() }
 
 pub fn mods_now() -> u32 {
     let on = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };

@@ -86,6 +86,7 @@ pub enum Cmd {
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, ClearPhone, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
     Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
+    YtWave(String), YtWatch(String), YtClose, YtPiece(f64, f64),
     ShowLook, ShowFiles, CopyPhoto(Arc<phone::Photo>), SavePhotos(Vec<Arc<phone::Photo>>), DropPhoto(Arc<phone::Photo>),
 }
 
@@ -394,6 +395,8 @@ pub struct App {
     pub key_note: String,
     pub set_tab: usize,
     pub autostart: bool,
+    /// Il video che si sta guardando per scegliere il pezzo
+    pub yt: Option<Box<crate::ytview::View>>,
     pub send_to: bool,
     /// Gira da un file qualsiasi, e su questo PC non è installato
     pub loose: bool,
@@ -1294,7 +1297,7 @@ impl App {
         let (_, v, _, home) = touch(self, HOME, LOGO, false);
         let keys: Vec<_> = FOOTERS.iter().enumerate().map(|(k, &n)| touch(self, n, foot(k), false)).collect();
         self.ui.app_icon(LOGO.x + 6.0, LOGO.y + 8.0, 30.0, self.icon);
-        self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
+        self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), if crate::ident::BETA { "Multi-Tool β" } else { "Multi-Tool" }, 15.0, 600, th.text, Align::Left);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 24.0, LOGO.w - 50.0, 17.0), all[HOME].name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
         self.ui.outline(id("nav", HOME), LOGO, 8.0);
         if home {
@@ -1399,10 +1402,10 @@ impl App {
     }
 
     /// Titoletto sopra un controllo.
-    fn head(&mut self, x: f32, y: f32, t: &str) { let c = self.ui.th.text; self.ui.text(r(x, y, 300.0, 20.0), t, 14.0, 600, c, Align::Left); }
+    pub(crate) fn head(&mut self, x: f32, y: f32, t: &str) { let c = self.ui.th.text; self.ui.text(r(x, y, 300.0, 20.0), t, 14.0, 600, c, Align::Left); }
 
     /// Bottone largo quanto serve. Ritorna (cliccato, dove finisce).
-    fn btn(&mut self, i: u32, x: f32, y: f32, h: f32, t: &str, icon: Option<&'static [P]>) -> (bool, f32) {
+    pub(crate) fn btn(&mut self, i: u32, x: f32, y: f32, h: f32, t: &str, icon: Option<&'static [P]>) -> (bool, f32) {
         let w = self.ui.width(t, 14.0, 400).ceil() + if icon.is_some() { 57.0 } else { 32.0 };
         (self.ui.button(i, r(x, y, w, h), t, icon), x + w)
     }
@@ -1460,6 +1463,7 @@ impl App {
     }
 
     fn youtube(&mut self, b: R) {
+        if self.yt.is_some() { return self.viewer(b); }
         let th = self.ui.th;
         let text = self.cfg.yt_audio == TEXT;
         self.head(b.x, b.y, "Link del video");
@@ -1509,7 +1513,14 @@ impl App {
             self.ui.edit(id("yt-from", 0), r(b.x + 200.0, y, 80.0, 36.0), "0:00", false);
             self.ui.text(r(b.x + 292.0, y, 20.0, 36.0), "a", 14.0, 400, th.muted, Align::Left);
             self.ui.edit(id("yt-to", 0), r(b.x + 310.0, y, 80.0, 36.0), "1:30", false);
-            self.ui.text(r(b.x + 404.0, y, b.w - 404.0, 36.0), "Vuoto: dall'inizio o fino alla fine", 13.0, 400, th.muted, Align::Left);
+            // Con un video solo il pezzo si può anche scegliere a occhio, o a orecchio
+            if links.len() == 1 && peek::is_youtube(links[0]) && !self.jobs[YOUTUBE].running() {
+                let audio = self.cfg.yt_audio == 1;
+                let label = if audio { "Scegli sull'onda" } else { "Scegli guardando" };
+                if self.ui.button(id("cut-look", 0), r(b.x + 404.0, y, 160.0, 36.0), label, None) { self.cmds.push(if audio { Cmd::YtWave(links[0].to_string()) } else { Cmd::YtWatch(links[0].to_string()) }); }
+            } else {
+                self.ui.text(r(b.x + 404.0, y, b.w - 404.0, 36.0), "Vuoto: dall'inizio o fino alla fine", 13.0, 400, th.muted, Align::Left);
+            }
         }
         let y = b.y + 276.0;
         let f = self.cfg.folder();
@@ -2041,34 +2052,45 @@ impl App {
             }
             y += h + 14.0;
         }
-        // Striscia con le due maniglie
-        let a = r(b.x + 12.0, y, b.w - 24.0, 52.0);
+        // Striscia dei fotogrammi o onda, con il pezzo scelto
+        let a = r(b.x + 12.0, y, b.w - 24.0, if d.video { 52.0 } else { (b.h - 250.0).clamp(80.0, 150.0) });
         self.ui.fill(a, th.card);
-        let n = if d.video { cut::N } else { 1 };
-        for (k, i) in d.strip.iter().enumerate() {
-            if !d.video {
-                // L'onda arriva grigia su nero: si ricolora con il tema
-                let (c, bg) = (th.acc_text, th.card);
-                let px: Vec<u8> = i.px.chunks_exact(4).flat_map(|p| { let v = (p[1] as u32 * 255 / 0x85).min(255); let m = |s: u32| (((c >> s & 255) * v + (bg >> s & 255) * (255 - v)) / 255) as u8; [m(0), m(8), m(16), 0] }).collect();
-                self.ui.image(a, i.w, i.h, &px);
-                continue;
+        if d.video {
+            for (k, i) in d.strip.iter().enumerate() {
+                self.ui.image(r(a.x + a.w * k as f32 / cut::N as f32, a.y, a.w / cut::N as f32, a.h), i.w, i.h, &i.px);
             }
-            self.ui.image(r(a.x + a.w * k as f32 / n as f32, a.y, a.w / n as f32, a.h), i.w, i.h, &i.px); }
-        let mut set = None;
-        if let Some((f, t)) = self.ui.range("cut", a, (d.from / secs) as f32, (d.to / secs) as f32, (0.1 / secs) as f32) {
-            // Decimi di secondo, senza spostare la maniglia ferma
-            let snap = |v: f32, old: f64| if (v as f64 * secs - old).abs() < 0.0005 * secs.max(1.0) { old } else { (v as f64 * secs * 10.0).round() / 10.0 };
-            set = Some((snap(f, d.from).min(d.to), snap(t, d.to).min(secs)));
+        } else if !d.peaks.is_empty() && d.view.1 > 0.0 {
+            // Una barretta ogni 2 punti, alta quanto il picco più alto di quel tratto
+            let n = (a.w / 2.0) as usize;
+            let per = d.view.1 * d.rate / n as f64;
+            for k in 0..n {
+                let from = ((d.view.0 * d.rate + k as f64 * per) as usize).min(d.peaks.len() - 1);
+                let to = ((d.view.0 * d.rate + (k + 1) as f64 * per).ceil() as usize).clamp(from + 1, d.peaks.len());
+                let top = d.peaks[from..to].iter().copied().max().unwrap_or(0) as f32 / 255.0;
+                let h = (top * (a.h - 10.0)).max(1.0);
+                self.ui.fill(r(a.x + k as f32 * 2.0, a.y + (a.h - h) / 2.0, 1.4, h), th.acc_text);
+            }
         }
+        let mut set = None;
+        let (from, to, video) = (d.from, d.to, d.video);
+        let mut view = d.view;
+        match self.ui.wave("cut", a, secs, &mut view, from, to, !video) {
+            Waved::Range(f, t) => set = Some((f, t)),
+            Waved::Cursor(t) => { d.cursor = Some(t); if playing { self.cmds.push(Cmd::StopPlay); } }
+            Waved::None => {}
+        }
+        d.view = view;
+        let at = |t: f64| a.x + a.w * ((t - view.0) / view.1.max(0.1)) as f32;
+        let line = |ui: &mut Ui, t: f64, c: Color| if t >= view.0 && t <= view.0 + view.1 { ui.fill(r(at(t) - 1.0, a.y - 3.0, 2.0, a.h + 6.0), c); };
         if playing {
             // Il cursore segue il video; alla fine del pezzo ci si ferma
             self.spin = true;
             if let Some(t) = play::at() {
-                if t >= d.from && t < d.to { self.ui.fill(r(a.x + a.w * (t / secs) as f32 - 1.0, a.y - 3.0, 2.0, a.h + 6.0), th.text); }
-                if t >= d.to { self.cmds.push(Cmd::StopPlay); }
+                line(&mut self.ui, t, th.text);
+                if t >= play::end() - 0.01 { self.cmds.push(Cmd::StopPlay); }
             }
-        }
-        y += 66.0;
+        } else if let Some(t) = d.cursor { line(&mut self.ui, t, th.text); }
+        y += a.h + if d.view.1 < secs { 22.0 } else { 14.0 };
         self.ui.text(r(b.x, y, 26.0, 36.0), "Da", 14.0, 400, th.muted, Align::Left);
         let ta = self.ui.edit(id("cut-a", 0), r(b.x + 28.0, y, 92.0, 36.0), "0:00", false);
         self.ui.text(r(b.x + 134.0, y, 16.0, 36.0), "a", 14.0, 400, th.muted, Align::Left);
@@ -2464,10 +2486,14 @@ impl App {
             if click { self.cmds.push(Cmd::Install); }
         }
 
-        let (q, y) = self.group(b, y, "Aggiornamenti", 2, RH);
-        let on = self.cfg.auto_check;
-        if self.toggle(q[0], "Controllo automatico", "All'avvio del PC, quando apri la finestra e ogni 3 ore", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
-        self.updates(q[1]);
+        let (q, y) = self.group(b, y, "Aggiornamenti", if crate::ident::BETA { 1 } else { 2 }, RH);
+        if crate::ident::BETA {
+            self.label(q[0], &format!("Versione {} beta", update::MINE), "La beta non si aggiorna da sola e non tocca il Multi-Tool installato", 0.0);
+        } else {
+            let on = self.cfg.auto_check;
+            if self.toggle(q[0], "Controllo automatico", "All'avvio del PC, quando apri la finestra e ogni 3 ore", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
+            self.updates(q[1]);
+        }
 
         let (c, x) = self.btn(id("quit", 0), b.x, y, 38.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));
         if c { self.cmds.push(Cmd::Quit); }

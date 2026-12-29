@@ -7,6 +7,7 @@ mod drag;
 mod float;
 mod icons;
 mod job;
+mod ident;
 mod keys;
 mod lock;
 mod media;
@@ -30,6 +31,7 @@ mod simba;
 mod ui;
 mod update;
 mod win;
+mod ytview;
 
 use drag::Load;
 use pages::*;
@@ -124,7 +126,7 @@ fn main() {
     unsafe {
         if !alone() {
             // Già acceso: mostra quello
-            if let Ok(h) = FindWindowW(w!("MultiTool"), None) {
+            if let Ok(h) = FindWindowW(ident::WINDOW, None) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
@@ -138,8 +140,10 @@ fn main() {
             }
             return;
         }
-        adopt_old_components();
+        if ident::BETA { ident::borrow_parts(); } else { adopt_old_components(); }
         phone::tidy();
+        // Resti di una chiusura improvvisa
+        cut::drop_fetched();
         if !fresh { update::tidy(settled); }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         overlay::register();
@@ -153,13 +157,13 @@ fn main() {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(proc),
             hInstance: inst,
-            lpszClassName: w!("MultiTool"),
+            lpszClassName: ident::WINDOW,
             hIcon: big,
             hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("MultiTool"), w!("Multi-Tool"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None) else { return };
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), ident::WINDOW, ident::TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None) else { return };
         job::MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
         let s = crate::ui::scale_of(hwnd);
         let cfg = Config::load();
@@ -176,7 +180,7 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, code: None, outbox: vec![], arrived: vec![], recent: recent::load(), nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            yt: None, recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
             drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), simba: None, taps: (0, std::time::Instant::now()), parts: vec![], undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
@@ -187,7 +191,7 @@ fn main() {
         dress(hwnd);
         out_now();
         tray(hwnd, NIM_ADD);
-        if with(|a| a.cfg.swept != update::MINE) == Some(true) { SetTimer(Some(hwnd), T_SWEEP, 6000, None); }
+        if !ident::BETA && with(|a| a.cfg.swept != update::MINE) == Some(true) { SetTimer(Some(hwnd), T_SWEEP, 6000, None); }
         if !files.is_empty() { with(|a| a.route(Load::Files(files), true)); }
         if quiet { SetTimer(Some(hwnd), T_TRIM, 3000, None); } else {
             show(hwnd);
@@ -208,7 +212,7 @@ fn main() {
 
 /// Prende il posto di istanza unica. false se ce l'ha già un'altra copia.
 unsafe fn alone() -> bool {
-    let m = CreateMutexW(None, false, w!("Local\\Multi-Tool-unica-istanza"));
+    let m = CreateMutexW(None, false, ident::ONLY);
     if GetLastError() == ERROR_ALREADY_EXISTS { return false; }
     if let Ok(m) = m { ONLY.with(|o| o.set(m)); }
     true
@@ -238,7 +242,7 @@ fn out_now() -> bool {
     let Some(v) = with(|a| a.news.lock().unwrap().next.as_ref().map(|r| r.version.clone()).unwrap_or_default()) else { return false };
     OUT.with(|o| o.replace(v.clone())) != v
 }
-fn ask_news() { if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
+fn ask_news() { if ident::BETA { return; } if let Some(n) = with(|a| a.news.clone()) { update::ask(&n, |_| job::wake(false, UPDATE)); } }
 
 /// Se il controllo ha risposto, si segna quando e cosa.
 fn news_came(h: HWND) {
@@ -437,7 +441,7 @@ fn tray(h: HWND, action: NOTIFY_ICON_MESSAGE) {
         let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
         let (z, c, out) = (GetSystemMetrics(SM_CXSMICON), DRESS.with(|d| d.get().0), OUT.with(|o| o.borrow().clone()));
         d.hIcon = if out.is_empty() { win::logo(z, c) } else { win::logo_dot(z, c) };
-        let tip = if out.is_empty() { "Multi-Tool".to_string() } else { format!("Multi-Tool: è uscita la {out}") };
+        let tip = if out.is_empty() { ident::NAME.to_string() } else { format!("Multi-Tool: è uscita la {out}") };
         for (a, b) in d.szTip.iter_mut().zip(win::wide(&tip)) { *a = b; }
         let _ = Shell_NotifyIconW(action, &d);
         // Windows se ne fa una copia
@@ -550,6 +554,7 @@ fn forget(h: HWND) {
             let mut texts = |v: &[(&str, usize)]| edits.extend(v.iter().map(|(n, k)| ui::id(n, *k)));
             match n {
                 YOUTUBE => {
+                    a.yt = None;
                     a.yt_cut = false;
                     a.typed.0.clear();
                     *a.peek.lock().unwrap() = Default::default();
@@ -568,7 +573,7 @@ fn forget(h: HWND) {
                 QR => { a.qr_read = None; texts(&[("qr-text", 0), ("qr-ssid", 0), ("qr-pass", 0)]); }
                 LOCK => { a.lock_target = None; *a.holders.lock().unwrap() = None; }
                 DISK => { *a.scan.lock().unwrap() = None; a.kids = None; a.picked.clear(); a.disk_sub = 0; }
-                CUT => { *a.cut.lock().unwrap() = Default::default(); texts(&[("cut-a", 0), ("cut-b", 0)]); }
+                CUT => { *a.cut.lock().unwrap() = Default::default(); cut::drop_fetched(); texts(&[("cut-a", 0), ("cut-b", 0)]); }
                 PHONE => { a.outbox.clear(); a.arrived.clear(); texts(&[("ph-text", 0)]); }
                 _ => {}
             }
@@ -580,9 +585,27 @@ fn forget(h: HWND) {
     if stale[PHONE] { job::wake(false, UPDATE); }
 }
 
+/// Chiude il video di YouTube e il suo lettore.
+fn close_video() {
+    play::close();
+    with(|a| if a.yt.take().is_some() { if a.jobs[YOUTUBE].running() { a.jobs[YOUTUBE].cancel(); } else { a.jobs[YOUTUBE].clear(); } });
+}
+
+/// Il lettore non ha aperto il video di YouTube: di solito l'indirizzo è scaduto, quindi se ne chiede uno nuovo, una volta.
+fn video_failed() {
+    let Some(Some((url, out, again))) = with(|a| a.yt.as_mut().map(|v| {
+        v.lost();
+        v.found.lock().unwrap().take();
+        let again = !std::mem::replace(&mut v.retried, true);
+        (v.url.clone(), v.found.clone(), again)
+    })) else { return };
+    if again { return start(YOUTUBE, move |j| ytview::fetch(j, url, out)); }
+    with(|a| a.jobs[YOUTUBE].fail("Windows non riesce ad aprire questo video. Scrivi i tempi a mano: il download funziona lo stesso."));
+}
+
 fn go(h: HWND, page: usize) {
     if with(|a| a.recording.is_some()) == Some(true) { stop_recording(h, String::new()); }
-    if page != CUT { play::close(); }
+    if with(|a| a.page) != Some(page) { close_video(); play::close(); }
     end_rename(true);
     media::forget_sizes();
     with(|a| {
@@ -657,6 +680,12 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
         VK_ESCAPE => { if with(|a| a.put_back() || a.simba.take().is_some() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
         // Tasto tenuto premuto: vale una volta sola
         VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
+        // In Taglia lo spazio fa partire e ferma, se non è su un altro pulsante
+        VK_SPACE if !in_edit && with(|a| a.page == CUT && a.ask.is_none() && a.ui.spare_focus()) == Some(true) => {
+            if play::on() { exec(h, Cmd::StopPlay); } else { exec(h, Cmd::PlayCut); }
+            refresh(h);
+            return true;
+        }
         VK_SPACE | VK_RETURN if !in_edit => i.key = Key::Activate,
         // Invio scarica; Maiusc+Invio va a capo per un altro link
         VK_RETURN if !shift && with(|a| a.page == YOUTUBE && a.ui.edit_handle(url_edit()) == Some(m.hwnd)) == Some(true) => {
@@ -671,6 +700,18 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
             return true;
         }
         VK_A if ctrl && in_edit => { SendMessageW(m.hwnd, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); return true; }
+        // Guardando il video: un secondo avanti e indietro, con Maiusc un decimo
+        VK_LEFT | VK_RIGHT if !in_edit && with(|a| a.page == YOUTUBE && a.yt.is_some()) == Some(true) => {
+            let by = if shift { 0.1 } else { 1.0 } * if k == VK_LEFT { -1.0 } else { 1.0 };
+            with(|a| if let Some(v) = &mut a.yt {
+                let secs = v.found.lock().unwrap().as_ref().map_or(0.0, |s| s.secs);
+                v.pos = (v.pos + by).clamp(0.0, secs);
+                play::stop();
+                v.lost();
+            });
+            refresh(h);
+            return true;
+        }
         VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT if !in_edit => i.key_scroll = match k { VK_UP => -1.0, VK_DOWN => 1.0, VK_PRIOR => -6.0, _ => 6.0 },
         _ => return false,
     }
@@ -853,6 +894,40 @@ fn exec(h: HWND, c: Cmd) {
             let Some(v) = with(|a| job::Video { audio: a.cfg.yt_audio == 1, height: [0, 1080, 720, 480][a.cfg.yt_quality], folder: a.cfg.folder(), from, to }) else { return };
             start(YOUTUBE, move |j| job::youtube(j, urls, v));
         }
+        Cmd::YtWave(url) => {
+            let Some((d, folder, false)) = with(|a| (a.cut.clone(), a.cfg.folder(), a.jobs[CUT].running())) else { return };
+            go(h, CUT);
+            cut::drop_fetched();
+            *d.lock().unwrap() = Default::default();
+            start(CUT, move |j| {
+                let dir = cut::fetched_dir();
+                std::fs::create_dir_all(&dir).map_err(|e| format!("Non riesco a scrivere sul disco: {e}"))?;
+                let (_, files) = job::youtube(j, vec![url], job::Video { audio: true, height: 0, folder: dir, from: None, to: None })?;
+                let file = files.into_iter().next().ok_or("Il video non si è scaricato.")?;
+                d.lock().unwrap().keep_in = Some(folder);
+                let r = cut::open(j, file, d.clone());
+                if r.is_err() { *d.lock().unwrap() = Default::default(); }
+                r
+            });
+        }
+        Cmd::YtWatch(url) => {
+            if with(|a| a.jobs[YOUTUBE].running()) == Some(true) { return; }
+            let v = ytview::View::new(url.clone());
+            let out = v.found.clone();
+            with(|a| { a.jobs[YOUTUBE].clear(); a.yt = Some(Box::new(v)); });
+            start(YOUTUBE, move |j| ytview::fetch(j, url, out));
+        }
+        Cmd::YtClose => close_video(),
+        Cmd::YtPiece(from, to) => {
+            for (n, t) in [("yt-from", from), ("yt-to", to)] { set_text(ui::id(n, 0), &cut::time(t)); }
+            close_video();
+            with(|a| a.yt_cut = true);
+            draw(h, Input::default());
+            if with(|a| a.cfg.yt_audio) != Some(TEXT) {
+                let url = with(|a| a.ui.edit_handle(url_edit())).flatten().map(text_of).unwrap_or_default();
+                exec(h, Cmd::Youtube(url));
+            }
+        }
         Cmd::Minutes => { with(|a| a.cfg.save()); show_script(h); }
         Cmd::Langs(a) => lang_menu(h, a),
         Cmd::ClearYt => { with(|a| a.jobs[YOUTUBE].clear()); }
@@ -954,17 +1029,21 @@ fn exec(h: HWND, c: Cmd) {
         // Lo toglie solo dalla schermata: il file resta dov'è
         Cmd::DropCut => {
             play::close();
-            with(|a| if !a.jobs[CUT].running() { *a.cut.lock().unwrap() = Default::default(); a.jobs[CUT].clear(); });
+            with(|a| if !a.jobs[CUT].running() { *a.cut.lock().unwrap() = Default::default(); a.jobs[CUT].clear(); cut::drop_fetched(); });
         }
         Cmd::Cut => {
-            let Some(Some((f, from, to, v, exact))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.cfg.fast_cut == 0)) }) else { return };
-            start(CUT, move |j| cut::cut(j, f, from, to, v, exact));
+            let Some(Some((f, from, to, v, exact, keep))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.cfg.fast_cut == 0, d.keep_in.clone())) }) else { return };
+            start(CUT, move |j| match keep { Some(to_dir) => cut::keep_piece(j, f, from, to, to_dir), None => cut::cut(j, f, from, to, v, exact) });
         }
         Cmd::PlayCut => {
-            let Some(Some((f, from, to, video, v, s))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| (f, d.from, d.to, d.video, a.view, a.ui.s)) }) else { return };
+            let Some(Some((f, from, to, video, v, s))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| {
+                // Dal punto cliccato, se ce n'è uno: fino alla fine del pezzo, o del file se è più in là
+                let (from, to) = match d.cursor { Some(c) if c < d.secs - 0.1 => (c, if c < d.to - 0.05 { d.to } else { d.secs }), _ => (d.from, d.to) };
+                (f, from, to, d.video, a.view, a.ui.s)
+            }) }) else { return };
             let px = |v: f32| (v * s).round() as i32;
             let at = video.then(|| RECT { left: px(v.x), top: px(v.y), right: px(v.x + v.w), bottom: px(v.y + v.h) });
-            if !play::start(&f, from, to, at) { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); }
+            if !play::start(&f, from, to, at, false) { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); }
         }
         Cmd::StopPlay => play::stop(),
         Cmd::OpenFile(p) => win::open_file(&p),
@@ -1135,6 +1214,7 @@ fn open_cut(p: PathBuf) {
     let Some((d, false)) = with(|a| (a.cut.clone(), a.jobs[CUT].running())) else { return };
     play::close();
     *d.lock().unwrap() = Default::default();
+    if !p.starts_with(cut::fetched_dir()) { cut::drop_fetched(); }
     start(CUT, move |j| { let r = cut::open(j, p, d.clone()); if r.is_err() { *d.lock().unwrap() = Default::default(); } r });
 }
 
@@ -1454,7 +1534,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             i.ptMinTrackSize = POINT { x: (900.0 * s) as i32, y: (640.0 * s) as i32 };
         }
         // Il video in riproduzione ha un posto fisso: se la finestra cambia si ferma
-        WM_SIZE => { if play::on() { play::stop(); } refresh(h); }
+        WM_SIZE => { if play::on() { play::stop(); } with(|a| if let Some(v) = &mut a.yt { play::close(); v.lost(); }); refresh(h); }
         WM_DPICHANGED => {
             with(|a| a.dpi = (wp.0 & 0xFFFF) as f32 / 96.0);
             let r = &*(lp.0 as *const RECT);
@@ -1468,7 +1548,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
         play::WM_PLAY_AT => play::moved(wp.0, lp.0),
         play::WM_PLAY_END => {
-            if lp.0 == 1 { if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { play::stop(); }
+            if lp.0 == 1 { if with(|a| a.yt.is_some()) == Some(true) { play::failed(); video_failed(); } else if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { play::stop(); }
             refresh(h);
         }
         WM_ACTIVATE => {

@@ -31,11 +31,16 @@ struct Run { child: Child, file: PathBuf, /** Sta riproducendo: prima è solo pr
 thread_local! {
     static NOW: RefCell<Option<Run>> = const { RefCell::new(None) };
     static AT: Cell<Option<f64>> = const { Cell::new(None) };
+    static END: Cell<f64> = const { Cell::new(0.0) };
     /// File che non si è lasciato aprire: non ci si riprova finché non si preme il pulsante
     static BAD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
+/// Il lettore è aperto
+pub fn loaded() -> bool { NOW.with(|n| n.borrow().is_some()) }
 pub fn on() -> bool { NOW.with(|n| n.borrow().as_ref().is_some_and(|r| r.going)) }
+/// Dove si ferma quello che sta andando
+pub fn end() -> f64 { END.with(|e| e.get()) }
 /// A che punto del file siamo, in secondi. Vuoto finché il video non si muove.
 pub fn at() -> Option<f64> { AT.with(|a| a.get()) }
 /// Un avviso rimasto in coda da una riproduzione già fermata non conta
@@ -86,13 +91,14 @@ fn wanted(file: &Path) -> bool { NOW.with(|n| n.borrow().as_ref().is_none_or(|r|
 pub fn prepare(file: &Path) { if wanted(file) { open_for(file); if NOW.with(|n| n.borrow().is_none()) { BAD.with(|b| *b.borrow_mut() = Some(file.into())); } } }
 
 /// `at`: dove far vedere il video, in pixel della finestra. Vuoto per i soli audio.
-pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>) -> bool {
+pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>, still: bool) -> bool {
     stop();
+    END.with(|e| e.set(to));
     open_for(file);
     let turn = NOW.with(|n| n.borrow_mut().as_mut().map_or(0, |r| { r.turn += 1; r.going = true; r.turn }));
     let r = at.unwrap_or_default();
     // L'ordine resta in coda anche se il lettore sta ancora aprendo il file
-    let ok = say(&format!("{turn} {from} {to} {} {} {} {}\n", r.left, r.top, r.right - r.left, r.bottom - r.top));
+    let ok = say(&format!("{turn} {from} {to} {} {} {} {} {}\n", r.left, r.top, r.right - r.left, r.bottom - r.top, still as u8));
     if !ok { close(); }
     ok
 }
@@ -101,8 +107,10 @@ pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>) -> bool {
 
 /// Messaggio a noi stessi: un ordine dal programma, None per fermarsi
 const ORDER: u32 = WM_APP + 1;
+/// Messaggio a noi stessi: il fotogramma fermo c'è, si può mostrare
+const SHOW_STILL: u32 = WM_APP + 2;
 #[derive(Clone, Copy)]
-struct Order { turn: usize, from: f64, to: f64, place: [i32; 4] }
+struct Order { turn: usize, from: f64, to: f64, place: [i32; 4], /** Fermo su quel punto: si vede il fotogramma e basta */ still: bool }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Step { Still, Seeking, Playing, Shown }
@@ -148,8 +156,13 @@ impl IMFPMediaPlayerCallback_Impl for Events_Impl {
                 }
             }
             MFP_EVENT_TYPE_POSITION_SET if STEP.with(|s| s.get()) == Step::Seeking => {
-                STEP.with(|s| s.set(Step::Playing));
-                if let Some(p) = player() { unsafe { let _ = p.Play(); } }
+                if TODO.with(|t| t.get()).is_some_and(|o| o.still) {
+                    STEP.with(|s| s.set(Step::Still));
+                    unsafe { let _ = PostThreadMessageW(GetCurrentThreadId(), SHOW_STILL, WPARAM(0), LPARAM(0)); }
+                } else {
+                    STEP.with(|s| s.set(Step::Playing));
+                    if let Some(p) = player() { unsafe { let _ = p.Play(); } }
+                }
             }
             MFP_EVENT_TYPE_PLAYBACK_ENDED => if let Some(o) = TODO.with(|t| t.get()) { tell(WM_PLAY_END, o.turn, 0); },
             _ => {}
@@ -161,7 +174,7 @@ type Create = unsafe extern "system" fn(PCWSTR, windows::core::BOOL, i32, *mut s
 
 fn order(l: &str) -> Option<Order> {
     let v: Vec<f64> = l.split_whitespace().map_while(|x| x.parse().ok()).collect();
-    (v.len() == 7).then(|| Order { turn: v[0] as usize, from: v[1], to: v[2], place: [3, 4, 5, 6].map(|i| v[i] as i32) })
+    (v.len() == 8).then(|| Order { turn: v[0] as usize, from: v[1], to: v[2], place: [3, 4, 5, 6].map(|i| v[i] as i32), still: v[7] > 0.0 })
 }
 
 /// Parte al posto del programma quando il primo argomento è `ARG`.
@@ -197,10 +210,20 @@ pub fn serve() {
                 }
             }
             if m.hwnd.is_invalid() && m.message == WM_TIMER { watch(main, view); }
+            if m.hwnd.is_invalid() && m.message == SHOW_STILL { if let Some(o) = TODO.with(|t| t.get()).filter(|o| o.still) { put(main, view, o.place); } }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
+}
+
+/// Mette il riquadro del video nella finestra del programma, al suo posto.
+unsafe fn put(main: HWND, view: HWND, [x, y, w, h]: [i32; 4]) {
+    if w <= 0 { return; }
+    SetWindowLongPtrW(view, GWL_STYLE, (WS_CHILD | WS_DISABLED).0 as isize);
+    let _ = SetParent(view, Some(main));
+    let _ = SetWindowPos(view, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    if let Some(p) = player() { let _ = p.UpdateVideo(); }
 }
 
 /// Dice al programma a che punto siamo e si ferma alla fine del pezzo.
@@ -214,13 +237,7 @@ unsafe fn watch(main: HWND, view: HWND) {
         if t <= o.from { return; }
         // Compare solo quando il video si muove: fino ad allora si vede il fotogramma fermo del programma.
         // Entra nella sua finestra adesso e non prima, perché aprendo il file l'avrebbe rallentata.
-        let [x, y, w, h] = o.place;
-        if w > 0 {
-            SetWindowLongPtrW(view, GWL_STYLE, (WS_CHILD | WS_DISABLED).0 as isize);
-            let _ = SetParent(view, Some(main));
-            let _ = SetWindowPos(view, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-            let _ = p.UpdateVideo();
-        }
+        put(main, view, o.place);
         STEP.with(|s| s.set(Step::Shown));
     }
     tell(WM_PLAY_AT, o.turn, (t * 1000.0) as isize);
