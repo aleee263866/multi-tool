@@ -47,8 +47,20 @@ pub fn time(t: f64) -> String {
 /// Per leggere e basta: niente centesimi, che ballano e non dicono niente.
 pub fn tenths(t: f64) -> String { time((t * 10.0).round() / 10.0) }
 pub fn whole(t: f64) -> String { time(t.round()) }
-/// Quanto dura: i decimi contano solo nei pezzi corti.
-pub fn long(t: f64) -> String { if t < 10.0 { format!("{} s", format!("{:.1}", t).replace('.', ",")) } else { whole(t) } }
+/// I decimi si leggono e si scelgono solo quando la barra mostra abbastanza poco da distinguerli.
+pub fn fine(shown: f64) -> bool { shown < 240.0 }
+pub fn read(t: f64, fine: bool) -> String { if fine { tenths(t) } else { whole(t) } }
+/// Quanto dura, a parole: "15 min 27 s" non si confonde con un punto del video.
+pub fn lasts(from: f64, to: f64, fine: bool) -> String {
+    // La differenza tra i tempi come si leggono, se no i conti non tornano
+    let k = if fine { 10.0 } else { 1.0 };
+    let t = (to * k).round() / k - (from * k).round() / k;
+    if t < 59.95 { return format!("{} s", format!("{:.1}", t).trim_end_matches(".0").replace('.', ",")); }
+    let t = t.round() as u64;
+    let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
+    let part = |n: u64, u: &str| if n > 0 { format!("{n} {u} ") } else { String::new() };
+    (part(h, "h") + &part(m, "min") + &part(s, "s")).trim_end().to_string()
+}
 
 /// Fettine al secondo: 200, ma mai più di un milione e mezzo in tutto, così un file di ore non pesa di più.
 pub fn rate_for(secs: f64) -> f64 { (1_440_000.0 / secs.max(1.0)).min(200.0) }
@@ -203,6 +215,14 @@ mod tests {
     #[test]
     fn tempi_fino_ai_centesimi() {
         for (t, s) in [(83.0, "1:23"), (83.4, "1:23,4"), (83.45, "1:23,45"), (83.05, "1:23,05"), (3723.0, "1:02:03")] { assert_eq!(time(t), s); }
+    }
+    #[test]
+    fn durate_a_parole() {
+        assert_eq!(lasts(415.3, 1342.7, false), "15 min 28 s");
+        assert_eq!(lasts(10.0, 18.3, true), "8,3 s");
+        assert_eq!(lasts(0.0, 60.0, true), "1 min");
+        assert_eq!(lasts(0.0, 3725.0, false), "1 h 2 min 5 s");
+        assert_eq!((read(415.3, false), read(83.4, true)), ("6:55".into(), "1:23,4".into()));
     }
     #[test]
     fn picchi_a_pezzi() {

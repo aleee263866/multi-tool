@@ -578,7 +578,7 @@ fn forget(h: HWND) {
                 QR => { a.qr_read = None; texts(&[("qr-text", 0), ("qr-ssid", 0), ("qr-pass", 0)]); }
                 LOCK => { a.lock_target = None; *a.holders.lock().unwrap() = None; }
                 DISK => { *a.scan.lock().unwrap() = None; a.kids = None; a.picked.clear(); a.disk_sub = 0; }
-                CUT => { *a.cut.lock().unwrap() = Default::default(); cut::drop_fetched(); texts(&[("cut-a", 0), ("cut-b", 0)]); }
+                CUT => { *a.cut.lock().unwrap() = Default::default(); cut::drop_fetched(); texts(&[("cut", 10), ("cut", 11)]); }
                 PHONE => { a.outbox.clear(); a.arrived.clear(); texts(&[("ph-text", 0)]); }
                 APPS => *a.upgrades.lock().unwrap() = Default::default(),
                 _ => {}

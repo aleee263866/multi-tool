@@ -1530,8 +1530,7 @@ impl App {
             // Con un video solo il pezzo si può anche scegliere a occhio, o a orecchio
             if links.len() == 1 && peek::is_youtube(links[0]) && !self.jobs[YOUTUBE].running() {
                 let audio = self.cfg.yt_audio == 1;
-                let label = if audio { "Scegli sull'onda" } else { "Scegli guardando" };
-                if self.ui.button(id("cut-look", 0), r(b.x + 404.0, y, 160.0, 36.0), label, None) { self.cmds.push(if audio { Cmd::YtWave(links[0].to_string()) } else { Cmd::YtWatch(links[0].to_string()) }); }
+                if self.ui.button(id("cut-look", 0), r(b.x + 404.0, y, 140.0, 36.0), "Anteprima", Some(ic::PLAY)) { self.cmds.push(if audio { Cmd::YtWave(links[0].to_string()) } else { Cmd::YtWatch(links[0].to_string()) }); }
             } else {
                 self.ui.text(r(b.x + 404.0, y, b.w - 404.0, 36.0), "Vuoto: dall'inizio o fino alla fine", 13.0, 400, th.muted, Align::Left);
             }
@@ -2047,7 +2046,7 @@ impl App {
         let mut y = b.y + 42.0;
         if d.video {
             let w = (b.w - 16.0) / 2.0;
-            let h = (w * 9.0 / 16.0).min(b.h - 400.0).max(110.0);
+            let h = (w * 9.0 / 16.0).min(b.h - 430.0).max(110.0);
             self.view = r(b.x, y, w, h);
             for (n, (f, t)) in [(&d.first, d.from), (&d.last, d.to)].into_iter().enumerate() {
                 let a = r(b.x + n as f32 * (w + 16.0), y, w, h);
@@ -2058,7 +2057,7 @@ impl App {
                     let (iw, ih) = (i.w as f32 * k, i.h as f32 * k);
                     self.ui.image(r(a.x + (a.w - iw) / 2.0, a.y + (a.h - ih) / 2.0, iw, ih), i.w, i.h, &i.px);
                 }
-                let t = format!("{} {}", ["Inizio", "Fine"][n], cut::tenths(t));
+                let t = format!("{} {}", ["Inizio", "Fine"][n], cut::read(t, cut::fine(d.view.1)));
                 let tw = self.ui.width(&t, 13.0, 400) + 16.0;
                 self.ui.fill(r(a.x, a.bottom() - 24.0, tw, 24.0), 0x1C1B1E);
                 self.ui.text(r(a.x + 8.0, a.bottom() - 24.0, tw, 24.0), &t, 13.0, 400, 0xF3F1F4, Align::Left);
@@ -2067,7 +2066,7 @@ impl App {
         }
         // Striscia dei fotogrammi o onda, con il pezzo scelto
         y += 14.0;
-        let a = r(b.x + 22.0, y, b.w - 44.0, if d.video { 48.0 } else { (b.h - 330.0).clamp(80.0, 160.0) });
+        let a = r(b.x + 22.0, y, b.w - 44.0, if d.video { 48.0 } else { (b.h - 356.0).clamp(80.0, 180.0) });
         self.ui.fill(a, th.card);
         if d.video {
             for (k, i) in d.strip.iter().enumerate() {
@@ -2103,20 +2102,15 @@ impl App {
             self.spin = true;
             if play::at().is_some_and(|t| t >= play::end() - 0.01) { d.cursor = Some(play::end()); self.cmds.push(Cmd::StopPlay); }
         }
-        y += a.h + 6.0;
+        y += a.h + 12.0;
         self.ruler(r(a.x, y, a.w, 18.0), view);
         y += if view.1 < secs { 36.0 } else { 28.0 };
-        let tr = self.transport(b, y, playing || d.resume, pos);
-        y += 52.0;
-        // Il pezzo scelto: i tempi si possono anche scrivere
-        self.ui.text(r(b.x, y, 24.0, 36.0), "Da", 14.0, 400, th.muted, Align::Left);
-        let ta = self.ui.edit(id("cut-a", 0), r(b.x + 26.0, y, 88.0, 36.0), "0:00", false);
-        self.ui.text(r(b.x + 114.0, y, 24.0, 36.0), "a", 14.0, 400, th.muted, Align::Center);
-        let tb = self.ui.edit(id("cut-b", 0), r(b.x + 138.0, y, 88.0, 36.0), "1:30", false);
+        let tr = self.transport(b, y, playing || d.resume, from <= 0.0 && to >= secs);
+        y += 50.0;
         // In pausa si resta dove si era
         if tr.play { if playing { d.cursor = play::at().or(d.cursor); } self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
-        if tr.skip != 0.0 {
-            let c = (pos + tr.skip).clamp(0.0, secs);
+        if tr.skip != 0.0 || tr.home {
+            let c = if tr.home { from } else { (pos + tr.skip).clamp(0.0, secs) };
             d.cursor = Some(c);
             play::follow(&mut d.view, c, secs);
             if playing { d.resume = true; play::stop(); }
@@ -2133,34 +2127,20 @@ impl App {
                 if let Some(p) = &d.file { play::start(p, f, t, at, false); }
             }
         }
-        if tr.set_in { set = Some((pos, if d.to <= pos + 0.1 { secs } else { d.to })); }
-        if tr.set_out && pos > 0.1 { set = Some((if d.from >= pos - 0.1 { 0.0 } else { d.from }, pos)); }
+        // Il pezzo scelto: i tempi si possono anche scrivere
+        let mut shown = std::mem::take(&mut d.shown);
+        set = self.trim(b, y, "cut", set.unwrap_or((from, to)), secs, cut::fine(view.1), &mut shown).or(set);
+        d.shown = shown;
         // Cambiando un bordo mentre suona ci si ferma: il cursore resta dove si era
         if playing && set.is_some() { d.cursor = Some(pos); }
         // Se cambia il pezzo, l'esito di prima non vale più
         let before = (d.from, d.to);
         if let Some((f, t)) = set { (d.from, d.to) = (f, t); }
-        else if (ta.as_str(), tb.as_str()) != (d.shown.0.as_str(), d.shown.1.as_str()) && !d.shown.0.is_empty() {
-            // Scritto a mano: vale appena ha senso
-            if let (Ok(f), Ok(t)) = (job::parse_time(&ta), job::parse_time(&tb)) {
-                let (f, t) = (f.unwrap_or(0.0).min(secs), t.unwrap_or(secs).min(secs));
-                if t - f >= 0.1 { (d.from, d.to) = (f, t); }
-            }
-            d.shown = (ta.clone(), tb.clone());
-        }
         if before != (d.from, d.to) {
             // Il cursore si muove solo se il bordo lo raggiunge: non resta fuori dal pezzo
             d.cursor = d.cursor.map(|c| c.clamp(d.from, d.to));
             self.jobs[CUT].clear(); if play::on() { self.cmds.push(Cmd::StopPlay); } }
-        let want = (cut::time(d.from), cut::time(d.to));
-        if set.is_some() || d.shown.0.is_empty() {
-            for (i, t, old) in [("cut-a", &want.0, &ta), ("cut-b", &want.1, &tb)] { if t != old { if let Some(h) = self.ui.edit_handle(id(i, 0)) { set_edit_text(h, t); } } }
-            d.shown = want;
-        }
-        self.ui.text(r(b.x + 240.0, y, b.w - 410.0, 36.0), &format!("dura {}", cut::long(d.to - d.from)), 14.0, 600, th.text, Align::Left);
-        let label = if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" };
-        if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, y, 160.0, 36.0), label, Some(ic::PLAY)) { d.cursor = None; self.cmds.push(Cmd::PlayCut); }
-        y += 2.0;
+        y += 24.0;
         let mut wide = b.w;
         if d.video {
             let f = ["Preciso", "Veloce"];

@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         continue-on-error: true
         env:
-          STOP_ID: LLVM.LLVM
+          STOP_ID: Google.Chrome
           AGGIORNA_ID: GitHub.cli
         run: cargo test --release --locked -- --ignored winget_vero --nocapture
       - name: Pubblica la pre-release

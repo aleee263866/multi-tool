@@ -35,11 +35,13 @@ pub struct View {
     shown: bool,
     /// Quando si è chiesto l'ultimo fotogramma, per non chiederne troppi trascinando
     asked: Option<std::time::Instant>,
+    /// I tempi scritti nelle caselle
+    typed: (String, String),
 }
 
 impl View {
     pub fn new() -> View {
-        View { found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, peek: None, toggle: false, shown: false, asked: None }
+        View { found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, peek: None, toggle: false, shown: false, asked: None, typed: Default::default() }
     }
     /// Avanti o indietro con le frecce: se andava, va avanti da lì.
     pub fn step(&mut self, by: f64) {
@@ -50,6 +52,13 @@ impl View {
     /// Il posto o il punto sono cambiati: si rifà, e se andava riparte.
     pub fn again(&mut self) { self.resume |= self.playing; (self.playing, self.placed) = (false, false); }
     /// Il lettore è stato fermato o chiuso da fuori: la prossima volta si riparte da qui.
+    /// Il pezzo è cambiato: si vede il fotogramma del bordo che si è mosso, e il cursore si sposta solo se il bordo lo raggiunge.
+    fn cut(&mut self, f: f64, t: f64) {
+        self.peek = Some(if f != self.from { f } else { t });
+        (self.from, self.to) = (f, t);
+        self.lost();
+        self.pos = self.pos.clamp(f, t);
+    }
     pub fn lost(&mut self) { self.placed = false; self.playing = false; self.resume = false; }
 }
 
@@ -104,24 +113,73 @@ fn parse(l: &[String]) -> Option<Stream> {
 }
 
 /// Quello che si è premuto sotto la barra.
-pub struct Transport { pub play: bool, pub skip: f64, pub set_in: bool, pub set_out: bool }
+pub struct Transport { pub play: bool, pub skip: f64, pub home: bool }
 
 impl App {
-    /// Sotto la barra, uguale per video e audio: al centro il play e i 5 secondi, ai lati i bordi del pezzo. I pulsanti
-    /// dicono il tempo a cui li si mette, che è quello del cursore.
-    pub(crate) fn transport(&mut self, b: R, y: f32, playing: bool, pos: f64) -> Transport {
+    /// Sotto la barra, uguale per video e audio: un play solo, i 5 secondi e il ritorno all'inizio del pezzo.
+    /// `whole`: non si è ancora scelto niente, e allora si dice come si fa.
+    pub(crate) fn transport(&mut self, b: R, y: f32, playing: bool, whole: bool) -> Transport {
         let cx = b.x + b.w / 2.0;
         let play = self.ui.primary(id("tr-play", 0), r(cx - 32.0, y, 64.0, 40.0), "", None, true);
         let white = self.ui.th.on_acc;
         self.ui.icon(if playing { ic::PAUSE } else { ic::PLAY }, cx - 9.0, y + 11.0, 18.0, white);
+        let home = self.ui.icon_button(id("tr-home", 0), r(cx - 132.0, y, 44.0, 40.0), ic::SKIP_BACK, true);
         let back = self.ui.skip_button(id("tr-back", 0), r(cx - 84.0, y, 44.0, 40.0), ic::ROTATE_CCW, "5");
         let on = self.ui.skip_button(id("tr-on", 0), r(cx + 40.0, y, 44.0, 40.0), ic::ROTATE_CW, "5");
-        // Mentre va i decimi correrebbero e basta
-        let t = if playing { cut::time(pos.floor()) } else { cut::tenths(pos) };
-        let w = ((b.w - 190.0) / 2.0).min(190.0);
-        let set_in = self.ui.button(id("tr-in", 0), r(b.x, y + 2.0, w, 36.0), &format!("Inizia da {t}"), Some(ic::ARROW_LEFT_TO_LINE));
-        let set_out = self.ui.button(id("tr-out", 0), r(b.right() - w, y + 2.0, w, 36.0), &format!("Finisci a {t}"), Some(ic::ARROW_RIGHT_TO_LINE));
-        Transport { play, set_in, set_out, skip: if back { -5.0 } else if on { 5.0 } else { 0.0 } }
+        if whole { let c = self.ui.th.muted; self.ui.para(r(b.x, y + 2.0, b.w / 2.0 - 144.0, 38.0), "Trascina i due bordi per scegliere il pezzo", 13.0, c); }
+        Transport { play, home, skip: if back { -5.0 } else if on { 5.0 } else { 0.0 } }
+    }
+
+    /// Il pezzo scelto, in numeri: l'inizio sotto il bordo sinistro, la fine sotto il destro, in mezzo quanto dura.
+    /// I tempi si scrivono o si ritoccano con - e +. Ritorna quelli nuovi, se sono cambiati.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trim(&mut self, b: R, y: f32, name: &str, (from, to): (f64, f64), secs: f64, fine: bool, shown: &mut (String, String)) -> Option<(f64, f64)> {
+        let th = self.ui.th;
+        let step = if fine { 0.1 } else { 1.0 };
+        let mut out = None;
+        let mut typed = [String::new(), String::new()];
+        let ids = [id(name, 10), id(name, 11)];
+        for n in 0..2 {
+            let x = if n == 0 { b.x } else { b.right() - 164.0 };
+            self.ui.text(r(x, y, 164.0, 18.0), ["Inizio", "Fine"][n], 13.0, 400, th.muted, Align::Center);
+            let less = self.ui.button(id(name, 20 + n), r(x, y + 20.0, 34.0, 36.0), "", None);
+            self.ui.icon(ic::MINUS, x + 9.0, y + 30.0, 16.0, th.text);
+            typed[n] = self.ui.edit(ids[n], r(x + 38.0, y + 20.0, 88.0, 36.0), "0:00", false);
+            let more = self.ui.button(id(name, 30 + n), r(x + 130.0, y + 20.0, 34.0, 36.0), "", None);
+            self.ui.icon(ic::PLUS, x + 139.0, y + 30.0, 16.0, th.text);
+            if less || more {
+                let t = [from, to][n];
+                let t = ((t / step).round() + if more { 1.0 } else { -1.0 }) * step;
+                out = Some(if n == 0 { (t.clamp(0.0, (to - 0.1).max(0.0)), to) } else { (from, t.clamp((from + 0.1).min(secs), secs)) });
+            }
+        }
+        let mid = r(b.x + 172.0, y, b.w - 344.0, 18.0);
+        self.ui.text(mid, "Durata", 13.0, 400, th.muted, Align::Center);
+        self.ui.text(r(mid.x, y + 20.0, mid.w, 36.0), &cut::lasts(from, to, fine), 20.0, 600, th.text, Align::Center);
+        // La durata qui sopra è ancora quella di prima: si ridisegna
+        if out.is_some() { self.spin = true; }
+        let [a, z] = &typed;
+        if out.is_none() && !shown.0.is_empty() && (a, z) != (&shown.0, &shown.1) {
+            // Scritto a mano: vale appena ha senso
+            if let (Ok(f), Ok(t)) = (job::parse_time(a), job::parse_time(z)) {
+                let (f, t) = (f.unwrap_or(0.0).min(secs), t.unwrap_or(secs).min(secs));
+                if t - f >= 0.1 { out = Some((f, t)); self.spin = true; }
+            }
+            *shown = typed.into();
+            return out;
+        }
+        // Spostati in altro modo: le caselle seguono, ma mai mentre ci si scrive
+        let (f, t) = out.unwrap_or((from, to));
+        let read = |t: f64| if !fine && secs - t < 1.0 { cut::whole(t) } else { cut::tenths(t) };
+        let want = (read(f), read(t));
+        if *shown != want && !ids.contains(&self.ui.focus) {
+            if let (Some(p), Some(q)) = (self.ui.edit_handle(ids[0]), self.ui.edit_handle(ids[1])) {
+                set_edit_text(p, &want.0);
+                set_edit_text(q, &want.1);
+                *shown = want;
+            }
+        }
+        out
     }
 
     /// Sotto la barra: i tempi di riferimento.
@@ -130,7 +188,7 @@ impl App {
         for k in 0..5 {
             let t = view.0 + view.1 * k as f64 / 4.0;
             let (x, al) = match k { 0 => (a.x, Align::Left), 4 => (a.right() - 80.0, Align::Right), _ => (a.x + a.w * k as f32 / 4.0 - 40.0, Align::Center) };
-            self.ui.text(r(x, a.y, 80.0, a.h), &if view.1 < 20.0 { cut::tenths(t) } else { cut::time(t.floor()) }, 12.0, 400, c, al);
+            self.ui.text(r(x, a.y, 80.0, a.h), &if view.1 < 20.0 { cut::tenths(t) } else { cut::whole(t) }, 12.0, 400, c, al);
         }
     }
 
@@ -153,7 +211,7 @@ impl App {
         if v.to <= v.from { (v.from, v.to) = (0.0, s.secs); }
         self.ui.path_text(r(b.x, b.y - 4.0, b.w - 130.0, 34.0), &s.title, 14.0, th.text);
         // Il video, in 16:9, quanto ci sta
-        let h = (b.h - 318.0).max(150.0).min(b.w * 9.0 / 16.0);
+        let h = (b.h - 338.0).max(150.0).min(b.w * 9.0 / 16.0);
         let w = (h * 16.0 / 9.0).min(b.w);
         let video = r(b.x + (b.w - w) / 2.0, b.y + 38.0, w, h);
         self.ui.fill(video, 0x000000);
@@ -195,22 +253,14 @@ impl App {
         if !v.shown && v.asked.is_some_and(|t| t.elapsed().as_millis() > 350) { self.ui.progress(r(video.x, video.bottom() + 1.0, video.w, 3.0), -1.0); }
         if !v.shown || !v.placed || v.resume { self.spin = true; }
         let mut y = video.bottom() + 26.0;
-        let bar = r(b.x + 22.0, y, b.w - 44.0, 60.0);
+        let bar = r(b.x + 22.0, y, b.w - 44.0, 56.0);
         self.ui.round(bar, 6.0, Some(th.card), Some((th.line, 1.0)));
         for k in 1..20 { self.ui.fill(r(bar.x + bar.w * k as f32 / 20.0, bar.y + if k % 5 == 0 { 18.0 } else { 24.0 }, 1.0, if k % 5 == 0 { 24.0 } else { 12.0 }), th.line); }
         let mut view = v.view;
         if v.playing && !self.ui.dragging() { play::follow(&mut view, v.pos, s.secs); }
         match self.ui.wave("yv", bar, s.secs, &mut view, v.from, v.to, true, v.pos) {
             // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
-            Waved::Range(f, t) => if (f, t) != (v.from, v.to) {
-                // Si vede il fotogramma del bordo che si sta muovendo
-                let edge = if f != v.from { f } else { t };
-                (v.from, v.to) = (f, t);
-                v.lost();
-                v.peek = Some(edge);
-                // Il cursore si muove solo se il bordo lo raggiunge
-                v.pos = v.pos.clamp(f, t);
-            },
+            Waved::Range(f, t) => if (f, t) != (v.from, v.to) { v.cut(f, t) },
             Waved::Cursor(t) => if t != v.pos {
                 v.pos = t;
                 v.again();
@@ -218,10 +268,11 @@ impl App {
             Waved::None => {}
         }
         v.view = view;
-        y += bar.h + 8.0;
+        y += bar.h + 12.0;
         self.ruler(r(bar.x, y, bar.w, 18.0), view);
         y += if view.1 < s.secs { 36.0 } else { 28.0 };
-        let t = self.transport(b, y, v.playing || v.resume, v.pos);
+        let whole = v.from <= 0.0 && v.to >= s.secs;
+        let t = self.transport(b, y, v.playing || v.resume, whole);
         if t.play || std::mem::take(&mut v.toggle) {
             if v.playing {
                 // Fermi dove si è, senza ricaricare niente
@@ -232,28 +283,17 @@ impl App {
                 go(&mut v, from, to);
             }
         }
-        if t.skip != 0.0 {
-            v.pos = (v.pos + t.skip).clamp(0.0, s.secs);
+        if t.skip != 0.0 || t.home {
+            v.pos = if t.home { v.from } else { (v.pos + t.skip).clamp(0.0, s.secs) };
             v.again();
             play::follow(&mut v.view, v.pos, s.secs);
             self.spin = true;
         }
-        if t.set_in { v.from = v.pos; if v.to <= v.from + 0.1 { v.to = s.secs; } }
-        if t.set_out {
-            v.to = v.pos;
-            if v.from >= v.to - 0.1 { v.from = 0.0; }
-            // La fine è qui: non si va oltre
-            if v.playing { play::hold(); (v.playing, v.placed) = (false, true); }
-        }
-        y += 52.0;
-        let whole = v.from <= 0.0 && v.to >= s.secs;
-        let what = if whole { format!("Tutto il video, dura {}", cut::long(s.secs)) } else { format!("Da {} a {}, dura {}", cut::tenths(v.from), cut::tenths(v.to), cut::long(v.to - v.from)) };
-        self.ui.text(r(b.x, y, b.w - 170.0, 36.0), &what, 14.0, 600, th.text, Align::Left);
-        if !whole && self.ui.button(id("yv-again", 0), r(b.right() - 160.0, y, 160.0, 36.0), "Guarda il pezzo", Some(ic::PLAY)) {
-            let (from, to) = (v.from, v.to);
-            go(&mut v, from, to);
-        }
-        y += 48.0;
+        y += 50.0;
+        let mut typed = std::mem::take(&mut v.typed);
+        if let Some((f, t)) = self.trim(b, y, "yv", (v.from, v.to), s.secs, cut::fine(view.1), &mut typed) { v.cut(f, t); }
+        v.typed = typed;
+        y += 70.0;
         let label = match (self.cfg.yt_audio, whole) { (1, true) => "Scarica tutto l'audio", (1, false) => "Scarica l'audio di questo pezzo", (TEXT, _) => "Usa questi tempi", (_, true) => "Scarica tutto il video", _ => "Scarica questo pezzo" };
         if self.ui.primary(id("yv-get", 0), r(b.x, y, b.w, 42.0), label, Some(ic::DOWNLOAD), true) { self.cmds.push(Cmd::YtPiece(v.from, v.to)); }
         self.yt = Some(v);

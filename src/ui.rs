@@ -185,6 +185,8 @@ pub struct Ui {
     active: u32,
     /// Dove è cominciato un trascinamento sull'onda: x, inizio e fine di allora, se si è già mosso
     grab: (f32, f64, f64, bool),
+    /// Prendendo un bordo, dov'era il cursore: passandoci vicino ci si aggancia
+    magnet: Option<f64>,
     pub focus: u32,
     pub show_focus: bool,
     order: Vec<u32>,
@@ -289,7 +291,7 @@ impl Ui {
     /// Senza caselle di testo: per i riquadri che si aprono e si chiudono in fretta.
     pub fn bare(hwnd: HWND, s: f32, th: Theme) -> Ui {
         Ui {
-            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), watched: vec![], drawn_at: (-1.0, -1.0), active: 0, grab: (0.0, 0.0, 0.0, false), focus: 0, show_focus: false, order: vec![], hand: false,
+            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), watched: vec![], drawn_at: (-1.0, -1.0), active: 0, grab: (0.0, 0.0, 0.0, false), magnet: None, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
             anims: HashMap::new(), glides: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, dx: 0.0, old: vec![], melting: None, live: vec![], was_live: vec![], rows: HashMap::new(), hold: Hold::No, follow: false, chase: None,
@@ -1150,7 +1152,8 @@ impl Ui {
         let th = self.th;
         let mut out = Waved::None;
         if view.1 <= 0.0 || view.1 > secs { *view = (0.0, secs); }
-        let step = if view.1 < 30.0 { 0.01 } else { 0.1 };
+        let fine = crate::cut::fine(view.1);
+        let step = if view.1 < 30.0 { 0.01 } else if fine { 0.1 } else { 1.0 };
         let min = 0.1f64.min(secs);
         if zoom && a.has(self.mouse) && self.input.wheel != 0.0 {
             let k = ((self.mouse.0 - a.x) / a.w).clamp(0.0, 1.0) as f64;
@@ -1173,14 +1176,6 @@ impl Ui {
             self.shade(r(l, a.y, rr - l, a.h), th.acc, 55);
             self.fill(r(l, a.y, rr - l, 3.0), th.acc); self.fill(r(l, a.bottom() - 3.0, rr - l, 3.0), th.acc);
         }
-        if rr - l > 190.0 {
-            for (at, t, time) in [(l, "Inizio", from), (rr - 46.0, "Fine", to)] {
-                // Ingrandendo, un bordo può restare fuori: lì non c'è niente da indicare
-                if time < v.0 - 0.001 || time > v.0 + v.1 + 0.001 { continue; }
-                self.fill(r(at, a.bottom() - 18.0, 46.0, 18.0), th.acc);
-                self.text(r(at, a.bottom() - 18.0, 46.0, 18.0), t, 12.0, 600, th.on_acc, Align::Center);
-            }
-        }
         let (body, grip, ids) = (id(name, 2), id(name, 4), [id(name, 0), id(name, 1)]);
         for (n, (i, t)) in ids.into_iter().zip([from, to]).enumerate() {
             let hx = if n == 0 { x(t) - 20.0 } else { x(t) };
@@ -1189,7 +1184,7 @@ impl Ui {
             self.order.push(i);
             let over = shown && self.under(h.inset(-6.0, -4.0));
             if over || self.active == i { self.hand = true; }
-            if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); self.grab = (self.mouse.0, from, to, false); }
+            if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); self.grab = (self.mouse.0, from, to, false); self.magnet = Some(pos).filter(|p| x(*p) - x(t) > 8.0 || x(t) - x(*p) > 8.0); }
             if shown {
                 let lit = self.hover(i, over || self.active == i);
                 self.round(h.inset(-lit, -lit), 5.0, Some(mix(th.acc, th.acc_hover, lit)), None);
@@ -1199,10 +1194,16 @@ impl Ui {
             // Da tastiera: frecce su e giù
             let keys = if self.focus == i { self.input.key_scroll as f64 * step } else { 0.0 };
             let drag = self.active == i && self.input.mouse.is_some() && (self.mouse.0 - self.grab.0).abs() > 0.5;
+            if drag { self.grab.3 = true; }
+            // Un clic sul bordo, senza spostarlo, porta lì il cursore
+            if self.active == i && self.input.release && !self.grab.3 { out = Waved::Cursor(t); }
             if drag || keys != 0.0 {
                 // Il bordo segue la mano da dove l'ha preso, senza saltare
                 let (at, f0, t0, _) = self.grab;
-                let t = if drag { snap(if n == 0 { f0 } else { t0 } + ((self.mouse.0 - at) / a.w) as f64 * v.1) } else { snap(t + keys) };
+                let t = if drag {
+                    let t = if n == 0 { f0 } else { t0 } + ((self.mouse.0 - at) / a.w) as f64 * v.1;
+                    self.magnet.filter(|p| (x(*p) - x(t)).abs() < 7.0).unwrap_or_else(|| snap(t))
+                } else { snap(t + keys) };
                 out = if n == 0 { Waved::Range(t.clamp(0.0, (to - min).max(0.0)), to) } else { Waved::Range(from, t.clamp((from + min).min(secs), secs)) };
             }
         }
@@ -1211,7 +1212,7 @@ impl Ui {
             let tab = r((l + rr) / 2.0 - 34.0, a.bottom() - 9.0, 68.0, 20.0);
             let over = self.under(tab.inset(-4.0, -4.0));
             if over || self.active == grip { self.hand = true; }
-            if over && self.input.press && self.active == 0 { self.active = grip; self.grab = (self.mouse.0, from, to, false); }
+            if over && self.input.press && self.active == 0 { self.active = grip; self.set_focus(0); self.grab = (self.mouse.0, from, to, false); }
             let lit = self.hover(grip, over || self.active == grip);
             self.round(tab.inset(-lit, -lit), 10.0, Some(mix(th.acc, th.acc_hover, lit)), None);
             for d in [-6.0, 0.0, 6.0] { self.fill(r(tab.x + tab.w / 2.0 + d - 1.0, tab.y + 7.0, 3.0, 6.0), th.on_acc); }
@@ -1222,10 +1223,16 @@ impl Ui {
             out = Waved::Range(f, f + (t0 - f0));
         }
         // Ovunque altro: si va lì, e tenendo premuto si scorre
-        let touch = r(a.x, a.y - 18.0, a.w, a.h + 18.0);
-        if self.under(touch) && self.input.press && self.active == 0 { self.active = body; }
+        let touch = r(a.x - 20.0, a.y - 18.0, a.w + 40.0, a.h + 18.0);
+        if self.under(touch) && self.input.press && self.active == 0 { self.active = body; self.set_focus(0); }
         if self.under(touch) || self.active == body { self.hand = true; }
-        if self.active == body { out = Waved::Cursor(snap(time(self.mouse.0)).clamp(0.0, secs)); }
+        if self.active == body {
+            // Vicino a un bordo ci si aggancia, da fuori per tutta la maniglia: a mano il punto esatto non si prende
+            let m = self.mouse.0;
+            let near = |t: f64, out: f32, inn: f32| { let d = m - x(t); (d >= -out && d <= inn).then_some((d.abs(), t)) };
+            let edge = [near(from, 22.0, 10.0), near(to, 10.0, 22.0)].into_iter().flatten().min_by(|p, q| p.0.total_cmp(&q.0));
+            out = Waved::Cursor(edge.map_or_else(|| snap(time(m)).clamp(0.0, secs), |e| e.1));
+        }
         // Il punto in cui si è: una riga con un pomello sopra, da prendere
         let pos = match out { Waved::Cursor(t) => t, _ => pos };
         if pos >= v.0 && pos <= v.0 + v.1 {
@@ -1235,7 +1242,7 @@ impl Ui {
             self.round(r(px - 9.0 - big, a.y - 19.0 - big, 18.0 + big * 2.0, 18.0 + big * 2.0), 9.0 + big, Some(th.text), None);
             // Il tempo accanto al pomello; vicino al bordo destro passa dall'altra parte
             let (tx, al) = if px > a.right() - 80.0 { (px - 84.0, Align::Right) } else { (px + 12.0, Align::Left) };
-            self.text(r(tx, a.y - 18.0, 72.0, 16.0), &crate::cut::tenths(pos), 12.5, 600, th.text, al);
+            self.text(r(tx, a.y - 18.0, 72.0, 16.0), &crate::cut::read(pos, fine), 12.5, 600, th.text, al);
         }
         // Trascinando fino al limite della vista, l'onda scorre da sola
         if v.1 < secs && (self.active == body || self.active == grip || ids.contains(&self.active)) {

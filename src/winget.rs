@@ -107,6 +107,7 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
         return Ok((String::new(), vec![]));
     };
     PAUSE.store(false, Relaxed);
+    if let Some((file, spare)) = Direct::files() { restore(&file, &spare); }
     job.set(-1.0, "Cerco gli aggiornamenti...");
     let mut c = Command::new(winget);
     c.args(["upgrade", "--source", "winget", "--accept-source-agreements", "--disable-interactivity"]);
@@ -151,18 +152,23 @@ fn picture(installed: &[(String, PathBuf)], name: &str) -> Option<PathBuf> {
     installed.iter().find(|i| match cut { Some(c) => i.0.starts_with(c), None => i.0 == name }).map(|i| i.1.clone())
 }
 
-/// "12.0 MB / 45.0 MB" dentro una riga di winget: il testo e a che punto è.
+/// "12.0 MB / 45.0 MB" dentro una riga di winget, o solo "12.0 MB" quando il sito non dice quanto pesa tutto: il testo
+/// e a che punto è, negativo se non si sa.
 fn downloaded(line: &str) -> Option<(String, f32)> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let slash = words.iter().position(|w| *w == "/")?;
-    if slash < 2 || words.len() < slash + 3 { return None; }
+    let words: Vec<&str> = line.split_whitespace().filter(|w| !w.chars().all(|c| ('\u{2580}'..='\u{259F}').contains(&c))).collect();
     let amount = |n: &str, unit: &str| -> Option<f64> {
         let k = match unit { "B" => 1.0, "KB" => 1e3, "MB" => 1e6, "GB" => 1e9, _ => return None };
         n.replace(',', ".").parse::<f64>().ok().map(|v| v * k)
     };
-    let (got, all) = (amount(words[slash - 2], words[slash - 1])?, amount(words[slash + 1], words[slash + 2])?);
-    let text = format!("{} {} di {} {}", words[slash - 2].replace('.', ","), words[slash - 1], words[slash + 1].replace('.', ","), words[slash + 2]);
-    Some((text, if all > 0.0 { (got / all).clamp(0.0, 1.0) as f32 } else { -1.0 }))
+    let say = |n: &str, unit: &str| format!("{} {unit}", n.replace('.', ","));
+    match words[..] {
+        [a, au, "/", b, bu] => {
+            let (got, all) = (amount(a, au)?, amount(b, bu)?);
+            Some((format!("{} di {}", say(a, au), say(b, bu)), if all > 0.0 { (got / all).clamp(0.0, 1.0) as f32 } else { -1.0 }))
+        }
+        [a, au] => amount(a, au).map(|_| (say(a, au), -1.0)),
+        _ => None,
+    }
 }
 
 /// winget ha già lanciato l'installatore: da lì in poi interromperlo può lasciare il programma a metà.
@@ -180,6 +186,50 @@ fn installing(pid: u32) -> bool {
         let _ = CloseHandle(snap);
         found
     }
+}
+
+/// Di suo winget scarica con un servizio di Windows (Delivery Optimization) che con certi siti, come quello di Chrome,
+/// sta fermo un minuto prima di arrendersi, e intanto non dice i MB. Finché si aggiorna gli si chiede il modo semplice,
+/// con l'impostazione che ha apposta; poi il suo file torna com'era, anche se nel frattempo ci si è chiusi male.
+struct Direct { file: PathBuf, spare: PathBuf, ours: String }
+impl Direct {
+    fn new() -> Option<Direct> { let (file, spare) = Direct::files()?; Direct::on(file, spare) }
+    /// Il file di winget e la nostra copia di com'era.
+    fn files() -> Option<(PathBuf, PathBuf)> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState");
+        dir.is_dir().then(|| (dir.join("settings.json"), win::local_data().join("winget-prima.txt")))
+    }
+    fn on(file: PathBuf, spare: PathBuf) -> Option<Direct> {
+        // Rimasto da una volta finita male
+        restore(&file, &spare);
+        let old = match std::fs::read_to_string(&file) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(_) => return None };
+        let ours = direct(&old)?;
+        // Prima la copia: senza, il file non si tocca
+        std::fs::write(&spare, format!("{old}{SPLIT}{ours}")).ok()?;
+        let d = Direct { file, spare, ours };
+        std::fs::write(&d.file, &d.ours).ok()?;
+        Some(d)
+    }
+}
+impl Drop for Direct { fn drop(&mut self) { restore(&self.file, &self.spare); } }
+
+const SPLIT: &str = "\n=== com'è adesso ===\n";
+/// Rimette il file di winget com'era, se nessuno l'ha cambiato intanto.
+fn restore(file: &std::path::Path, spare: &std::path::Path) {
+    let Ok(t) = std::fs::read_to_string(spare) else { return };
+    let Some((old, ours)) = t.split_once(SPLIT) else { let _ = std::fs::remove_file(spare); return };
+    let same = std::fs::read_to_string(file).is_ok_and(|now| now == ours);
+    let ok = !same || if old.is_empty() { std::fs::remove_file(file).is_ok() } else { std::fs::write(file, old).is_ok() };
+    if ok { let _ = std::fs::remove_file(spare); }
+}
+/// Le impostazioni con in più il modo semplice. None se ne parlano già: ha scelto la persona.
+fn direct(old: &str) -> Option<String> {
+    const ADD: &str = r#""network": { "downloader": "wininet" }"#;
+    if old.trim().is_empty() { return Some(format!("{{ {ADD} }}\n")); }
+    let at = old.find('{')?;
+    let clean = old[..at].trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').is_empty();
+    if !clean || old.contains("\"network\"") { return None; }
+    Some(format!("{}{{ {ADD},{}", &old[..at], &old[at + 1..]))
 }
 
 /// Un programma alla volta. L'installatore resta libero di riaprire il programma: non si chiude insieme a noi.
@@ -206,21 +256,25 @@ fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32, bool)) ->
         });
     }
     let mut last = String::new();
+    // Quanto pesa quello che ha scaricato: resta scritto anche mentre installa
+    let mut size = String::new();
+    let install = |size: &str| if size.is_empty() { "Installo...".to_string() } else { format!("Installo... ({size})") };
     let (mut fetched, mut locked) = (false, false);
     loop {
         let line = rx.recv_timeout(std::time::Duration::from_millis(120));
         if !locked && installing(child.id()) {
             locked = true;
-            at("Installo...".into(), -1.0, true);
+            at(install(&size), -1.0, true);
         }
         match line {
             Ok(t) => if let Some((text, k)) = downloaded(&t) {
                 fetched = true;
+                size = text.rsplit(" di ").next().unwrap_or_default().to_string();
                 // Arrivato in fondo: parte l'installazione
                 locked |= k >= 0.999;
                 at(format!("Scarico {text}"), k, locked);
             } else if t.chars().filter(|c| c.is_alphabetic()).count() > 6 {
-                if fetched { locked = true; at("Installo...".into(), -1.0, true); }
+                if fetched { locked = true; at(install(&size), -1.0, true); }
                 last = t;
             },
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -265,6 +319,7 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
     let winget = exe().ok_or("winget non c'è su questo PC.")?;
     STOP.store(false, Relaxed);
     PAUSE.store(false, Relaxed);
+    let _direct = Direct::new();
     let set = |id: &str, s: Status| if let Some(r) = st.lock().unwrap().list.iter_mut().flatten().find(|r| r.app.id == id) { r.status = s; };
     let (mut done, mut failed, mut gone, mut n) = (0, 0, 0, 0);
     loop {
@@ -283,8 +338,10 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
         let step = format!("{n} di {all}: {name}");
         job.set((n - 1) as f32 / all as f32, step.clone());
         match upgrade(&winget, &id, |text, k, locked| {
+            // In basso c'è lo stesso che nella riga, che scorrendo l'elenco può non vedersi
+            let now = format!("{step}. {text}");
             set(&id, Status::Working(text, k, locked));
-            job.set((n as f32 - 1.0 + k.max(0.0)) / all as f32, step.clone());
+            job.set((n as f32 - 1.0 + k.max(0.0)) / all as f32, now);
         }) {
             Ok(()) => { done += 1; set(&id, Status::Done); }
             // In pausa resta in coda; annullato o fermato no
@@ -360,12 +417,18 @@ mod tests {
         };
         // Fermato mentre scarica: smette subito e il programma resta com'era
         let before = version(&big);
+        let settings = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join(r"Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json");
+        let was = std::fs::read_to_string(&settings).ok();
+        println!("impostazioni: {was:?}");
+        let quick = Direct::new().expect("impostazioni di winget");
+        let start = std::time::Instant::now();
         let mut pressed = None;
-        let r = upgrade(&winget, &big, |t, _, locked| {
-            println!("{t} {locked}");
-            if pressed.is_none() && t.starts_with("Scarico") && !locked { STOP.store(true, Relaxed); pressed = Some(std::time::Instant::now()); }
+        let r = upgrade(&winget, &big, |t, k, locked| {
+            println!("{:.1} s: {t} {locked}", start.elapsed().as_secs_f32());
+            if pressed.is_none() && k > 0.02 && !locked { STOP.store(true, Relaxed); pressed = Some(std::time::Instant::now()); }
         });
-        let took = pressed.expect("nessuno scaricamento visto").elapsed();
+        let pressed = pressed.expect("nessuno scaricamento visto");
+        let (took, first) = (pressed.elapsed(), (pressed - start).as_secs_f32());
         println!("fermato in {took:?}: {r:?}");
         assert_eq!(r, Err(job::CANCELLED.to_string()));
         assert!(took.as_secs_f32() < 2.0);
@@ -376,6 +439,38 @@ mod tests {
         let before = version(&small);
         upgrade(&winget, &small, |t, _, locked| println!("{t} {locked}")).unwrap();
         assert_ne!(version(&small), before);
+        // I MB arrivano subito, e le impostazioni tornano com'erano
+        assert!(first < 20.0, "primo MB dopo {first} s");
+        drop(quick);
+        assert_eq!(std::fs::read_to_string(&settings).ok(), was);
+    }
+    #[test]
+    fn le_impostazioni_di_winget_tornano_come_prima() {
+        let dir = std::env::temp_dir().join(format!("mt-winget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, spare) = (dir.join("settings.json"), dir.join("prima.txt"));
+        let read = || std::fs::read_to_string(&file).ok();
+        // Non c'era: poi non c'è più
+        let d = Direct::on(file.clone(), spare.clone()).unwrap();
+        assert!(read().unwrap().contains("wininet"));
+        drop(d);
+        assert!(read().is_none() && !spare.exists());
+        // C'era: torna uguale, anche dopo una chiusura brutta
+        let mine = "{\r\n  // commento\r\n  \"visual\": { \"progressBar\": \"retro\" }\r\n}\r\n";
+        std::fs::write(&file, mine).unwrap();
+        std::mem::forget(Direct::on(file.clone(), spare.clone()).unwrap());
+        assert!(read().unwrap().contains("retro") && read().unwrap().contains("wininet"));
+        restore(&file, &spare);
+        assert_eq!(read().unwrap(), mine);
+        // Cambiato da altri intanto: resta quello
+        let d = Direct::on(file.clone(), spare.clone()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        drop(d);
+        assert_eq!(read().unwrap(), "{}");
+        // Ha già scelto la persona
+        std::fs::write(&file, r#"{ "network": { "downloader": "do" } }"#).unwrap();
+        assert!(Direct::on(file.clone(), spare.clone()).is_none() && !spare.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn errori_in_parole_corte() {
@@ -396,6 +491,7 @@ mod tests {
         let (t, k) = downloaded("  ██████▒▒▒▒  12.0 MB / 48.0 MB").unwrap();
         assert_eq!(t, "12,0 MB di 48,0 MB");
         assert!((k - 0.25).abs() < 0.001);
+        assert_eq!(downloaded("  ▒▒▒▒  3.50 MB"), Some(("3,50 MB".into(), -1.0)));
         assert!(downloaded("Successfully installed").is_none() && downloaded("a / b").is_none());
     }
     #[test]
