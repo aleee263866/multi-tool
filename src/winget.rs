@@ -216,8 +216,28 @@ fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32, bool)) ->
     }
     match child.wait() {
         Ok(s) if s.success() => Ok(()),
-        _ => Err(if last.is_empty() { "Non riuscito".into() } else { last }),
+        s => Err(match s.ok().and_then(|s| s.code()).and_then(|c| why(c as u32)) {
+            Some(t) => t.into(),
+            None if last.is_empty() => "Non riuscito".into(),
+            None => last,
+        }),
     }
+}
+
+/// I codici di winget (doc/windows/package-manager/winget/returnCodes.md) detti corti: le sue frasi non stanno nella riga.
+fn why(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x8A15002B => "winget non può qui: aggiornalo dal programma",
+        0x8A15008E => "Va disinstallato e reinstallato a mano",
+        0x8A150101 | 0x8A150103 | 0x8A150111 => "È aperto: chiudilo e riprova",
+        0x8A150102 => "C'è un'altra installazione: riprova dopo",
+        0x8A150105 => "Disco pieno",
+        0x8A150107 => "Manca la connessione",
+        0x8A150109 => "Riavvia il PC per finire",
+        0x8A15010A => "Riavvia il PC e riprova",
+        0x8A15010C => "Installazione annullata",
+        _ => return None,
+    })
 }
 
 /// La coda sono le righe in attesa: se ne possono aggiungere e togliere mentre va.
@@ -316,6 +336,12 @@ mod tests {
         let before = version(&small);
         upgrade(&winget, &small, |t, _, locked| println!("{t} {locked}")).unwrap();
         assert_ne!(version(&small), before);
+    }
+    #[test]
+    fn errori_in_parole_corte() {
+        // -1978335189, come lo dà il processo
+        assert!(why(-1978335189i32 as u32).unwrap().contains("dal programma"));
+        assert!(why(1).is_none());
     }
     #[test]
     fn avanzamento_di_winget() {

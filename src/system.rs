@@ -111,10 +111,12 @@ impl App {
                 ui.text(face, &first, 15.0, 600, th.acc_text, Align::Center);
             }
             let (x, w) = (q.x + 92.0, q.w - 92.0 - 190.0);
-            ui.text(r(x, q.y + 7.0, w, 20.0), &row.app.name, 14.0, 600, th.text, Align::Left);
+            let failed = matches!(row.status, Status::Failed(_));
+            ui.text(r(x, q.y + if failed { 2.0 } else { 7.0 }, w, 20.0), &row.app.name, 14.0, 600, th.text, Align::Left);
             let under = r(x, q.y + 29.0, w, 18.0);
             match &row.status {
-                Status::Failed(e) => ui.text(under, e, 12.5, 400, th.err, Align::Left),
+                // Un messaggio che non conosciamo va a capo, per leggerlo il più possibile
+                Status::Failed(e) => ui.para(r(x, q.y + 21.0, w, 32.0), e, 11.5, th.err),
                 Status::Working(t, k, locked) => {
                     let t = if *locked && (stopping || pausing) { "Installo: ormai lo lascio finire, poi mi fermo" } else { t.as_str() };
                     ui.text(under, t, 12.5, 400, th.acc_text, Align::Left);
