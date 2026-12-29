@@ -173,8 +173,8 @@ mod tests {
                 c.stdin.as_mut().unwrap().write_all(format!("{turn} {from} {to} 20 20 640 360 {}\n", still as u8).as_bytes()).unwrap();
                 turn
             };
-            // Che secondo del video si vede
-            let seen = || { let d = GetDC(None); let p = GetPixel(d, 40 + 340, 40 + 200).0 & 255; ReleaseDC(None, d); (p as f64 - 20.0) / 2.0 };
+            // Che secondo del video si vede. Vicino al bordo: al centro si apre da solo il menu Start
+            let seen = || { let d = GetDC(None); let p = GetPixel(d, 40 + 40, 40 + 200).0 & 255; ReleaseDC(None, d); (p as f64 - 20.0) / 2.0 };
             let last = |turn: usize| GOT.with(|g| g.borrow().iter().rev().find(|x| x.0 == WM_PLAY_AT && x.1 == turn).map(|x| x.2 as f64 / 1000.0));
             let ended = || GOT.with(|g| g.borrow().iter().filter(|x| x.0 == WM_PLAY_END).map(|x| (x.1, x.2)).collect::<Vec<_>>());
             let mut wrong = vec![];
