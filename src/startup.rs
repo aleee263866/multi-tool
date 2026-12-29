@@ -41,12 +41,13 @@ pub struct Entry {
     pub shown: String,
     pub file: Option<PathBuf>,
     pub by: String,
-    pub signed: bool,
     pub impact: Impact,
     pub on: bool,
     /// Senza interruttore: la sicurezza di Windows, o quello che decide chi amministra il PC
     pub fixed: bool,
     pub icon: isize,
+    /// Com'era aprendo la pagina: cambiandola resta sotto gli occhi, invece di saltare nell'altro elenco
+    pub was: bool,
 }
 
 impl Drop for Entry {
@@ -260,8 +261,11 @@ fn store() -> Vec<Entry> {
             let id = package.split('_').next().unwrap_or(&package);
             let (by, short) = id.split_once('.').unwrap_or(("", id));
             let by = if by.chars().all(|c| c.is_ascii_hexdigit()) { "" } else { by };
-            let shown = package_title(&package).unwrap_or_else(|| short.to_string());
-            out.push(Entry { place: Place::Store, name: format!("{package}\\{task}"), shown, file: None, by: by.to_string(), signed: true, impact: Impact::Unknown, on: state == 2 || state == 4, fixed: state >= 3, icon: 0 });
+            let title = package_title(&package);
+            // Un codice al posto del nome non dice niente: se è spenta si lascia fuori
+            if title.is_none() && state < 2 && short.chars().all(|c| c.is_ascii_hexdigit()) { continue; }
+            let shown = title.unwrap_or_else(|| short.to_string());
+            out.push(Entry { place: Place::Store, name: format!("{package}\\{task}"), shown, file: None, by: by.to_string(), impact: Impact::Unknown, on: state == 2 || state == 4, fixed: state >= 3, icon: 0, was: state == 2 || state == 4 });
         }
     }
     out
@@ -374,14 +378,14 @@ pub fn all() -> Vec<Entry> {
             let there = file.as_ref().filter(|f| f.is_file());
             let (company, about) = there.map(|f| written(f)).unwrap_or_default();
             let sign = there.and_then(|f| signer(f));
-            let signed = sign.is_some();
             let by = sign.or(company).unwrap_or_default();
             let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
             let shown = about.unwrap_or_else(|| if matches!(place, Place::FolderUser | Place::FolderCommon) { stem } else { name.clone() });
             let low = there.and_then(|f| f.file_name()).map(|n| n.to_string_lossy().to_lowercase());
             let impact = seen.iter().find(|m| Some(&m.0) == low.as_ref()).map_or(Impact::Unknown, |m| weigh(m.1, m.2));
             let fixed = name == "SecurityHealth";
-            out.push(Entry { place, on: enabled(place, &name), icon: there.map_or(0, |f| icon(f)), name, shown, file, by, signed, impact, fixed });
+            let on = enabled(place, &name);
+            out.push(Entry { place, on, was: on, icon: there.map_or(0, |f| icon(f)), name, shown, file, by, impact, fixed });
         }
     }
     out.extend(store());

@@ -1,7 +1,7 @@
 //! Le pagine Avvio e Aggiorna app.
 use crate::icons as ic;
 use crate::pages::{App, Cmd};
-use crate::startup::Impact;
+use crate::startup::{Impact, Place};
 use crate::ui::*;
 use crate::winget::{self, Status};
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -14,43 +14,63 @@ impl App {
     pub fn startup_page(&mut self, b: R) {
         let th = self.ui.th;
         let shared = self.startup.clone();
-        let list = shared.lock().unwrap();
-        let Some(list) = list.as_ref() else {
-            self.ui.text(r(b.x, b.y, b.w, 24.0), "Guardo cosa parte con Windows...", 14.0, 400, th.muted, Align::Left);
+        let mut list = shared.lock().unwrap();
+        let Some(list) = list.as_mut() else {
+            self.spin = true;
+            self.ui.text(r(b.x, b.y, b.w, 24.0), "Guardo cosa parte con Windows...", 14.0, 400, th.text, Align::Left);
+            self.ui.progress(r(b.x, b.y + 34.0, b.w, 6.0), -1.0);
             return;
         };
         let on = list.iter().filter(|e| e.on).count();
-        self.head(b.x, b.y, &format!("{}, {} in tutto", count(on, "acceso", "accesi"), list.len()));
-        let a = r(b.x, b.y + 28.0, b.w, b.h - 28.0 - 40.0);
+        let title = if on == 0 { "Niente parte con Windows".to_string() } else { count(on, "programma parte con Windows", "programmi partono con Windows") };
+        self.ui.text(r(b.x, b.y, b.w - 250.0, 36.0), &title, 17.0, 600, th.text, Align::Left);
+        let tabs = [format!("Accesi {on}"), format!("Spenti {}", list.len() - on)];
+        let tabs: Vec<&str> = tabs.iter().map(|s| s.as_str()).collect();
+        let w = self.ui.choice_width(&tabs);
+        if self.ui.choice("av-tab", b.right() - w, b.y, &tabs, &mut self.startup_tab) {
+            for e in list.iter_mut() { e.was = e.on; }
+            self.ui.scroll_top("avvio");
+        }
+        let shown: Vec<usize> = (0..list.len()).filter(|&n| list[n].was == (self.startup_tab == 0)).collect();
+        // Se Windows non ha misurato niente, è inutile scriverlo su ogni riga
+        let weighed = list.iter().any(|e| e.impact != Impact::Unknown);
+        let a = r(b.x, b.y + 50.0, b.w, b.h - 50.0 - 40.0);
+        if shown.is_empty() { self.ui.text(r(a.x, a.y + 30.0, a.w, 24.0), if self.startup_tab == 0 { "Non c'è niente di acceso" } else { "Non c'è niente di spento" }, 14.0, 400, th.muted, Align::Center); }
         let mut flip = None;
         let mut open = None;
-        self.ui.list("avvio", a, list.len(), ROW, |ui, n, q| {
-            let e = &list[n];
-            let q = r(q.x, q.y, q.w, ROW - 6.0);
+        self.ui.list("avvio", a, shown.len(), ROW + 4.0, |ui, n, q| {
+            let e = &list[shown[n]];
+            // Il posto nell'elenco cambia con la scheda: il pulsante si riconosce dalla voce
+            let n = shown[n];
+            let q = r(q.x, q.y, q.w, ROW - 2.0);
             ui.card(q);
-            if e.icon != 0 { ui.app_icon(q.x + 12.0, q.y + 11.0, 28.0, HICON(e.icon as *mut _)); } else { ui.icon(ic::POWER, q.x + 16.0, q.y + 15.0, 20.0, th.muted); }
-            let text = if e.on { th.text } else { th.muted };
-            let w = q.w - 52.0 - 250.0;
-            ui.text(r(q.x + 52.0, q.y + 6.0, w, 20.0), &e.shown, 14.0, 600, text, Align::Left);
-            let mut by = match (e.by.is_empty(), e.signed) {
-                (true, _) => "Autore sconosciuto".to_string(),
-                (false, true) => format!("Di {}", e.by),
-                (false, false) => format!("Di {}, non verificato", e.by),
-            };
-            if e.file.as_ref().is_some_and(|f| !f.is_file()) { by = "Il file non c'è più".into(); }
-            if e.place.machine() { by += " · tutto il PC"; }
-            ui.text(r(q.x + 52.0, q.y + 26.0, w, 18.0), &by, 12.5, 400, th.muted, Align::Left);
+            let face = r(q.x + 12.0, q.y + 11.0, 32.0, 32.0);
+            if e.icon != 0 { ui.app_icon(face.x + 2.0, face.y + 2.0, 28.0, HICON(e.icon as *mut _)); } else {
+                ui.round(face, 8.0, Some(th.acc_soft), None);
+                let first: String = e.shown.chars().take(1).flat_map(char::to_uppercase).collect();
+                ui.text(face, &first, 15.0, 600, th.acc_text, Align::Center);
+            }
+            let x = q.x + 56.0;
+            let w = q.w - 56.0 - if weighed { 200.0 } else { 112.0 };
+            ui.text(r(x, q.y + 7.0, w, 20.0), &e.shown, 14.0, 600, if e.on { th.text } else { th.muted }, Align::Left);
+            let gone = e.file.as_ref().is_some_and(|f| !f.is_file());
+            let mut by = if gone { "Il programma non c'è più: puoi spegnerlo".to_string() } else if !e.by.is_empty() { e.by.clone() } else if e.place == Place::Store { "App del Microsoft Store".into() } else { "Autore sconosciuto".into() };
+            if e.place.machine() && !e.fixed { by += " · Windows chiede il permesso"; }
+            ui.text(r(x, q.y + 28.0, w, 18.0), &by, 12.5, 400, if gone { th.err } else { th.muted }, Align::Left);
             let (weight, c) = match e.impact {
-                Impact::High => ("Pesa molto", th.acc_text),
+                Impact::High => ("Pesa molto", th.err),
                 Impact::Medium => ("Pesa medio", th.text),
                 Impact::Low => ("Pesa poco", th.muted),
-                Impact::Unknown => ("Non misurato", th.muted),
+                Impact::Unknown => ("", th.muted),
             };
-            ui.text(r(q.right() - 232.0, q.y, 100.0, q.h), weight, 12.5, 400, c, Align::Right);
-            if e.file.as_ref().is_some_and(|f| f.is_file()) && ui.icon_button(id("av-dir", n), r(q.right() - 108.0, q.y + 10.0, 30.0, 30.0), ic::FOLDER_OPEN, true) { open = e.file.clone(); }
-            if !e.fixed && ui.switch(id("av-on", n), q.right() - 58.0, q.y + 13.0, e.on) { flip = Some((e.place, e.name.clone(), !e.on)); }
+            if weighed { ui.text(r(q.right() - 200.0, q.y, 86.0, q.h), weight, 12.5, 600, c, Align::Right); }
+            if e.file.is_some() && !gone && ui.icon_button(id("av-dir", n), r(q.right() - 100.0, q.y + 12.0, 30.0, 30.0), ic::FOLDER_OPEN, true) { open = e.file.clone(); }
+            if e.fixed { ui.icon(ic::LOCK_KEYHOLE, q.right() - 44.0, q.y + 19.0, 16.0, th.muted); }
+            else if ui.switch(id("av-on", n), q.right() - 58.0, q.y + 15.0, e.on) { flip = Some((e.place, e.name.clone(), !e.on)); }
         });
-        self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), "Il peso all'accensione lo misura Windows. Servizi e attività pianificate non compaiono.", 12.5, 400, th.muted, Align::Left);
+        let mut note = "Spegnere non cancella niente: il programma resta e lo riaccendi da qui.".to_string();
+        if shown.iter().any(|&n| list[n].fixed) { note += " Quelli col lucchetto li decide Windows."; }
+        self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), &note, 12.5, 400, th.muted, Align::Left);
         if let Some((p, n, v)) = flip { self.cmds.push(Cmd::Startup(p, n, v)); }
         if let Some(f) = open { self.cmds.push(Cmd::Reveal(f)); }
     }
@@ -76,6 +96,7 @@ impl App {
             self.ui.text(r(a.x + 16.0, a.y + 90.0, a.w - 32.0, 26.0), text, 15.0, 600, th.text, Align::Center);
             if running {
                 self.spin = true;
+                self.ui.progress(r(a.x + a.w / 2.0 - 130.0, a.y + 124.0, 260.0, 5.0), -1.0);
                 if self.ui.button(id("up-cancel", 0), r(a.x + a.w / 2.0 - 60.0, a.y + 142.0, 120.0, 36.0), "Annulla", None) { self.jobs[page].cancel(); }
             }
             else if self.ui.primary(id("up-go", 0), r(a.x + a.w / 2.0 - 110.0, a.y + 140.0, 220.0, 42.0), "Cerca aggiornamenti", Some(ic::SEARCH), true) { self.cmds.push(Cmd::UpgradeSearch); }
@@ -120,7 +141,7 @@ impl App {
                 Status::Working(t, k, locked) => {
                     let t = if *locked && (stopping || pausing) { "Installo: ormai lo lascio finire, poi mi fermo" } else { t.as_str() };
                     ui.text(under, t, 12.5, 400, th.acc_text, Align::Left);
-                    if *k >= 0.0 { ui.progress(r(x, q.bottom() - 6.0, w, 3.0), *k); }
+                    ui.progress(r(x, q.bottom() - 6.0, w, 3.0), *k);
                 }
                 s => {
                     let under = if *s == Status::Waiting && (running || pausing) {

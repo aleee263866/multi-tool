@@ -152,6 +152,8 @@ pub struct Input {
 pub enum Align { Left, Center, Right }
 
 /// Cosa si è fatto sull'onda
+static BORN: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Waved { None, Range(f64, f64), Cursor(f64) }
 
@@ -863,6 +865,19 @@ impl Ui {
         click
     }
 
+    /// Avanti o indietro di qualche secondo: la freccia che gira con il numero in mezzo.
+    pub fn skip_button(&mut self, i: u32, a: R, ic: &'static [P], secs: &str) -> bool {
+        let th = self.th;
+        let (over, down, click) = self.hit(i, a);
+        let (h, p) = (self.hover(i, over), self.press(i, down));
+        if h > 0.01 { let c = mix(mix(th.bg, th.hover, h), th.line, p * 0.6); self.round(a.inset(p, p), 8.0, Some(c), None); }
+        let c = mix(th.muted, th.text, 0.5 + h * 0.5);
+        self.icon(ic, a.x + (a.w - 28.0) / 2.0, a.y + (a.h - 28.0) / 2.0, 28.0, c);
+        self.text(r(a.x, a.y + 1.0, a.w, a.h), secs, 11.0, 600, c, Align::Center);
+        self.ring(i, a, 8.0);
+        click
+    }
+
     /// Scelta tra poche opzioni, in un'unica striscia. Il testo non cambia mai peso né posto.
     pub fn choice(&mut self, name: &str, x: f32, y: f32, items: &[&str], sel: &mut usize) -> bool { self.choice_in(name, x, y, 0.0, items, sel) }
 
@@ -932,6 +947,12 @@ impl Ui {
     pub fn progress(&mut self, a: R, v: f32) {
         let th = self.th;
         self.round(a, a.h / 2.0, Some(th.line), None);
+        // Non si sa a che punto è: un pezzetto va avanti e indietro. Chi la usa deve continuare a ridisegnare
+        if v < 0.0 {
+            let w = (a.w * 0.3).min(90.0);
+            let k = 0.5 - 0.5 * ((self.now.duration_since(*BORN).as_secs_f32()) * 0.55 * std::f32::consts::TAU).cos();
+            return self.round(r(a.x + (a.w - w) * k, a.y, w, a.h), a.h / 2.0, Some(th.acc), None);
+        }
         let i = id("avanzamento", (a.x * 7.0 + a.y * 131.0) as usize);
         // Avanza liscio; se torna indietro è un lavoro nuovo e riparte da capo
         if self.anims.get(&i).is_some_and(|o| v < *o - 0.02) { self.anims.insert(i, v); }
@@ -1212,7 +1233,7 @@ impl Ui {
             self.round(r(px - 9.0 - big, a.y - 19.0 - big, 18.0 + big * 2.0, 18.0 + big * 2.0), 9.0 + big, Some(th.text), None);
             // Il tempo accanto al pomello; vicino al bordo destro passa dall'altra parte
             let (tx, al) = if px > a.right() - 80.0 { (px - 84.0, Align::Right) } else { (px + 12.0, Align::Left) };
-            self.text(r(tx, a.y - 18.0, 72.0, 16.0), &crate::cut::time(pos), 12.5, 600, th.text, al);
+            self.text(r(tx, a.y - 18.0, 72.0, 16.0), &crate::cut::tenths(pos), 12.5, 600, th.text, al);
         }
         // Trascinando fino al limite della vista, l'onda scorre da sola
         if v.1 < secs && (self.active == body || self.active == grip || ids.contains(&self.active)) {

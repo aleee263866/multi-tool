@@ -1,0 +1,26 @@
+# Sul ramo della 1.6: prova il lettore di Windows vero, che in windows-latest manca.
+name: Lettore
+on:
+  push:
+    branches: [claude/project-thread-4wmmkg]
+jobs:
+  lettore:
+    if: contains(github.event.head_commit.message, '[lettore]') || contains(github.event.head_commit.message, '[beta]')
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: lettore-${{ hashFiles('Cargo.lock') }}
+      - run: rustup target add x86_64-pc-windows-msvc
+      - run: cargo build --locked --features beta --target x86_64-pc-windows-msvc
+      - name: Lettore vero
+        shell: pwsh
+        run: |
+          $env:LETTORE_APP = (Resolve-Path target/x86_64-pc-windows-msvc/debug/multi-tool.exe).Path
+          $env:LETTORE_VIDEO = (Resolve-Path prove/grigio.mp4).Path
+          cargo test --locked --target x86_64-pc-windows-msvc -- --ignored lettore_vero --nocapture

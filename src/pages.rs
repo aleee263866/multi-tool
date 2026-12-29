@@ -401,11 +401,13 @@ pub struct App {
     pub set_tab: usize,
     pub autostart: bool,
     pub startup: crate::startup::Shared,
+    /// 0 gli accesi, 1 gli spenti
+    pub startup_tab: usize,
     pub upgrades: crate::winget::Shared,
     /// Il video che si sta guardando per scegliere il pezzo
     pub yt: Option<Box<crate::ytview::View>>,
     /// Il bottone principale prende tutta la riga
-    pub wide: bool,
+    pub wide: f32,
     pub send_to: bool,
     /// Gira da un file qualsiasi, e su questo PC non è installato
     pub loose: bool,
@@ -1439,7 +1441,7 @@ impl App {
             if self.ui.button(id("cancel", self.page), r(a.right() - 94.0, a.y + 3.0, 94.0, 36.0), "Annulla", None) { job.cancel(); }
             return false;
         }
-        let bw = if self.wide { a.w } else { self.ui.width(label, 14.0, 600).ceil() + 64.0 };
+        let bw = if self.wide > 0.0 { self.wide } else { self.ui.width(label, 14.0, 600).ceil() + 64.0 };
         let go = !label.is_empty() && self.ui.primary(id("go", self.page), r(a.x, a.y, bw, 42.0), label, Some(icon), enabled);
         // La spunta si disegna quando arriva l'esito
         let e = self.ui.appear(id("esito", self.page), !st.text.is_empty(), 420.0);
@@ -2036,7 +2038,7 @@ impl App {
         }
         let secs = d.secs;
         let name = d.file.as_deref().map(win::file_name).unwrap_or_default();
-        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 170.0, 34.0), &format!("{name}, {}", cut::time(secs)), 14.0, th.text);
+        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 170.0, 34.0), &format!("{name}, {}", cut::whole(secs)), 14.0, th.text);
         if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 116.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
         if !running && self.ui.icon_button(id("cut-drop", 0), r(b.right() - 154.0, b.y - 4.0, 34.0, 34.0), ic::X, true) { self.cmds.push(Cmd::DropCut); }
         let playing = play::on();
@@ -2056,7 +2058,7 @@ impl App {
                     let (iw, ih) = (i.w as f32 * k, i.h as f32 * k);
                     self.ui.image(r(a.x + (a.w - iw) / 2.0, a.y + (a.h - ih) / 2.0, iw, ih), i.w, i.h, &i.px);
                 }
-                let t = format!("{} {}", ["Inizio", "Fine"][n], cut::time(t));
+                let t = format!("{} {}", ["Inizio", "Fine"][n], cut::tenths(t));
                 let tw = self.ui.width(&t, 13.0, 400) + 16.0;
                 self.ui.fill(r(a.x, a.bottom() - 24.0, tw, 24.0), 0x1C1B1E);
                 self.ui.text(r(a.x + 8.0, a.bottom() - 24.0, tw, 24.0), &t, 13.0, 400, 0xF3F1F4, Align::Left);
@@ -2089,30 +2091,49 @@ impl App {
         // Dove si è: dove sta suonando, dove si è cliccato, o all'inizio del pezzo
         let pos = if playing { play::at().unwrap_or(d.cursor.unwrap_or(from)) } else { d.cursor.unwrap_or(from) };
         match self.ui.wave("cut", a, secs, &mut view, from, to, !video, pos) {
-            Waved::Range(f, t) => set = Some((f, t)),
-            Waved::Cursor(t) => { d.cursor = Some(t); if playing { self.cmds.push(Cmd::StopPlay); } }
+            // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
+            Waved::Range(f, t) => if (f, t) != (from, to) { set = Some((f, t)); },
+            Waved::Cursor(t) => { d.cursor = Some(t); if playing { d.resume = true; play::stop(); } }
             Waved::None => {}
         }
         d.view = view;
         if playing {
-            // Alla fine del pezzo ci si ferma
+            // Alla fine del pezzo ci si ferma, e ci si resta
             self.spin = true;
-            if play::at().is_some_and(|t| t >= play::end() - 0.01) { self.cmds.push(Cmd::StopPlay); }
+            if play::at().is_some_and(|t| t >= play::end() - 0.01) { d.cursor = Some(play::end()); self.cmds.push(Cmd::StopPlay); }
         }
         y += a.h + 6.0;
         self.ruler(r(a.x, y, a.w, 18.0), view);
-        y += if view.1 < secs { 36.0 } else { 26.0 };
-        let tr = self.transport(b, y, playing);
-        let ta = self.ui.edit(id("cut-a", 0), tr.start, "0:00", false);
-        let tb = self.ui.edit(id("cut-b", 0), tr.end, "1:30", false);
+        y += if view.1 < secs { 36.0 } else { 28.0 };
+        let tr = self.transport(b, y, playing || d.resume, pos);
+        y += 52.0;
+        // Il pezzo scelto: i tempi si possono anche scrivere
+        self.ui.text(r(b.x, y, 24.0, 36.0), "Da", 14.0, 400, th.muted, Align::Left);
+        let ta = self.ui.edit(id("cut-a", 0), r(b.x + 26.0, y, 88.0, 36.0), "0:00", false);
+        self.ui.text(r(b.x + 114.0, y, 24.0, 36.0), "a", 14.0, 400, th.muted, Align::Center);
+        let tb = self.ui.edit(id("cut-b", 0), r(b.x + 138.0, y, 88.0, 36.0), "1:30", false);
         // In pausa si resta dove si era
         if tr.play { if playing { d.cursor = play::at().or(d.cursor); } self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         if tr.skip != 0.0 {
             d.cursor = Some((pos + tr.skip).clamp(0.0, secs));
-            if playing { self.cmds.push(Cmd::StopPlay); self.cmds.push(Cmd::PlayCut); }
+            if playing { d.resume = true; play::stop(); }
+        }
+        // Qui e non con un comando, che aspetterebbe il prossimo clic
+        if d.resume {
+            self.spin = true;
+            if !self.ui.dragging() {
+                d.resume = false;
+                let (f, t) = play::span(d.cursor.unwrap_or(d.from), d.from, d.to, secs);
+                let (k, v) = (self.ui.s, self.view);
+                let px = |v: f32| (v * k).round() as i32;
+                let at = video.then(|| windows::Win32::Foundation::RECT { left: px(v.x), top: px(v.y), right: px(v.right()), bottom: px(v.bottom()) });
+                if let Some(p) = &d.file { play::start(p, f, t, at, false); }
+            }
         }
         if tr.set_in { set = Some((pos, if d.to <= pos + 0.1 { secs } else { d.to })); }
         if tr.set_out && pos > 0.1 { set = Some((if d.from >= pos - 0.1 { 0.0 } else { d.from }, pos)); }
+        // Cambiando un bordo mentre suona ci si ferma: il cursore resta dove si era
+        if playing && set.is_some() { d.cursor = Some(pos); }
         // Se cambia il pezzo, l'esito di prima non vale più
         let before = (d.from, d.to);
         if let Some((f, t)) = set { (d.from, d.to) = (f, t); }
@@ -2130,22 +2151,24 @@ impl App {
             for (i, t, old) in [("cut-a", &want.0, &ta), ("cut-b", &want.1, &tb)] { if t != old { if let Some(h) = self.ui.edit_handle(id(i, 0)) { set_edit_text(h, t); } } }
             d.shown = want;
         }
-        y += 48.0;
-        self.ui.text(r(b.x, y, 190.0, 36.0), &format!("Restano {}", cut::time(d.to - d.from)), 14.0, 400, th.muted, Align::Left);
+        self.ui.text(r(b.x + 240.0, y, b.w - 410.0, 36.0), &format!("dura {}", cut::long(d.to - d.from)), 14.0, 600, th.text, Align::Left);
         let label = if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" };
-        if self.ui.button(id("cut-play", 0), r(b.right() - 170.0, y, 170.0, 36.0), label, Some(ic::PLAY)) { d.cursor = None; self.cmds.push(Cmd::PlayCut); }
+        if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, y, 160.0, 36.0), label, Some(ic::PLAY)) { d.cursor = None; self.cmds.push(Cmd::PlayCut); }
+        y += 2.0;
+        let mut wide = b.w;
         if d.video {
             let f = ["Preciso", "Veloce"];
             let w = self.ui.choice_width(&f);
-            if self.ui.choice("cut-how", b.right() - 182.0 - w, y, &f, &mut self.cfg.fast_cut) { self.cmds.push(Cmd::SaveConfig); }
+            wide -= w + 12.0;
+            if !running && self.ui.choice("cut-how", b.right() - w, y + 49.0, &f, &mut self.cfg.fast_cut) { self.cmds.push(Cmd::SaveConfig); }
         }
         let hint = d.video && self.cfg.fast_cut == 1;
         drop(d);
         if !self.ui.dragging() { cut::preview(&shared); }
         let y = y + 46.0;
-        self.wide = true;
-        if self.action(r(b.x, y, b.w, 146.0), "Taglia", ic::SCISSORS, true) { self.cmds.push(Cmd::Cut); }
-        self.wide = false;
+        self.wide = wide;
+        if self.action(r(b.x, y, b.w, 146.0), "Salva questo pezzo", ic::SCISSORS, true) { self.cmds.push(Cmd::Cut); }
+        self.wide = 0.0;
         if hint && self.jobs[CUT].state().text.is_empty() {
             self.ui.text(r(b.x, y + 50.0, b.w, 22.0), "Veloce: istantaneo e senza perdere qualità, ma può iniziare qualche secondo prima.", 13.0, 400, th.muted, Align::Left);
         }

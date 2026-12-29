@@ -24,6 +24,8 @@ pub struct Data {
     pub view: (f64, f64),
     /// Il punto cliccato sull'onda: il play parte da lì
     pub cursor: Option<f64>,
+    /// Si è toccata l'onda mentre suonava: al rilascio riparte da lì
+    pub resume: bool,
     /// Scaricato apposta da YouTube: il pezzo va in questa cartella, e il file intero poi si cancella
     pub keep_in: Option<PathBuf>,
     pub first: Option<Img>,
@@ -41,6 +43,12 @@ pub fn time(t: f64) -> String {
     if dec > 0 { o += &if dec % 10 == 0 { format!(",{}", dec / 10) } else { format!(",{dec:02}") }; }
     o
 }
+
+/// Per leggere e basta: niente centesimi, che ballano e non dicono niente.
+pub fn tenths(t: f64) -> String { time((t * 10.0).round() / 10.0) }
+pub fn whole(t: f64) -> String { time(t.round()) }
+/// Quanto dura: i decimi contano solo nei pezzi corti.
+pub fn long(t: f64) -> String { if t < 10.0 { format!("{} s", format!("{:.1}", t).replace('.', ",")) } else { whole(t) } }
 
 /// Fettine al secondo: 200, ma mai più di un milione e mezzo in tutto, così un file di ore non pesa di più.
 pub fn rate_for(secs: f64) -> f64 { (1_440_000.0 / secs.max(1.0)).min(200.0) }

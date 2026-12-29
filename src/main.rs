@@ -185,7 +185,7 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, code: None, outbox: vec![], arrived: vec![], recent: recent::load(), nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            yt: None, wide: false, startup: Default::default(), upgrades: Default::default(), recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            yt: None, wide: 0.0, startup: Default::default(), startup_tab: 0, upgrades: Default::default(), recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
             drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), simba: None, taps: (0, std::time::Instant::now()), parts: vec![], undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
@@ -627,6 +627,7 @@ fn go(h: HWND, page: usize) {
         if page == PIN { a.wins = pin::list(h); }
         // Ogni volta si riguarda da capo; uscendo si libera quello che si teneva
         a.startup = Default::default();
+        a.startup_tab = 0;
         if page == AVVIO { startup::scan(a.startup.clone(), || job::wake(false, AVVIO)); }
         if page != APPS && !a.jobs[APPS].running() && !winget::PAUSE.load(std::sync::atomic::Ordering::Relaxed) { *a.upgrades.lock().unwrap() = Default::default(); a.jobs[APPS].clear(); }
         if page == SETTINGS { a.autostart = win::autostart(); let d = [a.cfg.folder(), win::downloads()]; a.places = places::all(&d); }
@@ -694,7 +695,13 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
         VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
         // In Taglia lo spazio fa partire e ferma, se non è su un altro pulsante
         VK_SPACE if !in_edit && with(|a| a.page == CUT && a.ask.is_none() && a.ui.spare_focus()) == Some(true) => {
-            if play::on() { exec(h, Cmd::StopPlay); } else { exec(h, Cmd::PlayCut); }
+            if play::on() { with(|a| { let mut d = a.cut.lock().unwrap(); d.cursor = play::at().or(d.cursor); }); exec(h, Cmd::StopPlay); } else { exec(h, Cmd::PlayCut); }
+            refresh(h);
+            return true;
+        }
+        // Lo stesso guardando il video di YouTube
+        VK_SPACE if !in_edit && with(|a| a.page == YOUTUBE && a.ask.is_none() && a.ui.spare_focus() && a.yt.is_some()) == Some(true) => {
+            with(|a| if let Some(v) = &mut a.yt { v.toggle = true; });
             refresh(h);
             return true;
         }
@@ -715,11 +722,7 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
         // Guardando il video: un secondo avanti e indietro, con Maiusc un decimo
         VK_LEFT | VK_RIGHT if !in_edit && with(|a| a.page == YOUTUBE && a.yt.is_some()) == Some(true) => {
             let by = if shift { 0.1 } else { 1.0 } * if k == VK_LEFT { -1.0 } else { 1.0 };
-            with(|a| if let Some(v) = &mut a.yt {
-                let secs = v.found.lock().unwrap().as_ref().map_or(0.0, |s| s.secs);
-                v.pos = (v.pos + by).clamp(0.0, secs);
-                v.lost();
-            });
+            with(|a| if let Some(v) = &mut a.yt { v.step(by); });
             refresh(h);
             return true;
         }
@@ -1571,7 +1574,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             i.ptMinTrackSize = POINT { x: (900.0 * s) as i32, y: (640.0 * s) as i32 };
         }
         // Il video in riproduzione ha un posto fisso: se la finestra cambia si ferma
-        WM_SIZE => { if play::on() { play::stop(); } with(|a| if let Some(v) = &mut a.yt { play::close(); v.lost(); }); refresh(h); }
+        WM_SIZE => {
+            // Il video segue la finestra; ridotta a icona, si ferma
+            let seen = with(|a| a.yt.as_mut().map(|v| if wp.0 == SIZE_MINIMIZED as usize { play::stop(); v.lost(); } else { v.again(); })).flatten().is_some();
+            if !seen && play::on() { play::stop(); }
+            refresh(h);
+        }
         WM_DPICHANGED => {
             with(|a| a.dpi = (wp.0 & 0xFFFF) as f32 / 96.0);
             let r = &*(lp.0 as *const RECT);
@@ -1585,7 +1593,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
         play::WM_PLAY_AT => play::moved(wp.0, lp.0),
         play::WM_PLAY_END => {
-            if lp.0 == 1 { if with(|a| a.yt.is_some()) == Some(true) { play::failed(); video_failed(); } else if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { if with(|a| a.yt.is_some()) == Some(true) { play::done(); } else { play::stop(); } }
+            if lp.0 == 1 { if with(|a| a.yt.is_some()) == Some(true) { play::failed(); video_failed(); } else if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { if with(|a| a.yt.is_some()) == Some(true) { play::done(); } else {
+                // Finito il pezzo si resta lì, non dove si era partiti
+                with(|a| a.cut.lock().unwrap().cursor = Some(play::end()));
+                play::stop();
+            } }
             refresh(h);
         }
         WM_ACTIVATE => {

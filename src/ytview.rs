@@ -28,6 +28,10 @@ pub struct View {
     view: (f64, f64),
     /// Si è toccata la barra mentre andava: al rilascio riparte da lì
     resume: bool,
+    /// Premuto spazio
+    pub toggle: bool,
+    /// Il lettore ha mostrato quello che gli si era chiesto
+    shown: bool,
     /// Quando si è chiesto l'ultimo fotogramma, per non chiederne troppi trascinando
     asked: Option<std::time::Instant>,
     /// Il lettore non l'ha aperto in diretta: se ne sta usando una copia scaricata
@@ -36,9 +40,17 @@ pub struct View {
 
 impl View {
     pub fn new(url: String) -> View {
-        View { url, found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, asked: None, retried: false }
+        View { url, found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, toggle: false, shown: false, asked: None, retried: false }
     }
     /// Il lettore è stato fermato o chiuso da fuori: la prossima volta si riparte da qui.
+    /// Avanti o indietro con le frecce: se andava, va avanti da lì.
+    pub fn step(&mut self, by: f64) {
+        let secs = self.found.lock().unwrap().as_ref().map_or(0.0, |s| s.secs);
+        self.pos = (self.pos + by).clamp(0.0, secs);
+        self.again();
+    }
+    /// Il posto o il punto sono cambiati: si rifà, e se andava riparte.
+    pub fn again(&mut self) { self.resume |= self.playing; (self.playing, self.placed) = (false, false); }
     pub fn lost(&mut self) { self.placed = false; self.playing = false; self.resume = false; }
 }
 
@@ -91,27 +103,25 @@ fn parse(l: &[String]) -> Option<Stream> {
     (address.starts_with("https://") || PathBuf::from(address).is_file()).then(|| Stream { address: address.clone(), title: title.clone(), secs })
 }
 
-/// Quello che si è premuto sotto la barra, e dove scrivere inizio e fine.
-pub struct Transport { pub play: bool, pub skip: f64, pub set_in: bool, pub set_out: bool, pub start: R, pub end: R }
+/// Quello che si è premuto sotto la barra.
+pub struct Transport { pub play: bool, pub skip: f64, pub set_in: bool, pub set_out: bool }
 
 impl App {
-    /// Sotto la barra, uguale per video e audio: a sinistra l'inizio, al centro il play, a destra la fine.
-    pub(crate) fn transport(&mut self, b: R, y: f32, playing: bool) -> Transport {
+    /// Sotto la barra, uguale per video e audio: al centro il play e i 5 secondi, ai lati i bordi del pezzo. I pulsanti
+    /// dicono il tempo a cui li si mette, che è quello del cursore.
+    pub(crate) fn transport(&mut self, b: R, y: f32, playing: bool, pos: f64) -> Transport {
         let cx = b.x + b.w / 2.0;
-        let play = self.ui.primary(id("tr-play", 0), r(cx - 30.0, y, 60.0, 40.0), "", None, true);
+        let play = self.ui.primary(id("tr-play", 0), r(cx - 32.0, y, 64.0, 40.0), "", None, true);
         let white = self.ui.th.on_acc;
         self.ui.icon(if playing { ic::PAUSE } else { ic::PLAY }, cx - 9.0, y + 11.0, 18.0, white);
-        let back = self.ui.icon_button(id("tr-back", 0), r(cx - 76.0, y + 2.0, 36.0, 36.0), ic::REWIND, true);
-        let on = self.ui.icon_button(id("tr-on", 0), r(cx + 40.0, y + 2.0, 36.0, 36.0), ic::FAST_FORWARD, true);
-        let w = 124.0;
-        let set_in = self.ui.button(id("tr-in", 0), r(b.x, y + 2.0, w, 36.0), "Inizia qui", Some(ic::ARROW_LEFT_TO_LINE));
-        let set_out = self.ui.button(id("tr-out", 0), r(b.right() - w, y + 2.0, w, 36.0), "Finisci qui", Some(ic::ARROW_RIGHT_TO_LINE));
-        Transport {
-            play, set_in, set_out,
-            skip: if back { -5.0 } else if on { 5.0 } else { 0.0 },
-            start: r(b.x + w + 8.0, y + 2.0, 92.0, 36.0),
-            end: r(b.right() - w - 100.0, y + 2.0, 92.0, 36.0),
-        }
+        let back = self.ui.skip_button(id("tr-back", 0), r(cx - 84.0, y, 44.0, 40.0), ic::ROTATE_CCW, "5");
+        let on = self.ui.skip_button(id("tr-on", 0), r(cx + 40.0, y, 44.0, 40.0), ic::ROTATE_CW, "5");
+        // Mentre va i decimi correrebbero e basta
+        let t = if playing { cut::time(pos.floor()) } else { cut::tenths(pos) };
+        let w = ((b.w - 190.0) / 2.0).min(190.0);
+        let set_in = self.ui.button(id("tr-in", 0), r(b.x, y + 2.0, w, 36.0), &format!("Inizia da {t}"), Some(ic::ARROW_LEFT_TO_LINE));
+        let set_out = self.ui.button(id("tr-out", 0), r(b.right() - w, y + 2.0, w, 36.0), &format!("Finisci a {t}"), Some(ic::ARROW_RIGHT_TO_LINE));
+        Transport { play, set_in, set_out, skip: if back { -5.0 } else if on { 5.0 } else { 0.0 } }
     }
 
     /// Sotto la barra: i tempi di riferimento.
@@ -120,7 +130,7 @@ impl App {
         for k in 0..5 {
             let t = view.0 + view.1 * k as f64 / 4.0;
             let (x, al) = match k { 0 => (a.x, Align::Left), 4 => (a.right() - 80.0, Align::Right), _ => (a.x + a.w * k as f32 / 4.0 - 40.0, Align::Center) };
-            self.ui.text(r(x, a.y, 80.0, a.h), &cut::time(t), 12.0, 400, c, al);
+            self.ui.text(r(x, a.y, 80.0, a.h), &if view.1 < 20.0 { cut::tenths(t) } else { cut::time(t.floor()) }, 12.0, 400, c, al);
         }
     }
 
@@ -143,7 +153,7 @@ impl App {
         if v.to <= v.from { (v.from, v.to) = (0.0, s.secs); }
         self.ui.path_text(r(b.x, b.y - 4.0, b.w - 130.0, 34.0), &s.title, 14.0, th.text);
         // Il video, in 16:9, quanto ci sta
-        let h = (b.h - 270.0).max(150.0).min(b.w * 9.0 / 16.0);
+        let h = (b.h - 318.0).max(150.0).min(b.w * 9.0 / 16.0);
         let w = (h * 16.0 / 9.0).min(b.w);
         let video = r(b.x + (b.w - w) / 2.0, b.y + 38.0, w, h);
         self.ui.fill(video, 0x000000);
@@ -158,16 +168,18 @@ impl App {
         let go = |v: &mut View, from: f64, to: f64| {
             v.pos = from;
             v.playing = play::start(&file, from, to, Some(at), false);
+            (v.shown, v.asked) = (false, Some(std::time::Instant::now()));
             (v.placed, v.until, v.resume) = (v.playing, to, false);
         };
         let hold = |v: &mut View| {
             v.placed = play::start(&file, v.pos, s.secs, Some(at), true);
-            (v.playing, v.resume, v.asked) = (false, false, Some(std::time::Instant::now()));
+            v.shown = false;
+            (v.playing, v.asked) = (false, Some(std::time::Instant::now()));
         };
         if v.playing {
             if let Some(t) = play::at() { v.pos = t; }
             // Arrivato in fondo: il lettore resta fermo sull'ultimo fotogramma
-            if !play::on() { v.playing = false; v.pos = v.until; }
+            if !play::on() { v.playing = false; v.pos = v.until; v.shown = true; }
             else { self.spin = true; }
         } else if v.resume && !self.ui.dragging() {
             let to = play::span(v.pos, v.from, v.to, s.secs).1;
@@ -176,22 +188,26 @@ impl App {
         } else if !v.placed && (!self.ui.dragging() || v.asked.is_none_or(|t| t.elapsed().as_millis() > 200)) {
             hold(&mut v);
         }
-        let mut y = video.bottom() + 24.0;
+        // Senza niente di nuovo sotto gli occhi, si vede che sta lavorando
+        if play::at().is_some() { v.shown = true; }
+        if !v.shown && v.asked.is_some_and(|t| t.elapsed().as_millis() > 350) { self.ui.progress(r(video.x, video.bottom() + 1.0, video.w, 3.0), -1.0); }
+        if !v.shown || !v.placed || v.resume { self.spin = true; }
+        let mut y = video.bottom() + 26.0;
         let bar = r(b.x + 22.0, y, b.w - 44.0, 60.0);
         self.ui.round(bar, 6.0, Some(th.card), Some((th.line, 1.0)));
         for k in 1..20 { self.ui.fill(r(bar.x + bar.w * k as f32 / 20.0, bar.y + if k % 5 == 0 { 18.0 } else { 24.0 }, 1.0, if k % 5 == 0 { 24.0 } else { 12.0 }), th.line); }
         let mut view = v.view;
         match self.ui.wave("yv", bar, s.secs, &mut view, v.from, v.to, true, v.pos) {
-            Waved::Range(f, t) => {
+            // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
+            Waved::Range(f, t) => if (f, t) != (v.from, v.to) {
                 // Si vede il fotogramma del bordo che si sta muovendo
                 v.pos = if f != v.from { f } else { t };
                 (v.from, v.to) = (f, t);
                 v.lost();
-            }
+            },
             Waved::Cursor(t) => if t != v.pos {
                 v.pos = t;
-                v.resume |= v.playing;
-                (v.playing, v.placed) = (false, false);
+                v.again();
             },
             Waved::None => {}
         }
@@ -199,12 +215,12 @@ impl App {
         y += bar.h + 8.0;
         self.ruler(r(bar.x, y, bar.w, 18.0), view);
         y += if view.1 < s.secs { 36.0 } else { 28.0 };
-        let t = self.transport(b, y, v.playing);
-        self.ui.text(t.start, &cut::time(v.from), 15.0, 600, th.text, Align::Center);
-        self.ui.text(t.end, &cut::time(v.to), 15.0, 600, th.text, Align::Center);
-        if t.play {
-            if v.playing || v.resume {
-                hold(&mut v);
+        let t = self.transport(b, y, v.playing || v.resume, v.pos);
+        if t.play || std::mem::take(&mut v.toggle) {
+            if v.playing {
+                // Fermi dove si è, senza ricaricare niente
+                play::hold();
+                (v.playing, v.resume, v.placed) = (false, false, true);
             } else {
                 let (from, to) = play::span(v.pos, v.from, v.to, s.secs);
                 go(&mut v, from, to);
@@ -212,27 +228,27 @@ impl App {
         }
         if t.skip != 0.0 {
             v.pos = (v.pos + t.skip).clamp(0.0, s.secs);
-            if v.playing {
-                let from = v.pos;
-                let to = play::span(from, v.from, v.to, s.secs).1;
-                go(&mut v, from, to);
-            } else { v.placed = false; }
+            v.again();
+            self.spin = true;
         }
         if t.set_in { v.from = v.pos; if v.to <= v.from + 0.1 { v.to = s.secs; } }
         if t.set_out {
             v.to = v.pos;
             if v.from >= v.to - 0.1 { v.from = 0.0; }
             // La fine è qui: non si va oltre
-            if v.playing { hold(&mut v); }
+            if v.playing { play::hold(); (v.playing, v.placed) = (false, true); }
         }
-        y += 54.0;
-        if self.ui.button(id("yv-again", 0), r(b.x, y + 1.0, 170.0, 40.0), "Guarda il pezzo", Some(ic::PLAY)) {
+        y += 52.0;
+        let whole = v.from <= 0.0 && v.to >= s.secs;
+        let what = if whole { format!("Tutto il video, dura {}", cut::long(s.secs)) } else { format!("Da {} a {}, dura {}", cut::tenths(v.from), cut::tenths(v.to), cut::long(v.to - v.from)) };
+        self.ui.text(r(b.x, y, b.w - 170.0, 36.0), &what, 14.0, 600, th.text, Align::Left);
+        if !whole && self.ui.button(id("yv-again", 0), r(b.right() - 160.0, y, 160.0, 36.0), "Guarda il pezzo", Some(ic::PLAY)) {
             let (from, to) = (v.from, v.to);
             go(&mut v, from, to);
         }
-        let label = if self.cfg.yt_audio == 1 { "Scarica l'audio" } else if self.cfg.yt_audio == TEXT { "Usa questi tempi" } else { "Scarica il video" };
-        let label = format!("{label} ({})", cut::time(v.to - v.from));
-        if self.ui.primary(id("yv-get", 0), r(b.x + 180.0, y, b.w - 180.0, 42.0), &label, Some(ic::DOWNLOAD), true) { self.cmds.push(Cmd::YtPiece(v.from, v.to)); }
+        y += 48.0;
+        let label = match (self.cfg.yt_audio, whole) { (1, true) => "Scarica tutto l'audio", (1, false) => "Scarica l'audio di questo pezzo", (TEXT, _) => "Usa questi tempi", (_, true) => "Scarica tutto il video", _ => "Scarica questo pezzo" };
+        if self.ui.primary(id("yv-get", 0), r(b.x, y, b.w, 42.0), label, Some(ic::DOWNLOAD), true) { self.cmds.push(Cmd::YtPiece(v.from, v.to)); }
         self.yt = Some(v);
     }
 }
