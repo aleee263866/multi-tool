@@ -1264,7 +1264,7 @@ impl App {
                 let me = Thing::Section(b.key);
                 if self.rename.as_ref().is_some_and(|n| n.key == b.key) { self.name_box(r(10.0, a.y - 4.0, SIDE - 20.0, 28.0)); }
                 else {
-                    let over = up || self.marked == Some(me) || (free && seen(a).has(self.ui.mouse()));
+                    let over = up || self.marked == Some(me) || (free && self.ui.under(seen(a)));
                     let hv = self.ui.hover(id("titolo", b.key), over);
                     self.ui.text(r(22.0, a.y + 3.0, SIDE - 40.0, a.h - 4.0), &b.name, 12.0, 600, mix(th.muted, th.text, hv), Align::Left);
                 }

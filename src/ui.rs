@@ -173,6 +173,9 @@ pub struct Ui {
     pub s: f32,
     pub input: Input,
     mouse: (f32, f32),
+    /// Le zone in cui l'ultimo disegno ha cercato il mouse, e dov'era: per sapere se muoverlo cambia qualcosa
+    watched: Vec<R>,
+    drawn_at: (f32, f32),
     active: u32,
     pub focus: u32,
     pub show_focus: bool,
@@ -278,7 +281,7 @@ impl Ui {
     /// Senza caselle di testo: per i riquadri che si aprono e si chiudono in fretta.
     pub fn bare(hwnd: HWND, s: f32, th: Theme) -> Ui {
         Ui {
-            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
+            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), watched: vec![], drawn_at: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
             anims: HashMap::new(), glides: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, dx: 0.0, old: vec![], melting: None, live: vec![], was_live: vec![], rows: HashMap::new(), hold: Hold::No, follow: false, chase: None,
@@ -369,6 +372,8 @@ impl Ui {
         self.live.clear();
         self.input = input;
         if let Some(m) = input.mouse { self.mouse = m; }
+        self.drawn_at = self.mouse;
+        self.watched.clear();
         self.hand = false;
         self.order.clear();
         self.clip = None;
@@ -767,7 +772,7 @@ impl Ui {
     pub fn hit(&mut self, i: u32, a: R) -> (bool, bool, bool) {
         self.order.push(i);
         if self.follow && self.focus == i { self.follow = false; self.chase = self.clip.map(|_| a); }
-        let over = a.has(self.mouse) && self.clip.is_none_or(|c| c.has(self.mouse));
+        let over = self.under(a) && self.clip.is_none_or(|c| self.under(c));
         if over { self.hand = true; }
         if over && self.input.press {
             self.active = i;
@@ -1056,7 +1061,7 @@ impl Ui {
             self.busy = true;
         }
         // Sottile finché non serve, si allarga sotto il mouse
-        let near = self.active == grab || r(a.right() - 13.0, a.y, 13.0, a.h).has(self.mouse);
+        let near = self.under(r(a.right() - 13.0, a.y, 13.0, a.h)) || self.active == grab;
         let wide = self.hover(grab, near);
         let track = r(a.right() - 7.0 - 2.0 * wide, a.y + 3.0, 4.0 + 3.0 * wide, a.h - 6.0);
         let h = (a.h / total * track.h).max(28.0);
@@ -1125,7 +1130,7 @@ impl Ui {
             let i = id(name, n);
             self.order.push(i);
             let zone = h.inset(-7.0, 0.0);
-            let over = zone.has(self.mouse);
+            let over = self.under(zone);
             if over || self.active == i { self.hand = true; }
             if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); }
             let lit = self.hover(i, over || self.active == i);
@@ -1145,7 +1150,7 @@ impl Ui {
 
     /// Una zona dove si sceglie un punto tenendo premuto: ritorna dove, da 0 a 1 in largo e in alto, e se si è appena lasciato.
     pub fn pad(&mut self, i: u32, a: R) -> (Option<(f32, f32)>, bool) {
-        let over = a.has(self.mouse) && self.clip.is_none_or(|c| c.has(self.mouse));
+        let over = self.under(a) && self.clip.is_none_or(|c| self.under(c));
         if over || self.active == i { self.hand = true; }
         if over && self.input.press { self.active = i; self.show_focus = false; self.set_focus(i); }
         if self.active != i { return (None, false); }
@@ -1227,6 +1232,12 @@ impl Ui {
     }
 
     pub fn mouse(&self) -> (f32, f32) { self.mouse }
+
+    /// Il mouse è dentro `a`? Chi disegna diverso a seconda di dove sta lo chiede da qui.
+    pub fn under(&mut self, a: R) -> bool { self.watched.push(a); a.has(self.mouse) }
+
+    /// Da quando si è disegnato, il mouse è entrato o uscito da una zona, o sta tenendo premuto qualcosa.
+    pub fn mouse_changes(&self) -> bool { self.active != 0 || self.watched.iter().any(|a| a.has(self.drawn_at) != a.has(self.mouse)) }
     /// Dimentica cosa era premuto: il rilascio non conterà come clic
     pub fn let_go(&mut self) { self.active = 0; }
     pub fn dragging(&self) -> bool { self.active != 0 }
@@ -1330,6 +1341,21 @@ pub fn set_edit_text(h: HWND, t: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn il_mouse_ridisegna_solo_se_cambia_qualcosa() {
+        let mut ui = Ui::bare(HWND::default(), 1.0, theme(false, ACCENTS[0].1, false));
+        ui.move_mouse((5.0, 5.0));
+        ui.drawn_at = ui.mouse;
+        assert!(!ui.under(r(10.0, 10.0, 20.0, 20.0)));
+        ui.move_mouse((8.0, 8.0));
+        assert!(!ui.mouse_changes());
+        ui.move_mouse((15.0, 15.0));
+        assert!(ui.mouse_changes());
+        ui.move_mouse((8.0, 8.0));
+        ui.active = 1;
+        assert!(ui.mouse_changes());
+    }
 
     #[test]
     fn ogni_colore_si_legge() {
