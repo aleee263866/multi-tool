@@ -1,7 +1,7 @@
 //! Le pagine Avvio e Aggiorna app.
 use crate::icons as ic;
 use crate::pages::{App, Cmd};
-use crate::startup::{Impact, Place};
+use crate::startup::Impact;
 use crate::ui::*;
 use crate::winget::{self, Status};
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -24,7 +24,6 @@ impl App {
         let a = r(b.x, b.y + 28.0, b.w, b.h - 28.0 - 40.0);
         let mut flip = None;
         let mut open = None;
-        let mut settings = false;
         self.ui.list("avvio", a, list.len(), ROW, |ui, n, q| {
             let e = &list[n];
             let q = r(q.x, q.y, q.w, ROW - 6.0);
@@ -49,14 +48,11 @@ impl App {
             };
             ui.text(r(q.right() - 232.0, q.y, 100.0, q.h), weight, 12.5, 400, c, Align::Right);
             if e.file.as_ref().is_some_and(|f| f.is_file()) && ui.icon_button(id("av-dir", n), r(q.right() - 108.0, q.y + 10.0, 30.0, 30.0), ic::FOLDER_OPEN, true) { open = e.file.clone(); }
-            if e.place == Place::Store {
-                if ui.icon_button(id("av-set", n), r(q.right() - 52.0, q.y + 10.0, 30.0, 30.0), ic::EXTERNAL_LINK, true) { settings = true; }
-            } else if !e.fixed && ui.switch(id("av-on", n), q.right() - 58.0, q.y + 13.0, e.on) { flip = Some((e.place, e.name.clone(), !e.on)); }
+            if !e.fixed && ui.switch(id("av-on", n), q.right() - 58.0, q.y + 13.0, e.on) { flip = Some((e.place, e.name.clone(), !e.on)); }
         });
         self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), "Il peso all'accensione lo misura Windows. Servizi e attività pianificate non compaiono.", 12.5, 400, th.muted, Align::Left);
         if let Some((p, n, v)) = flip { self.cmds.push(Cmd::Startup(p, n, v)); }
         if let Some(f) = open { self.cmds.push(Cmd::Reveal(f)); }
-        if settings { self.cmds.push(Cmd::StartupSettings); }
     }
 
     pub fn upgrades_page(&mut self, b: R) {

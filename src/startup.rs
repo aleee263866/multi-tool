@@ -44,7 +44,7 @@ pub struct Entry {
     pub signed: bool,
     pub impact: Impact,
     pub on: bool,
-    /// Senza interruttore: la sicurezza di Windows
+    /// Senza interruttore: la sicurezza di Windows, o quello che decide chi amministra il PC
     pub fixed: bool,
     pub icon: isize,
 }
@@ -204,25 +204,62 @@ fn names(p: Place) -> Vec<(String, Option<PathBuf>)> {
     }
 }
 
-/// Le app dello Store che chiedono di partire con Windows. Si vedono soltanto: si spengono dalle Impostazioni.
+const STORE_DATA: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\SystemAppData";
+
+fn dword(k: &Key, value: PCWSTR) -> Option<u32> {
+    let (mut v, mut size) = (0u32, 4u32);
+    let r = unsafe { RegGetValueW(k.0, None, value, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut size)) };
+    (r == ERROR_SUCCESS).then_some(v)
+}
+
+/// Il nome che l'app dello Store si dà, se Windows lo sa dire.
+fn package_title(package: &str) -> Option<String> {
+    const REPO: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    // La cartella ha il nome completo: nome_versione_processore__editore
+    let (name, publisher) = package.split_once('_')?;
+    let repo = open(HKEY_CURRENT_USER, REPO, KEY_READ)?;
+    let full = subkeys(&repo).into_iter().find(|f| f.split_once('_').is_some_and(|x| x.0 == name) && f.ends_with(&format!("_{publisher}")))?;
+    let k = open(HKEY_CURRENT_USER, &format!("{REPO}\\{full}"), KEY_READ)?;
+    let mut b = [0u16; 1024];
+    let mut size = (b.len() * 2) as u32;
+    unsafe { RegGetValueW(k.0, None, w!("DisplayName"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut _), Some(&mut size)) }.ok().ok()?;
+    let mut text = from_wide(&b);
+    if text.starts_with('@') {
+        let w = wide(&text);
+        let mut out = [0u16; 512];
+        unsafe { SHLoadIndirectString(PCWSTR(w.as_ptr()), &mut out, None) }.ok()?;
+        text = from_wide(&out);
+    }
+    Some(text).filter(|t| !t.is_empty() && !t.starts_with("ms-resource:"))
+}
+
+/// Le app dello Store che chiedono di partire con Windows. Il nome è "pacchetto\compito".
 fn store() -> Vec<Entry> {
-    const BASE: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\SystemAppData";
-    let Some(base) = open(HKEY_CURRENT_USER, BASE, KEY_READ) else { return vec![] };
+    let Some(base) = open(HKEY_CURRENT_USER, STORE_DATA, KEY_READ) else { return vec![] };
     let mut out = vec![];
     for package in subkeys(&base) {
-        let Some(k) = open(HKEY_CURRENT_USER, &format!("{BASE}\\{package}"), KEY_READ) else { continue };
+        let Some(k) = open(HKEY_CURRENT_USER, &format!("{STORE_DATA}\\{package}"), KEY_READ) else { continue };
         for task in subkeys(&k) {
-            let Some(t) = open(HKEY_CURRENT_USER, &format!("{BASE}\\{package}\\{task}"), KEY_READ) else { continue };
-            let (mut state, mut size) = (0u32, 4u32);
-            if unsafe { RegGetValueW(t.0, None, w!("State"), RRF_RT_REG_DWORD, None, Some(&mut state as *mut u32 as *mut _), Some(&mut size)) } != ERROR_SUCCESS || state > 5 { continue; }
+            let Some(t) = open(HKEY_CURRENT_USER, &format!("{STORE_DATA}\\{package}\\{task}"), KEY_READ) else { continue };
+            // 0 e 1 spenta, 2 accesa, 3 e 4 decise da chi amministra il PC
+            let Some(state) = dword(&t, w!("State")).filter(|&s| s <= 4) else { continue };
             // "Microsoft.SkypeApp_kzf8qxf38zg5c": di chi è, e come si chiama
             let id = package.split('_').next().unwrap_or(&package);
-            let (by, shown) = id.split_once('.').unwrap_or(("", id));
+            let (by, short) = id.split_once('.').unwrap_or(("", id));
             let by = if by.chars().all(|c| c.is_ascii_hexdigit()) { "" } else { by };
-            out.push(Entry { place: Place::Store, name: task.clone(), shown: shown.to_string(), file: None, by: by.to_string(), signed: true, impact: Impact::Unknown, on: state == 2 || state == 4, fixed: false, icon: 0 });
+            let shown = package_title(&package).unwrap_or_else(|| short.to_string());
+            out.push(Entry { place: Place::Store, name: format!("{package}\\{task}"), shown, file: None, by: by.to_string(), signed: true, impact: Impact::Unknown, on: state == 2 || state == 4, fixed: state >= 3, icon: 0 });
         }
     }
     out
+}
+
+/// Scrive lo stesso stato che scrive Gestione attività. Vale solo per l'utente, senza permessi.
+fn set_store(name: &str, on: bool) -> bool {
+    let Some(k) = open(HKEY_CURRENT_USER, &format!("{STORE_DATA}\\{name}"), KEY_QUERY_VALUE | KEY_SET_VALUE) else { return false };
+    if dword(&k, w!("State")).is_none_or(|s| s >= 3) { return false; }
+    let state: u32 = if on { 2 } else { 1 };
+    unsafe { RegSetValueExW(k.0, w!("State"), None, REG_DWORD, Some(&state.to_le_bytes())) == ERROR_SUCCESS }
 }
 
 /// Il nome dentro la firma del file, se la firma regge.
@@ -353,6 +390,7 @@ pub fn scan(out: Shared, done: fn()) {
 /// Accende o spegne una voce. Quelle di tutto il PC le cambia una copia del programma a cui Windows dà il permesso.
 /// Si usa da un thread a parte: può aspettare che l'utente risponda.
 pub fn change(p: Place, name: &str, on: bool) -> bool {
+    if p == Place::Store { return set_store(name, on); }
     if !p.machine() { return set(p, name, on); }
     let Ok(exe) = std::env::current_exe() else { return false };
     let code = Place::ALL.iter().position(|&x| x == p).unwrap_or(0);

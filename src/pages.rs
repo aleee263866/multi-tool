@@ -90,7 +90,7 @@ pub enum Cmd {
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, ClearPhone, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
     Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
-    Startup(crate::startup::Place, String, bool), StartupSettings, UpgradeSearch, Upgrade,
+    Startup(crate::startup::Place, String, bool), UpgradeSearch, Upgrade,
     YtWave(String), YtWatch(String), YtClose, YtPiece(f64, f64),
     ShowLook, ShowFiles, CopyPhoto(Arc<phone::Photo>), SavePhotos(Vec<Arc<phone::Photo>>), DropPhoto(Arc<phone::Photo>),
 }

@@ -370,12 +370,6 @@ pub fn open_url(u: &str) {
     unsafe { ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
 }
 
-/// Una pagina delle Impostazioni di Windows.
-pub fn open_settings(page: &str) {
-    let w = wide(format!("ms-settings:{page}"));
-    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) };
-}
-
 pub fn is_url(u: &str) -> bool {
     let l = u.to_lowercase();
     (l.starts_with("https://") || l.starts_with("http://")) && u.len() > 10 && !u.contains(char::is_whitespace)

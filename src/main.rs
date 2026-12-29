@@ -911,7 +911,6 @@ fn exec(h: HWND, c: Cmd) {
                 job::wake(false, AVVIO);
             });
         }
-        Cmd::StartupSettings => win::open_settings("startupapps"),
         Cmd::UpgradeSearch => {
             let Some(out) = with(|a| { *a.upgrades.lock().unwrap() = Default::default(); a.upgrades.clone() }) else { return };
             start(APPS, move |j| winget::search(j, out));
