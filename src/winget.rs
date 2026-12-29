@@ -83,6 +83,21 @@ pub fn parse(lines: &[String]) -> (Vec<Found>, usize) {
     (out, hidden)
 }
 
+/// Quelli che winget ha già detto di non poter aggiornare: "codice, tabulazione, versione". Non si mostrano più,
+/// finché non esce una versione diversa.
+fn cant_file() -> PathBuf { win::local_data().join("non-aggiornabili.txt") }
+fn key(id: &str, new: &str) -> String { format!("{id}\t{new}") }
+fn remember(id: &str, new: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(cant_file()) { let _ = writeln!(f, "{}", key(id, new)); }
+}
+/// Toglie quelli ricordati e dice quanti erano.
+fn without(found: &mut Vec<Found>, cant: &str) -> usize {
+    let before = found.len();
+    found.retain(|f| !cant.lines().any(|l| l == key(&f.id, &f.new)));
+    before - found.len()
+}
+
 /// Cerca cosa c'è da aggiornare.
 pub fn search(job: &Job, out: Shared) -> job::Res {
     let Some(winget) = exe() else {
@@ -95,11 +110,12 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
     c.args(["upgrade", "--source", "winget", "--accept-source-agreements", "--disable-interactivity"]);
     let mut lines = vec![];
     let (ok, err) = job::run(job, &mut c, |l| lines.push(l.to_string()))?;
-    let (found, hidden) = parse(&lines);
+    let (mut found, mut hidden) = parse(&lines);
     if !ok && found.is_empty() {
         let why = lines.iter().map(|l| shown(l).trim()).filter(|l| l.len() > 8).last().unwrap_or_else(|| err.trim()).to_string();
         return Err(format!("winget non ha risposto: {why}"));
     }
+    hidden += without(&mut found, &std::fs::read_to_string(cant_file()).unwrap_or_default());
     let installed = installed();
     let list = found.into_iter().map(|app| {
         let icon = picture(&installed, &app.name).map_or(0, |f| crate::startup::icon(&f));
@@ -224,11 +240,13 @@ fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32, bool)) ->
     }
 }
 
+const CANT: &str = "winget non può aggiornarlo";
+
 /// I codici di winget (doc/windows/package-manager/winget/returnCodes.md) detti corti: le sue frasi non stanno nella riga.
 fn why(code: u32) -> Option<&'static str> {
     Some(match code {
-        0x8A15002B => "winget non può qui: aggiornalo dal programma",
-        0x8A15008E => "Va disinstallato e reinstallato a mano",
+        // Non c'è niente da fare da qui: si toglie dall'elenco
+        0x8A15002B | 0x8A15008E => CANT,
         0x8A150101 | 0x8A150103 | 0x8A150111 => "È aperto: chiudilo e riprova",
         0x8A150102 => "C'è un'altra installazione: riprova dopo",
         0x8A150105 => "Disco pieno",
@@ -246,7 +264,7 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
     STOP.store(false, Relaxed);
     PAUSE.store(false, Relaxed);
     let set = |id: &str, s: Status| if let Some(r) = st.lock().unwrap().list.iter_mut().flatten().find(|r| r.app.id == id) { r.status = s; };
-    let (mut done, mut failed, mut n) = (0, 0, 0);
+    let (mut done, mut failed, mut gone, mut n) = (0, 0, 0, 0);
     loop {
         let (next, waiting) = {
             let l = st.lock().unwrap();
@@ -269,11 +287,19 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
             Ok(()) => { done += 1; set(&id, Status::Done); }
             // In pausa resta in coda; annullato o fermato no
             Err(e) if e == job::CANCELLED => set(&id, if PAUSE.load(Relaxed) && !STOP.load(Relaxed) && !SKIP.load(Relaxed) { Status::Waiting } else { Status::Idle }),
+            Err(e) if e == CANT => {
+                gone += 1;
+                let mut l = st.lock().unwrap();
+                if let Some(list) = l.list.as_mut() {
+                    if let Some(at) = list.iter().position(|r| r.app.id == id) { remember(&id, &list.remove(at).app.new); l.hidden += 1; }
+                }
+            }
             Err(e) => { failed += 1; set(&id, Status::Failed(e)); }
         }
     }
     let mut t = match done { 1 => "1 programma aggiornato".to_string(), n => format!("{n} programmi aggiornati") };
     if failed > 0 { t += &format!(", {failed} non riusciti"); }
+    if gone > 0 { t += &format!(". Tolti dall'elenco quelli che winget non può aggiornare: {gone}"); }
     Ok((t, vec![]))
 }
 
@@ -340,8 +366,16 @@ mod tests {
     #[test]
     fn errori_in_parole_corte() {
         // -1978335189, come lo dà il processo
-        assert!(why(-1978335189i32 as u32).unwrap().contains("dal programma"));
+        assert_eq!(why(-1978335189i32 as u32), Some(CANT));
         assert!(why(1).is_none());
+    }
+    #[test]
+    fn quelli_che_winget_non_puo_non_si_mostrano() {
+        let f = |id: &str, new: &str| Found { name: id.into(), id: id.into(), have: "1".into(), new: new.into() };
+        let mut l = vec![f("Epic", "2"), f("Git", "3"), f("Epic2", "2")];
+        assert_eq!(without(&mut l, "Epic\t2\nGit\t2\n"), 1);
+        // Di Git è uscita una versione diversa: si riprova
+        assert_eq!(l.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["Git", "Epic2"]);
     }
     #[test]
     fn avanzamento_di_winget() {
