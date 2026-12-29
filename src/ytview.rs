@@ -1,5 +1,5 @@
-//! Il video di YouTube dentro la pagina, per scegliere il pezzo guardandolo. Senza Edge: yt-dlp dà l'indirizzo di una
-//! copia leggera e la apre il lettore di Windows che usa già Taglia, nel suo processo a parte.
+//! Il video di YouTube dentro la pagina, per scegliere il pezzo guardandolo. Senza Edge: yt-dlp scarica
+//! una copia leggera e la apre il lettore di Windows che usa già Taglia, nel suo processo a parte.
 use crate::job::{self, Job};
 use crate::pages::{App, Cmd, TEXT, YOUTUBE};
 use crate::ui::*;
@@ -28,19 +28,19 @@ pub struct View {
     view: (f64, f64),
     /// Si è toccata la barra mentre andava: al rilascio riparte da lì
     resume: bool,
+    /// Il bordo che si sta trascinando: se ne vede il fotogramma, ma il cursore resta dov'è
+    peek: Option<f64>,
     /// Premuto spazio
     pub toggle: bool,
     /// Il lettore ha mostrato quello che gli si era chiesto
     shown: bool,
     /// Quando si è chiesto l'ultimo fotogramma, per non chiederne troppi trascinando
     asked: Option<std::time::Instant>,
-    /// Il lettore non l'ha aperto in diretta: se ne sta usando una copia scaricata
-    pub retried: bool,
 }
 
 impl View {
     pub fn new(url: String) -> View {
-        View { url, found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, toggle: false, shown: false, asked: None, retried: false }
+        View { url, found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, peek: None, toggle: false, shown: false, asked: None }
     }
     /// Il lettore è stato fermato o chiuso da fuori: la prossima volta si riparte da qui.
     /// Avanti o indietro con le frecce: se andava, va avanti da lì.
@@ -56,27 +56,20 @@ impl View {
 
 const FORMAT: &str = "18/b[height<=480][acodec!=none][vcodec^=avc1][protocol^=http]";
 
-/// Il lettore non ha aperto un video in diretta: fino alla chiusura si scarica subito la copia
-pub static STREAM_BAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Dove sta la copia scaricata quando il lettore non apre il video in diretta
+/// Dove sta la copia da guardare
 pub fn copy_dir() -> PathBuf { job::tools_dir().join("appunti").join("video") }
 pub fn drop_copy() { let _ = std::fs::remove_dir_all(copy_dir()); }
 
-/// Chiede a yt-dlp l'indirizzo della copia a 360p con l'audio dentro. Con `copy` la scarica: più lento, ma il lettore
-/// apre sempre un file e dentro ci si sposta subito.
-pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>, copy: bool) -> job::Res {
+/// Scarica con yt-dlp la copia a 360p con l'audio dentro. In diretta il lettore di Windows spesso non la apre; da un
+/// file invece va sempre, e ci si sposta subito.
+pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>) -> job::Res {
     job::need_youtube(job)?;
-    job.set(-1.0, "Apro il video...");
+    job.set(-1.0, "Cerco il video su YouTube...");
+    drop_copy();
+    std::fs::create_dir_all(copy_dir()).map_err(|e| format!("Non riesco a scrivere sul disco: {e}"))?;
     let mut c = job::tool("yt-dlp.exe");
-    c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "-f", FORMAT, "--print", "%(duration)s", "--print", "%(title)s"]);
-    if copy {
-        drop_copy();
-        std::fs::create_dir_all(copy_dir()).map_err(|e| format!("Non riesco a scrivere sul disco: {e}"))?;
-        c.args(["--print", "after_move:filepath", "--newline", "--progress", "--progress-template", "download:@P|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s", "-o", "%(id)s.%(ext)s", "-P"]).arg(copy_dir());
-    } else {
-        c.args(["--print", "urls"]);
-    }
+    c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "-f", FORMAT, "--print", "%(duration)s", "--print", "%(title)s", "--print", "after_move:filepath"]);
+    c.args(["--newline", "--progress", "--progress-template", "download:@P|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s", "-o", "%(id)s.%(ext)s", "-P"]).arg(copy_dir());
     c.arg("--").arg(&url);
     let mut lines = vec![];
     let (ok, err) = job::run(job, &mut c, |l| match l.strip_prefix("@P|") {
@@ -85,7 +78,7 @@ pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>, copy: bool
             let Ok(pc) = v[0].trim_end_matches('%').trim().parse::<f32>() else { return };
             let byte = |n: usize| v.get(n).and_then(|s| s.parse::<f64>().ok()).filter(|b| *b > 0.0);
             let size = match (byte(1), byte(2)) { (Some(d), Some(all)) => format!(", {} di {}", job::megabytes(d), job::megabytes(all)), _ => String::new() };
-            job.set(pc / 100.0, format!("Scarico una copia leggera da guardare: {pc:.0}%{size}"))
+            job.set(pc / 100.0, format!("Preparo una copia leggera da guardare: {pc:.0}%{size}"))
         }
         None => lines.push(l.to_string()),
     })?;
@@ -100,7 +93,7 @@ pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>, copy: bool
 fn parse(l: &[String]) -> Option<Stream> {
     let [secs, title, address] = l else { return None };
     let secs: f64 = secs.parse().ok().filter(|s| *s > 0.5)?;
-    (address.starts_with("https://") || PathBuf::from(address).is_file()).then(|| Stream { address: address.clone(), title: title.clone(), secs })
+    (!address.is_empty()).then(|| Stream { address: address.clone(), title: title.clone(), secs })
 }
 
 /// Quello che si è premuto sotto la barra.
@@ -144,7 +137,7 @@ impl App {
             let a = r(b.x, b.y + 42.0, b.w, 220.0);
             self.ui.card(a);
             let st = self.jobs[YOUTUBE].state();
-            let text = if st.running || st.error { st.text.clone() } else { "Apro il video...".into() };
+            let text = if st.running || st.error { st.text.clone() } else { "Cerco il video su YouTube...".into() };
             self.ui.para(r(a.x + 24.0, a.y + 90.0, a.w - 48.0, 100.0), &text, 14.0, if st.error { th.text } else { th.muted });
             if st.running { self.spin = true; self.ui.progress(r(a.x + 24.0, a.y + 150.0, a.w - 48.0, 6.0), st.progress); }
             self.yt = Some(v);
@@ -172,10 +165,12 @@ impl App {
             (v.placed, v.until, v.resume) = (v.playing, to, false);
         };
         let hold = |v: &mut View| {
-            v.placed = play::start(&file, v.pos, s.secs, Some(at), true);
+            v.placed = play::start(&file, v.peek.unwrap_or(v.pos), s.secs, Some(at), true);
             v.shown = false;
             (v.playing, v.asked) = (false, Some(std::time::Instant::now()));
         };
+        // Lasciato il bordo si torna a vedere il punto del cursore
+        if v.peek.is_some() && !self.ui.dragging() { v.peek = None; v.placed = false; }
         if v.playing {
             if let Some(t) = play::at() { v.pos = t; }
             // Arrivato in fondo: il lettore resta fermo sull'ultimo fotogramma
@@ -201,9 +196,12 @@ impl App {
             // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
             Waved::Range(f, t) => if (f, t) != (v.from, v.to) {
                 // Si vede il fotogramma del bordo che si sta muovendo
-                v.pos = if f != v.from { f } else { t };
+                let edge = if f != v.from { f } else { t };
                 (v.from, v.to) = (f, t);
                 v.lost();
+                v.peek = Some(edge);
+                // Il cursore si muove solo se il bordo lo raggiunge
+                v.pos = v.pos.clamp(f, t);
             },
             Waved::Cursor(t) => if t != v.pos {
                 v.pos = t;
@@ -259,10 +257,10 @@ mod tests {
     #[test]
     fn risposta_di_ytdlp() {
         let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let s = parse(&l(&["213", "Titolo | strano", "https://x.googlevideo.com/videoplayback?a=1"])).unwrap();
+        let s = parse(&l(&["213", "Titolo | strano", "C:\\copie\\x.mp4"])).unwrap();
         assert!(s.secs == 213.0 && s.title == "Titolo | strano");
         // Una diretta non ha durata
-        assert!(parse(&l(&["NA", "t", "https://x"])).is_none());
+        assert!(parse(&l(&["NA", "t", "x.mp4"])).is_none());
         assert!(parse(&l(&["10", "t"])).is_none());
     }
 }

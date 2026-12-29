@@ -598,17 +598,12 @@ fn close_video() {
     ytview::drop_copy();
 }
 
-/// Il lettore non ha aperto il video di YouTube in diretta: se ne scarica una copia leggera e si apre quella.
+/// Il lettore non ha aperto il video di YouTube.
 fn video_failed() {
-    ytview::STREAM_BAD.store(true, std::sync::atomic::Ordering::Relaxed);
-    let Some(Some((url, out, again))) = with(|a| a.yt.as_mut().map(|v| {
-        v.lost();
-        v.found.lock().unwrap().take();
-        let again = !std::mem::replace(&mut v.retried, true);
-        (v.url.clone(), v.found.clone(), again)
-    })) else { return };
-    if again { return start(YOUTUBE, move |j| ytview::fetch(j, url, out, true)); }
-    with(|a| a.jobs[YOUTUBE].fail("Windows non riesce ad aprire questo video. Scrivi i tempi a mano: il download funziona lo stesso."));
+    with(|a| {
+        if let Some(v) = a.yt.as_mut() { v.lost(); v.found.lock().unwrap().take(); }
+        a.jobs[YOUTUBE].fail("Windows non riesce ad aprire questo video. Scrivi i tempi a mano: il download funziona lo stesso.");
+    });
 }
 
 fn go(h: HWND, page: usize) {
@@ -949,13 +944,10 @@ fn exec(h: HWND, c: Cmd) {
         }
         Cmd::YtWatch(url) => {
             if with(|a| a.jobs[YOUTUBE].running()) == Some(true) { return; }
-            let mut v = ytview::View::new(url.clone());
-            // Se in diretta non è già andata una volta, non si fa aspettare due volte
-            let copy = ytview::STREAM_BAD.load(std::sync::atomic::Ordering::Relaxed);
-            v.retried = copy;
+            let v = ytview::View::new(url.clone());
             let out = v.found.clone();
             with(|a| { a.jobs[YOUTUBE].clear(); a.yt = Some(Box::new(v)); });
-            start(YOUTUBE, move |j| ytview::fetch(j, url, out, copy));
+            start(YOUTUBE, move |j| ytview::fetch(j, url, out));
         }
         Cmd::YtClose => close_video(),
         Cmd::YtPiece(from, to) => {

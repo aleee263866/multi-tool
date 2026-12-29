@@ -2145,7 +2145,10 @@ impl App {
             }
             d.shown = (ta.clone(), tb.clone());
         }
-        if before != (d.from, d.to) { self.jobs[CUT].clear(); if play::on() { self.cmds.push(Cmd::StopPlay); } }
+        if before != (d.from, d.to) {
+            // Il cursore si muove solo se il bordo lo raggiunge: non resta fuori dal pezzo
+            d.cursor = d.cursor.map(|c| c.clamp(d.from, d.to));
+            self.jobs[CUT].clear(); if play::on() { self.cmds.push(Cmd::StopPlay); } }
         let want = (cut::time(d.from), cut::time(d.to));
         if set.is_some() || d.shown.0.is_empty() {
             for (i, t, old) in [("cut-a", &want.0, &ta), ("cut-b", &want.1, &tb)] { if t != old { if let Some(h) = self.ui.edit_handle(id(i, 0)) { set_edit_text(h, t); } } }

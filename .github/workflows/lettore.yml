@@ -18,9 +18,18 @@ jobs:
           key: lettore-${{ hashFiles('Cargo.lock') }}
       - run: rustup target add x86_64-pc-windows-msvc
       - run: cargo build --locked --features beta --target x86_64-pc-windows-msvc
+      - run: cargo test --no-run --locked --target x86_64-pc-windows-msvc
       - name: Lettore vero
         shell: pwsh
         run: |
           $env:LETTORE_APP = (Resolve-Path target/x86_64-pc-windows-msvc/debug/multi-tool.exe).Path
           $env:LETTORE_VIDEO = (Resolve-Path prove/grigio.mp4).Path
+          # La procedura di benvenuto di Windows copre lo schermo
+          Get-Process WWAHost, UserOOBEBroker, WindowsTerminal, CloudExperienceHost* -ErrorAction SilentlyContinue | Stop-Process -Force
+          $foto = Start-Job { Start-Sleep 25; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+            Get-Process | Where-Object MainWindowTitle | ForEach-Object { "FINESTRA $($_.Name) $($_.MainWindowTitle)" }
+            $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $p = New-Object System.Drawing.Bitmap $i, 640, 480; $m = New-Object IO.MemoryStream; $p.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg); 'FOTO ' + [Convert]::ToBase64String($m.ToArray()) }
           cargo test --locked --target x86_64-pc-windows-msvc -- --ignored lettore_vero --nocapture
+          $esito = $LASTEXITCODE; Receive-Job $foto -Wait; exit $esito

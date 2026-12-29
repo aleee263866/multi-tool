@@ -68,9 +68,7 @@ impl App {
             if e.fixed { ui.icon(ic::LOCK_KEYHOLE, q.right() - 44.0, q.y + 19.0, 16.0, th.muted); }
             else if ui.switch(id("av-on", n), q.right() - 58.0, q.y + 15.0, e.on) { flip = Some((e.place, e.name.clone(), !e.on)); }
         });
-        let mut note = "Spegnere non cancella niente: il programma resta e lo riaccendi da qui.".to_string();
-        if shown.iter().any(|&n| list[n].fixed) { note += " Quelli col lucchetto li decide Windows."; }
-        self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), &note, 12.5, 400, th.muted, Align::Left);
+        if shown.iter().any(|&n| list[n].fixed) { self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), "Quelli col lucchetto li decide Windows: da qui non si toccano.", 12.5, 400, th.muted, Align::Left); }
         if let Some((p, n, v)) = flip { self.cmds.push(Cmd::Startup(p, n, v)); }
         if let Some(f) = open { self.cmds.push(Cmd::Reveal(f)); }
     }

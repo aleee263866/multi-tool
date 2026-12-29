@@ -174,16 +174,24 @@ mod tests {
             let ended = || GOT.with(|g| g.borrow().iter().filter(|x| x.0 == WM_PLAY_END).map(|x| (x.1, x.2)).collect::<Vec<_>>());
             let mut wrong = vec![];
             let mut check = |what: &str, ok: bool, more: String| { println!("{} {what}: {more}", if ok { "ok  " } else { "MALE" }); if !ok { wrong.push(what.to_string()); } };
-            let t = say(3.0, 100.0, true); pump(4.0);
+            let t = say(3.0, 100.0, true);
+            let began = Instant::now();
+            while last(t).is_none() && began.elapsed().as_secs() < 20 { pump(0.05); }
+            println!("aperto in {:.1} s", began.elapsed().as_secs_f32());
+            pump(0.7);
             check("primo fotogramma, da fermo", (seen() - 3.0).abs() < 2.5, format!("{:.1}, {:?}", seen(), last(t)));
             let t = say(3.0, 100.0, false); pump(2.5);
             check("play", last(t).is_some_and(|x| x > 4.0), format!("{:.1}, {:?}", seen(), last(t)));
             let t = say(-1.0, 0.0, true); pump(0.5); let a = seen(); pump(1.5);
-            check("pausa", (a - seen()).abs() < 0.6 && last(t).is_none(), format!("{a:.1} {:.1}", seen()));
+            check("pausa", (a - seen()).abs() < 0.6 && last(t).is_some(), format!("{a:.1} {:.1}", seen()));
             // Trascinando: tanti ordini uno sull'altro
-            for n in 0..40 { say(10.0 + n as f64 * 2.0, 100.0, true); pump(0.03); }
-            pump(1.5);
-            check("trascinando", (seen() - 88.0).abs() < 2.5, format!("{:.1}", seen()));
+            let mut t = 0;
+            for n in 0..40 { t = say(10.0 + n as f64 * 2.0, 100.0, true); pump(0.03); }
+            let began = Instant::now();
+            while last(t).is_none() && began.elapsed().as_secs() < 4 { pump(0.02); }
+            let took = began.elapsed().as_secs_f32();
+            pump(0.5);
+            check("trascinando", took < 2.0 && (seen() - 88.0).abs() < 2.5, format!("{:.1}, dopo {took:.2} s", seen()));
             let t = say(30.0, 100.0, false); pump(2.0);
             check("play dopo aver trascinato", last(t).is_some_and(|x| x > 30.5), format!("{:.1}, {:?}", seen(), last(t)));
             // Il fondo del video: qui si piantava
@@ -231,6 +239,8 @@ thread_local! {
     static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Quante volte lo si è riaperto di fila perché non rispondeva
     static REBUILT: Cell<u32> = const { Cell::new(0) };
+    /// Ha dato errore spostandosi: si riapre appena usciti da lui, mai da dentro un suo avviso
+    static BROKEN: Cell<bool> = const { Cell::new(false) };
     static VIEW: Cell<isize> = const { Cell::new(0) };
     static FILE: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
 }
@@ -255,7 +265,7 @@ fn seek() {
         // Mai proprio in fondo: lì il lettore considera finito il video e poi non risponde più
         let end = p.GetDuration(&GUID::zeroed()).map_or(f64::MAX, |v| ticks(&v));
         let to = o.from.min(end - 0.3).max(0.0);
-        if p.SetPosition(&GUID::zeroed(), &PROPVARIANT::from((to * 1e7) as i64)).is_ok() { BUSY.with(|b| b.set(true)); } else { rebuild(); }
+        if p.SetPosition(&GUID::zeroed(), &PROPVARIANT::from((to * 1e7) as i64)).is_ok() { BUSY.with(|b| b.set(true)); } else { BROKEN.with(|b| b.set(true)); }
     }
 }
 
@@ -283,7 +293,7 @@ impl IMFPMediaPlayerCallback_Impl for Events_Impl {
         // Se non riescono la pausa o il primo fotogramma in anticipo, il video va lo stesso
         if e.hrEvent.is_err() && e.eEventType == MFP_EVENT_TYPE_PAUSE { return; }
         if e.eEventType == MFP_EVENT_TYPE_FRAME_STEP { return framed(); }
-        if e.hrEvent.is_err() && e.eEventType == MFP_EVENT_TYPE_POSITION_SET { return rebuild(); }
+        if e.hrEvent.is_err() && e.eEventType == MFP_EVENT_TYPE_POSITION_SET { return BROKEN.with(|b| b.set(true)); }
         if e.hrEvent.is_err() || e.eEventType == MFP_EVENT_TYPE_ERROR { return tell(WM_PLAY_END, 0, 1); }
         let step = STEP.with(|s| s.get());
         let order = TODO.with(|t| t.get());
@@ -377,6 +387,7 @@ pub fn serve() {
                         STEP.with(|s| s.set(Step::Still));
                         answered();
                         if let Some(p) = player() { pause(&p); }
+                        let _ = PostThreadMessageW(me, SHOW_STILL, WPARAM(0), LPARAM(0));
                     }
                     continue;
                 }
@@ -407,12 +418,9 @@ unsafe fn put(main: HWND, view: HWND, [x, y, w, h]: [i32; 4]) {
 /// Dice al programma a che punto siamo e si ferma alla fine del pezzo.
 unsafe fn watch(main: HWND, view: HWND) {
     let step = STEP.with(|s| s.get());
-    // Un file sta sul disco, un indirizzo deve arrivare dalla rete
-    let far = FILE.with(|f| f.borrow().to_string_lossy().starts_with("http"));
-    if SINCE.with(|s| s.get()).is_some_and(|t| t.elapsed().as_secs_f32() > if far { 15.0 } else { 3.0 }) {
-        // Aprire il file può voler dire aspettare il disco: lì si ha più pazienza
-        if OPEN.with(|o| o.get()) || SINCE.with(|s| s.get()).is_some_and(|t| t.elapsed().as_secs() > 15) { return rebuild(); }
-    }
+    // Aprire il file può voler dire aspettare il disco: lì si ha più pazienza
+    let wait = if OPEN.with(|o| o.get()) { 3.0 } else { 15.0 };
+    if BROKEN.with(|b| b.replace(false)) || SINCE.with(|s| s.get()).is_some_and(|t| t.elapsed().as_secs_f32() > wait) { return rebuild(); }
     if step != Step::Playing && step != Step::Shown { return; }
     let (Some(p), Some(o)) = (player(), TODO.with(|t| t.get())) else { return };
     let Some(t) = p.GetPosition(&GUID::zeroed()).ok().map(|v| ticks(&v)) else { return };
