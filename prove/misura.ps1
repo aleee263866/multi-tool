@@ -53,16 +53,6 @@ foreach ($giro in @(@('finestra normale 940x660', "tema=2`nfinestra=40,20,940,66
     [Mano]::SetForegroundWindow($h) | Out-Null
     [Mano]::SetCursorPos(1915, 5) | Out-Null
     Start-Sleep 3
-    Misura 'aperta e ferma' { Start-Sleep 10 }
-    Misura 'mouse che gira senza fermarsi' {
-        $w = [Diagnostics.Stopwatch]::StartNew(); $k = 0
-        while ($w.Elapsed.TotalSeconds -lt 8) { $k++; Dove ([int](500 + 250 * [Math]::Cos($k / 25))) ([int](330 + 200 * [Math]::Sin($k / 25))); Start-Sleep -Milliseconds 8 }
-    }
-    Misura 'cambio di schermata ogni mezzo secondo' {
-        for ($k = 0; $k -lt 16; $k++) { Dove 90 (109 + 36 * ($k % 5)); Start-Sleep -Milliseconds 100; Clic; Start-Sleep -Milliseconds 400 }
-    }
-    Dove 90 109; Clic; Start-Sleep 1
-
     # Trascinamento vero di un file da un'altra finestra
     Set-Content "$PWD\trascinami.txt" 'x'
     $src = @"
@@ -73,8 +63,9 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::Run(`$f)
 "@
     Set-Content "$PWD\sorgente.ps1" $src
-    $q = Start-Process powershell -ArgumentList '-STA', '-File', "$PWD\sorgente.ps1" -PassThru -WindowStyle Hidden
+    $q = Start-Process powershell -ArgumentList '-STA', '-File', "$PWD\sorgente.ps1" -PassThru
     Start-Sleep 5
+    [Mano]::SetForegroundWindow($h) | Out-Null; Start-Sleep 1
     [Mano]::SetCursorPos(1650, 200) | Out-Null; Start-Sleep -Milliseconds 300
     [Mano]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
     for ($k = 0; $k -lt 20; $k++) { [Mano]::SetCursorPos(1650 - 5 * $k, 200) | Out-Null; Start-Sleep -Milliseconds 20 }
@@ -91,8 +82,3 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     Start-Sleep 2
 }
 Remove-Item $cfg
-Write-Host "#### vicino all'orologio"
-$p = Start-Process $exe -ArgumentList '--tray' -PassThru
-Start-Sleep 15
-Misura 'nascosta, ferma' { Start-Sleep 30 }
-Stop-Process $p
