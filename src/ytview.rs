@@ -52,14 +52,20 @@ pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>, copy: bool
     if copy {
         drop_copy();
         std::fs::create_dir_all(copy_dir()).map_err(|e| format!("Non riesco a scrivere sul disco: {e}"))?;
-        c.args(["--print", "after_move:filepath", "--newline", "--progress", "--progress-template", "download:@P|%(progress._percent_str)s", "-o", "%(id)s.%(ext)s", "-P"]).arg(copy_dir());
+        c.args(["--print", "after_move:filepath", "--newline", "--progress", "--progress-template", "download:@P|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s", "-o", "%(id)s.%(ext)s", "-P"]).arg(copy_dir());
     } else {
         c.args(["--print", "urls"]);
     }
     c.arg("--").arg(&url);
     let mut lines = vec![];
     let (ok, err) = job::run(job, &mut c, |l| match l.strip_prefix("@P|") {
-        Some(p) => if let Ok(p) = p.trim().trim_end_matches('%').parse::<f32>() { job.set(p / 100.0, format!("Scarico una copia leggera da guardare: {p:.0}%")) },
+        Some(p) => {
+            let v: Vec<&str> = p.split('|').map(str::trim).collect();
+            let Ok(pc) = v[0].trim_end_matches('%').trim().parse::<f32>() else { return };
+            let byte = |n: usize| v.get(n).and_then(|s| s.parse::<f64>().ok()).filter(|b| *b > 0.0);
+            let size = match (byte(1), byte(2)) { (Some(d), Some(all)) => format!(", {} di {}", job::megabytes(d), job::megabytes(all)), _ => String::new() };
+            job.set(pc / 100.0, format!("Scarico una copia leggera da guardare: {pc:.0}%{size}"))
+        }
         None => lines.push(l.to_string()),
     })?;
     match parse(&lines) {
@@ -76,7 +82,39 @@ fn parse(l: &[String]) -> Option<Stream> {
     (address.starts_with("https://") || PathBuf::from(address).is_file()).then(|| Stream { address: address.clone(), title: title.clone(), secs })
 }
 
+/// Quello che si è premuto sotto la barra, e dove scrivere inizio e fine.
+pub struct Transport { pub play: bool, pub skip: f64, pub set_in: bool, pub set_out: bool, pub start: R, pub end: R }
+
 impl App {
+    /// Sotto la barra, uguale per video e audio: a sinistra l'inizio, al centro il play, a destra la fine.
+    pub(crate) fn transport(&mut self, b: R, y: f32, playing: bool) -> Transport {
+        let cx = b.x + b.w / 2.0;
+        let play = self.ui.primary(id("tr-play", 0), r(cx - 30.0, y, 60.0, 40.0), "", None, true);
+        let white = self.ui.th.on_acc;
+        self.ui.icon(if playing { ic::PAUSE } else { ic::PLAY }, cx - 9.0, y + 11.0, 18.0, white);
+        let back = self.ui.icon_button(id("tr-back", 0), r(cx - 76.0, y + 2.0, 36.0, 36.0), ic::REWIND, true);
+        let on = self.ui.icon_button(id("tr-on", 0), r(cx + 40.0, y + 2.0, 36.0, 36.0), ic::FAST_FORWARD, true);
+        let w = 124.0;
+        let set_in = self.ui.button(id("tr-in", 0), r(b.x, y + 2.0, w, 36.0), "Inizia qui", Some(ic::ARROW_LEFT_TO_LINE));
+        let set_out = self.ui.button(id("tr-out", 0), r(b.right() - w, y + 2.0, w, 36.0), "Finisci qui", Some(ic::ARROW_RIGHT_TO_LINE));
+        Transport {
+            play, set_in, set_out,
+            skip: if back { -5.0 } else if on { 5.0 } else { 0.0 },
+            start: r(b.x + w + 8.0, y + 2.0, 92.0, 36.0),
+            end: r(b.right() - w - 100.0, y + 2.0, 92.0, 36.0),
+        }
+    }
+
+    /// Sotto la barra: i tempi di riferimento.
+    pub(crate) fn ruler(&mut self, a: R, view: (f64, f64)) {
+        let c = self.ui.th.muted;
+        for k in 0..5 {
+            let t = view.0 + view.1 * k as f64 / 4.0;
+            let (x, al) = match k { 0 => (a.x, Align::Left), 4 => (a.right() - 80.0, Align::Right), _ => (a.x + a.w * k as f32 / 4.0 - 40.0, Align::Center) };
+            self.ui.text(r(x, a.y, 80.0, a.h), &cut::time(t), 12.0, 400, c, al);
+        }
+    }
+
     /// La pagina YouTube mentre si guarda il video.
     pub fn viewer(&mut self, b: R) {
         let th = self.ui.th;
@@ -96,7 +134,7 @@ impl App {
         if v.to <= v.from { (v.from, v.to) = (0.0, s.secs); }
         self.ui.path_text(r(b.x, b.y - 4.0, b.w - 130.0, 34.0), &s.title, 14.0, th.text);
         // Il video, in 16:9, quanto ci sta
-        let h = (b.h - 176.0).max(150.0).min(b.w * 9.0 / 16.0);
+        let h = (b.h - 300.0).max(150.0).min(b.w * 9.0 / 16.0);
         let w = (h * 16.0 / 9.0).min(b.w);
         let video = r(b.x + (b.w - w) / 2.0, b.y + 38.0, w, h);
         self.ui.fill(video, 0x000000);
@@ -115,24 +153,28 @@ impl App {
         } else if !v.placed && !self.ui.dragging() {
             v.placed = play::start(&file, v.pos, s.secs, Some(at), true);
         }
-        let mut y = video.bottom() + 12.0;
-        let bar = r(b.x + 12.0, y, b.w - 24.0, 28.0);
-        self.ui.round(bar, 6.0, Some(th.card), None);
+        let mut y = video.bottom() + 24.0;
+        let bar = r(b.x + 14.0, y, b.w - 28.0, 44.0);
+        self.ui.round(bar, 6.0, Some(th.card), Some((th.line, 1.0)));
+        for k in 1..20 { self.ui.fill(r(bar.x + bar.w * k as f32 / 20.0, bar.y + if k % 5 == 0 { 12.0 } else { 17.0 }, 1.0, if k % 5 == 0 { 20.0 } else { 10.0 }), th.line); }
         let mut whole = (0.0, s.secs);
-        match self.ui.wave("yv", bar, s.secs, &mut whole, v.from, v.to, false) {
+        match self.ui.wave("yv", bar, s.secs, &mut whole, v.from, v.to, false, v.pos) {
             Waved::Range(f, t) => {
                 // Si vede il fotogramma del bordo che si sta muovendo
                 v.pos = if f != v.from { f } else { t };
                 (v.from, v.to) = (f, t);
                 v.lost();
             }
-            Waved::Cursor(t) => { v.pos = t; v.lost(); }
+            Waved::Cursor(t) => { if t != v.pos { v.pos = t; v.lost(); } }
             Waved::None => {}
         }
-        self.ui.fill(r(bar.x + bar.w * (v.pos / s.secs) as f32 - 1.0, bar.y - 4.0, 2.0, bar.h + 8.0), th.text);
-        y += 40.0;
-        let label = if v.playing { "Pausa" } else { "Play" };
-        if self.ui.primary(id("yv-play", 0), r(b.x, y, 108.0, 36.0), label, Some(if v.playing { ic::SQUARE } else { ic::PLAY }), true) {
+        y += bar.h + 6.0;
+        self.ruler(r(bar.x, y, bar.w, 18.0), whole);
+        y += 28.0;
+        let t = self.transport(b, y, v.playing);
+        self.ui.text(t.start, &cut::time(v.from), 15.0, 600, th.text, Align::Center);
+        self.ui.text(t.end, &cut::time(v.to), 15.0, 600, th.text, Align::Center);
+        if t.play {
             if v.playing {
                 play::stop();
                 v.lost();
@@ -142,23 +184,25 @@ impl App {
                 (v.placed, v.until) = (v.playing, s.secs);
             }
         }
-        self.ui.text(r(b.x + 120.0, y, 150.0, 36.0), &format!("{} di {}", cut::time(v.pos), cut::time(s.secs)), 13.0, 400, th.muted, Align::Left);
-        let mut x = b.x + 274.0;
-        let (c, n) = self.btn(id("yv-in", 0), x, y, 36.0, "Inizia qui", None);
-        if c { v.from = v.pos; if v.to <= v.from + 0.1 { v.to = s.secs; } }
-        x = n + 8.0;
-        let (c, _) = self.btn(id("yv-out", 0), x, y, 36.0, "Finisci qui", None);
-        if c { v.to = v.pos; if v.from >= v.to - 0.1 { v.from = 0.0; } }
-        y += 48.0;
-        self.ui.text(r(b.x, y, 200.0, 36.0), &format!("Pezzo: da {} a {}", cut::time(v.from), cut::time(v.to)), 14.0, 600, th.text, Align::Left);
-        let (c, n) = self.btn(id("yv-again", 0), b.x + 232.0, y, 36.0, "Riascolta il pezzo", None);
-        if c {
+        if t.skip != 0.0 {
+            v.pos = (v.pos + t.skip).clamp(0.0, s.secs);
+            if v.playing {
+                v.playing = play::start(&file, v.pos, s.secs, Some(at), false);
+                (v.placed, v.until) = (v.playing, s.secs);
+            } else { v.lost(); }
+        }
+        if t.set_in { v.from = v.pos; if v.to <= v.from + 0.1 { v.to = s.secs; } }
+        if t.set_out { v.to = v.pos; if v.from >= v.to - 0.1 { v.from = 0.0; } }
+        y += 52.0;
+        self.ui.text(r(b.x, y, b.w / 2.0, 36.0), &format!("Pezzo scelto: {}", cut::time(v.to - v.from)), 14.0, 400, th.muted, Align::Left);
+        if self.ui.button(id("yv-again", 0), r(b.right() - 170.0, y, 170.0, 36.0), "Guarda il pezzo", Some(ic::PLAY)) {
             v.pos = v.from;
             v.playing = play::start(&file, v.from, v.to, Some(at), false);
             (v.placed, v.until) = (v.playing, v.to);
         }
+        y += 46.0;
         let label = if self.cfg.yt_audio == 1 { "Scarica l'audio" } else if self.cfg.yt_audio == TEXT { "Usa questi tempi" } else { "Scarica il video" };
-        if self.ui.primary(id("yv-get", 0), r((n + 8.0).max(b.right() - 180.0), y, 180.0, 36.0), label, Some(ic::DOWNLOAD), true) { self.cmds.push(Cmd::YtPiece(v.from, v.to)); }
+        if self.ui.primary(id("yv-get", 0), r(b.x, y, b.w, 42.0), label, Some(ic::DOWNLOAD), true) { self.cmds.push(Cmd::YtPiece(v.from, v.to)); }
         self.yt = Some(v);
     }
 }

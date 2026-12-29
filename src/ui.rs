@@ -1124,7 +1124,8 @@ impl Ui {
     /// L'onda (o la striscia dei fotogrammi) con il pezzo scelto: due bordi da trascinare, il pezzo che si sposta
     /// intero, un clic per mettere il cursore. Con `zoom` la rotella ingrandisce. Il contenuto lo disegna chi chiama,
     /// prima, secondo `view` (inizio e durata di quello che si vede).
-    pub fn wave(&mut self, name: &str, a: R, secs: f64, view: &mut (f64, f64), from: f64, to: f64, zoom: bool) -> Waved {
+    #[allow(clippy::too_many_arguments)]
+    pub fn wave(&mut self, name: &str, a: R, secs: f64, view: &mut (f64, f64), from: f64, to: f64, zoom: bool, pos: f64) -> Waved {
         let th = self.th;
         let mut out = Waved::None;
         if view.1 <= 0.0 || view.1 > secs { *view = (0.0, secs); }
@@ -1147,47 +1148,62 @@ impl Ui {
         }
         let (l, rr) = (x(from).clamp(a.x, a.right()), x(to).clamp(a.x, a.right()));
         if rr > l { self.fill(r(l, a.y, rr - l, 3.0), th.acc); self.fill(r(l, a.bottom() - 3.0, rr - l, 3.0), th.acc); }
-        let (body, ids) = (id(name, 2), [id(name, 0), id(name, 1)]);
+        let (body, grip, ids) = (id(name, 2), id(name, 4), [id(name, 0), id(name, 1)]);
         for (n, (i, t)) in ids.into_iter().zip([from, to]).enumerate() {
-            let hx = if n == 0 { x(t) - 12.0 } else { x(t) };
-            let shown = hx > a.x - 13.0 && hx < a.right() + 1.0;
-            let h = r(hx, a.y, 12.0, a.h);
+            let hx = if n == 0 { x(t) - 14.0 } else { x(t) };
+            let shown = hx > a.x - 15.0 && hx < a.right() + 1.0;
+            let h = r(hx, a.y - 2.0, 14.0, a.h + 4.0);
             self.order.push(i);
-            let over = shown && self.under(h.inset(-7.0, 0.0));
+            let over = shown && self.under(h.inset(-4.0, 0.0));
             if over || self.active == i { self.hand = true; }
             if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); self.grab = (self.mouse.0, from, to, false); }
             if shown {
                 let lit = self.hover(i, over || self.active == i);
-                self.round(h.inset(-lit, -lit), 4.0, Some(mix(th.acc, th.acc_hover, lit)), None);
-                self.fill(r(h.x + 5.0, h.y + h.h / 2.0 - 8.0, 2.0, 16.0), th.on_acc);
-                self.ring(i, h, 4.0);
+                self.round(h.inset(-lit, -lit), 5.0, Some(mix(th.acc, th.acc_hover, lit)), None);
+                for d in [-2.5, 1.0] { self.fill(r(h.x + h.w / 2.0 + d, h.y + h.h / 2.0 - 8.0, 1.5, 16.0), th.on_acc); }
+                self.ring(i, h, 5.0);
             }
             // Da tastiera: frecce su e giù
             let keys = if self.focus == i { self.input.key_scroll as f64 * step } else { 0.0 };
             let drag = self.active == i && self.input.mouse.is_some() && (self.mouse.0 - self.grab.0).abs() > 0.5;
             if drag || keys != 0.0 {
-                let t = if drag { snap(time(self.mouse.0 + if n == 0 { 6.0 } else { -6.0 })) } else { snap(t + keys) };
+                let t = if drag { snap(time(self.mouse.0 + if n == 0 { 7.0 } else { -7.0 })) } else { snap(t + keys) };
                 out = if n == 0 { Waved::Range(t.clamp(0.0, (to - min).max(0.0)), to) } else { Waved::Range(from, t.clamp((from + min).min(secs), secs)) };
             }
         }
-        // In mezzo: si sposta il pezzo intero. Fuori, o senza muoversi: si mette il cursore
-        if a.has(self.mouse) && self.input.press && self.active == 0 { self.active = body; self.grab = (self.mouse.0, from, to, false); }
-        if self.under(a) || self.active == body { self.hand = true; }
-        if self.active == body {
+        // La linguetta sotto sposta il pezzo intero: c'è solo se c'è dove spostarlo
+        if to - from < secs - 0.05 && rr - l >= 24.0 {
+            let tab = r((l + rr) / 2.0 - 22.0, a.bottom() - 7.0, 44.0, 14.0);
+            let over = self.under(tab.inset(-4.0, -4.0));
+            if over || self.active == grip { self.hand = true; }
+            if over && self.input.press && self.active == 0 { self.active = grip; self.grab = (self.mouse.0, from, to, false); }
+            let lit = self.hover(grip, over || self.active == grip);
+            self.round(tab.inset(-lit, -lit), 7.0, Some(mix(th.acc, th.acc_hover, lit)), None);
+            for d in [-6.0, 0.0, 6.0] { self.fill(r(tab.x + tab.w / 2.0 + d - 1.0, tab.y + 5.0, 2.0, 4.0), th.on_acc); }
+        }
+        if self.active == grip && (self.mouse.0 - self.grab.0).abs() > 0.5 {
             let (at, f0, t0, _) = self.grab;
-            if (self.mouse.0 - at).abs() > 3.0 { self.grab.3 = true; }
-            let inside = time(at) > f0 && time(at) < t0;
-            // Se il pezzo è tutto il file non c'è dove spostarlo: trascinando si scorre
-            if self.grab.3 && t0 - f0 >= secs - 0.05 {
-                out = Waved::Cursor(snap(time(self.mouse.0)).clamp(0.0, secs));
-            } else if self.grab.3 && inside {
-                let f = snap(f0 + ((self.mouse.0 - at) / a.w) as f64 * v.1).clamp(0.0, secs - (t0 - f0));
-                out = Waved::Range(f, f + (t0 - f0));
-            }
-            if self.input.release && !self.grab.3 { out = Waved::Cursor(snap(time(at)).clamp(0.0, secs)); }
+            let f = snap(f0 + ((self.mouse.0 - at) / a.w) as f64 * v.1).clamp(0.0, (secs - (t0 - f0)).max(0.0));
+            out = Waved::Range(f, f + (t0 - f0));
+        }
+        // Ovunque altro: si va lì, e tenendo premuto si scorre
+        let touch = r(a.x, a.y - 12.0, a.w, a.h + 12.0);
+        if self.under(touch) && self.input.press && self.active == 0 { self.active = body; }
+        if self.under(touch) || self.active == body { self.hand = true; }
+        if self.active == body { out = Waved::Cursor(snap(time(self.mouse.0)).clamp(0.0, secs)); }
+        // Il punto in cui si è: una riga con un pomello sopra, da prendere
+        let pos = match out { Waved::Cursor(t) => t, _ => pos };
+        if pos >= v.0 && pos <= v.0 + v.1 {
+            let px = x(pos);
+            self.fill(r(px - 1.5, a.y - 8.0, 3.0, a.h + 11.0), th.text);
+            let big = if self.active == body { 2.0 } else { 0.0 };
+            self.round(r(px - 7.0 - big, a.y - 15.0 - big, 14.0 + big * 2.0, 14.0 + big * 2.0), 7.0 + big, Some(th.text), None);
+            // Il tempo accanto al pomello; vicino al bordo destro passa dall'altra parte
+            let (tx, al) = if px > a.right() - 80.0 { (px - 84.0, Align::Right) } else { (px + 12.0, Align::Left) };
+            self.text(r(tx, a.y - 18.0, 72.0, 16.0), &crate::cut::time(pos), 12.5, 600, th.text, al);
         }
         // Trascinando fino al limite della vista, l'onda scorre da sola
-        if v.1 < secs && (self.active == body || ids.contains(&self.active)) {
+        if v.1 < secs && (self.active == body || self.active == grip || ids.contains(&self.active)) {
             let push = if self.mouse.0 > a.right() - 6.0 { 1.0 } else if self.mouse.0 < a.x + 6.0 { -1.0 } else { 0.0 };
             if push != 0.0 {
                 let by = push * v.1 * self.dt as f64 * 0.8;
@@ -1198,7 +1214,7 @@ impl Ui {
         // La barretta per scorrere, solo da ingrandita
         if v.1 < secs {
             let i = id(name, 3);
-            let track = r(a.x, a.bottom() + 6.0, a.w, 6.0);
+            let track = r(a.x, a.bottom() + 28.0, a.w, 6.0);
             let w = (a.w * (v.1 / secs) as f32).max(24.0);
             let thumb = r(track.x + (track.w - w) * (v.0 / (secs - v.1)) as f32, track.y, w, track.h);
             if self.under(track.inset(0.0, -4.0)) && self.input.press && self.active == 0 {

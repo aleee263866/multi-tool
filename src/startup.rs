@@ -50,10 +50,23 @@ pub struct Entry {
 }
 
 impl Drop for Entry {
-    fn drop(&mut self) { if self.icon != 0 { unsafe { let _ = DestroyIcon(HICON(self.icon as *mut _)); } } }
+    fn drop(&mut self) { drop_icon(self.icon); }
 }
 
 pub type Shared = Arc<Mutex<Option<Vec<Entry>>>>;
+
+pub(crate) fn drop_icon(icon: isize) { if icon != 0 { unsafe { let _ = DestroyIcon(HICON(icon as *mut _)); } } }
+
+/// Nome e icona dei programmi elencati in una chiave di disinstallazione.
+pub(crate) fn uninstall(root: HKEY, path: &str) -> Vec<(String, String)> {
+    let Some(k) = open(root, path, KEY_READ) else { return vec![] };
+    subkeys(&k).into_iter().filter_map(|s| {
+        let k = open(root, &format!("{path}\\{s}"), KEY_READ)?;
+        let v = values(&k);
+        let get = |n: &str| v.iter().find(|x| x.0 == n).map(|x| expand(&x.1));
+        Some((get("DisplayName")?, get("DisplayIcon")?))
+    }).collect()
+}
 
 // ---------- Registro ----------
 
@@ -312,7 +325,7 @@ fn written(file: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
-fn icon(file: &Path) -> isize {
+pub(crate) fn icon(file: &Path) -> isize {
     let w = wide(file);
     let mut i = SHFILEINFOW::default();
     let ok = unsafe { SHGetFileInfoW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut i), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON) };

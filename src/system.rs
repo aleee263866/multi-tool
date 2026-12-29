@@ -78,44 +78,71 @@ impl App {
             else if self.ui.primary(id("up-go", 0), r(a.x + a.w / 2.0 - 110.0, a.y + 140.0, 220.0, 42.0), "Cerca aggiornamenti", Some(ic::SEARCH), true) { self.cmds.push(Cmd::UpgradeSearch); }
             return;
         };
+        let left = list.iter().filter(|r| r.status != Status::Done).count();
         let chosen = list.iter().filter(|r| r.on && r.status != Status::Done).count();
-        let title = if list.is_empty() { "È tutto aggiornato".to_string() } else { count(list.len(), "programma da aggiornare", "programmi da aggiornare") };
-        self.head(b.x, b.y, &title);
-        if !running && self.ui.button(id("up-again", 0), r(b.right() - 130.0, b.y - 6.0, 130.0, 32.0), "Cerca di nuovo", None) { self.cmds.push(Cmd::UpgradeSearch); }
-        let a = r(b.x, b.y + 32.0, b.w, b.h - 32.0 - 96.0);
+        let title = match (list.is_empty(), left) { (true, _) => "È tutto aggiornato".to_string(), (_, 0) => "Fatto, è tutto aggiornato".into(), (_, n) => count(n, "aggiornamento", "aggiornamenti") };
+        self.ui.text(r(b.x, b.y - 4.0, b.w - 300.0, 32.0), &title, 17.0, 600, th.text, Align::Left);
+        if !running {
+            if self.ui.button(id("up-again", 0), r(b.right() - 130.0, b.y - 4.0, 130.0, 32.0), "Cerca di nuovo", None) { self.cmds.push(Cmd::UpgradeSearch); }
+            if left > 1 {
+                let all = chosen == left;
+                if self.ui.button(id("up-all", 0), r(b.right() - 290.0, b.y - 4.0, 152.0, 32.0), if all { "Deseleziona tutti" } else { "Seleziona tutti" }, None) { for r in list.iter_mut() { r.on = !all; } }
+            }
+        }
+        let a = r(b.x, b.y + 40.0, b.w, b.h - 40.0 - 84.0);
         let mut flip = None;
-        self.ui.list("aggiorna", a, list.len(), ROW, |ui, n, q| {
+        let mut one = None;
+        self.ui.list("aggiorna", a, list.len(), ROW + 4.0, |ui, n, q| {
             let row = &list[n];
-            let q = r(q.x, q.y, q.w, ROW - 6.0);
+            let q = r(q.x, q.y, q.w, ROW - 2.0);
             ui.card(q);
-            if ui.check(id("up-on", n), r(q.x + 6.0, q.y, 36.0, q.h), row.on) && !running { flip = Some(n); }
-            let w = q.w - 50.0 - 230.0;
-            ui.text(r(q.x + 50.0, q.y + 6.0, w, 20.0), &row.app.name, 14.0, 600, th.text, Align::Left);
-            let (sub, c) = match &row.status {
-                Status::Idle => (format!("{} → {}", row.app.have, row.app.new), th.muted),
-                Status::Waiting => ("In attesa".into(), th.muted),
-                Status::Working => ("Scarico e installo...".into(), th.acc_text),
-                Status::Done => (format!("Aggiornato alla {}", row.app.new), th.acc_text),
-                Status::Failed(e) => (e.clone(), th.text),
-            };
-            ui.text(r(q.x + 50.0, q.y + 26.0, q.w - 62.0, 18.0), &sub, 12.5, 400, c, Align::Left);
-            ui.text(r(q.right() - 230.0, q.y + 6.0, 218.0, 20.0), &row.app.id, 12.0, 400, th.muted, Align::Right);
+            if row.status != Status::Done && ui.check(id("up-on", n), r(q.x + 6.0, q.y, 36.0, q.h), row.on) && !running { flip = Some(n); }
+            let face = r(q.x + 48.0, q.y + 11.0, 32.0, 32.0);
+            if row.icon != 0 { ui.app_icon(face.x + 2.0, face.y + 2.0, 28.0, HICON(row.icon as *mut _)); } else {
+                ui.round(face, 8.0, Some(th.acc_soft), None);
+                let first: String = row.app.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                ui.text(face, &first, 15.0, 600, th.acc_text, Align::Center);
+            }
+            let (x, w) = (q.x + 92.0, q.w - 92.0 - 190.0);
+            ui.text(r(x, q.y + 7.0, w, 20.0), &row.app.name, 14.0, 600, th.text, Align::Left);
+            let under = r(x, q.y + 29.0, w, 18.0);
+            match &row.status {
+                Status::Failed(e) => ui.text(under, e, 12.5, 400, th.err, Align::Left),
+                Status::Working(t, k) => {
+                    ui.text(under, t, 12.5, 400, th.acc_text, Align::Left);
+                    if *k >= 0.0 { ui.progress(r(x, q.bottom() - 6.0, w, 3.0), *k); }
+                }
+                _ => {
+                    let have = format!("{}  →  ", row.app.have);
+                    let hw = ui.width(&have, 12.5, 400).ceil();
+                    ui.text(under, &have, 12.5, 400, th.muted, Align::Left);
+                    ui.text(r(x + hw, under.y, (w - hw).max(0.0), under.h), &row.app.new, 12.5, 600, th.text, Align::Left);
+                }
+            }
+            let side = r(q.right() - 112.0, q.y + 11.0, 100.0, 32.0);
+            match &row.status {
+                Status::Done => { ui.icon(ic::CHECK, side.x + 14.0, side.y + 8.0, 16.0, th.ok); ui.text(r(side.x + 36.0, side.y, 60.0, side.h), "Fatto", 13.0, 600, th.ok, Align::Left); }
+                Status::Waiting => ui.text(side, "In attesa", 13.0, 400, th.muted, Align::Center),
+                Status::Working(..) => ui.text(side, "In corso", 13.0, 600, th.acc_text, Align::Center),
+                s => if !running && ui.button(id("up-one", n), side, if matches!(s, Status::Failed(_)) { "Riprova" } else { "Aggiorna" }, None) { one = Some(row.app.id.clone()); },
+            }
         });
         if let Some(n) = flip { list[n].on ^= true; }
-        let y = b.bottom() - 88.0;
-        let mut note = "Alcuni programmi si aggiornano solo da soli, e qui non compaiono. Un programma aperto può chiudersi.".to_string();
-        if st.hidden > 0 { note = format!("{} non si possono aggiornare da qui. {note}", count(st.hidden, "altro", "altri")); }
+        if let Some(id) = one { self.cmds.push(Cmd::Upgrade(Some(id))); }
+        let y = b.bottom() - 74.0;
+        let mut note = "Un programma aperto può chiudersi. Aggiornando accetti le sue licenze.".to_string();
+        if st.hidden > 0 { note = format!("{} da fare a mano. {note}", count(st.hidden, "altro", "altri")); }
         self.ui.text(r(b.x, y, b.w, 20.0), &note, 12.5, 400, th.muted, Align::Left);
-        self.ui.text(r(b.x, y + 18.0, b.w, 20.0), "Aggiornando accetti le licenze dei programmi. Windows può chiederti il permesso.", 12.5, 400, th.muted, Align::Left);
-        let y = y + 48.0;
+        let y = y + 28.0;
         if running {
             self.spin = true;
-            self.ui.text(r(b.x, y, b.w - 130.0, 36.0), &job.text, 14.0, 400, th.text, Align::Left);
-            if self.ui.button(id("up-stop", 0), r(b.right() - 116.0, y, 116.0, 36.0), "Ferma", None) { winget::STOP.store(true, std::sync::atomic::Ordering::Relaxed); }
-        } else if !list.is_empty() {
-            if !job.text.is_empty() { self.ui.text(r(b.x, y, b.w - 260.0, 40.0), &job.text, 14.0, 400, th.text, Align::Left); }
-            let label = format!("Aggiorna {}", count(chosen, "programma", "programmi"));
-            if self.ui.primary(id("up-do", 0), r(b.right() - 240.0, y, 240.0, 40.0), &label, Some(ic::DOWNLOAD), chosen > 0) { self.cmds.push(Cmd::Upgrade); }
+            self.ui.text(r(b.x, y, b.w - 130.0, 22.0), &job.text, 14.0, 400, th.text, Align::Left);
+            let bar = r(b.x, y + 28.0, b.w - 130.0, 6.0);
+            self.ui.progress(bar, job.progress.max(0.0));
+            if self.ui.button(id("up-stop", 0), r(b.right() - 116.0, y + 2.0, 116.0, 36.0), "Ferma", None) { winget::STOP.store(true, std::sync::atomic::Ordering::Relaxed); }
+        } else if left > 0 {
+            let label = if chosen == 0 { "Scegli cosa aggiornare".to_string() } else { format!("Aggiorna {}", count(chosen, "programma", "programmi")) };
+            if self.ui.primary(id("up-do", 0), r(b.x, y, b.w, 42.0), &label, Some(ic::DOWNLOAD), chosen > 0) { self.cmds.push(Cmd::Upgrade(None)); }
         }
     }
 }

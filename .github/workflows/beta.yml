@@ -32,6 +32,11 @@ jobs:
           New-Item -ItemType Directory -Force esce | Out-Null
           Copy-Item target/release/multi-tool.exe esce/Multi-Tool-Beta.exe
           ./prove/beta.ps1 esce/Multi-Tool-Beta.exe "$env:RUNNER_TEMP/Multi-Tool.exe"
+      - name: Cosa dice winget mentre aggiorna
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          winget upgrade --id GitHub.cli --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-String -Width 300
       - name: Pubblica la pre-release
         shell: pwsh
         env:

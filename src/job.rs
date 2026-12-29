@@ -457,7 +457,7 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     job.set(-1.0, format!("{tag}Leggo il video..."));
     let mut c = tool("yt-dlp.exe");
     c.args(["--ignore-config", "--no-playlist", "--windows-filenames", "--trim-filenames", "150", "--encoding", "utf-8", "--newline", "--progress"])
-        .args(["--progress-template", "download:@P|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"])
+        .args(["--progress-template", "download:@P|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s"])
         .args(["--print", "before_dl:@T|%(playlist_index|0)s|%(n_entries|0)s|%(title)s", "--print", "after_move:@F|%(filepath)s", "--ffmpeg-location"])
         .arg(tools_dir()).args(["-o", "%(title)s.%(ext)s", "-P"]).arg(&work.0);
     if audio {
@@ -476,6 +476,8 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     let (mut title, mut list, mut done) = (String::new(), String::new(), Vec::<PathBuf>::new());
     let mut part = 0;
     let mut last = 0.0f32;
+    // Di un pezzo yt-dlp non dice niente mentre scarica: si guarda quanto crescono i file
+    let _watch = cut.then(|| Grow::new(job.clone(), work.0.clone(), format!("{tag}Scarico il pezzo scelto")));
     let (ok, err) = run(job, &mut c, |l| {
         if let Some(t) = l.strip_prefix("@T|") {
             let p: Vec<&str> = t.splitn(3, '|').collect();
@@ -495,6 +497,12 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
             last = pc;
             let what = if audio || part > 0 { "audio" } else { "video" };
             let mut t = format!("{tag}{list}Scarico {what}: {:.0}%", pc * 100.0);
+            let byte = |n: usize| v.get(n).and_then(|s| s.parse::<f64>().ok()).filter(|b| *b > 0.0);
+            match (byte(3), byte(4)) {
+                (Some(d), Some(all)) => t += &format!(", {} di {}", megabytes(d), megabytes(all)),
+                (Some(d), None) => t += &format!(", {}", megabytes(d)),
+                _ => {}
+            }
             if let Some(s) = v.get(1).filter(|s| !s.contains("Unknown") && !s.contains("N/A")) { t += &format!(", {}", s.replace("iB/s", "B/s").replace('.', ",")); }
             if let Some(s) = v.get(2).filter(|s| s.contains(':') && !s.contains("Unknown")) { t += &format!(", mancano {s}"); }
             if cut { } else if pc >= 0.999 { job.set(-1.0, format!("{tag}{list}Quasi pronto: sistemo il file...")); } else { job.set(pc, t); }
@@ -514,6 +522,26 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     if ok { return Err("yt-dlp non ha prodotto nessun file. Controlla che il link porti a un video.".into()); }
     Err(explain(&err))
 }
+
+pub fn megabytes(b: f64) -> String { format!("{:.1} MB", b / 1_000_000.0).replace('.', ",") }
+
+/// Mentre vive, scrive quanti MB ci sono nella cartella.
+struct Grow(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Grow {
+    fn new(job: Job, dir: PathBuf, what: String) -> Grow {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let size: u64 = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| std::fs::metadata(e.path()).ok()).map(|m| m.len()).sum();
+                if size > 0 { job.set(-1.0, format!("{what}: {}", megabytes(size as f64))); }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        });
+        Grow(stop)
+    }
+}
+impl Drop for Grow { fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); } }
 
 pub fn explain(err: &str) -> String {
     let l = err.lines().rev().find(|l| l.starts_with("ERROR"))

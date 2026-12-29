@@ -185,7 +185,7 @@ fn main() {
             ui: Ui::new(hwnd, s, th), cfg, page, cmds: vec![], jobs: std::array::from_fn(job::Job::new), ask: None, cut: Default::default(), srv: None, code: None, outbox: vec![], arrived: vec![], recent: recent::load(), nets: vec![], net: 0, pw_mode: 0, files: Default::default(), fmt: [0; 3], side: 0, level: 1, mb: 0,
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
-            yt: None, startup: Default::default(), upgrades: Default::default(), recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
+            yt: None, wide: false, startup: Default::default(), upgrades: Default::default(), recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
             drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), simba: None, taps: (0, std::time::Instant::now()), parts: vec![], undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
@@ -917,7 +917,7 @@ fn exec(h: HWND, c: Cmd) {
             let Some(out) = with(|a| { *a.upgrades.lock().unwrap() = Default::default(); a.upgrades.clone() }) else { return };
             start(APPS, move |j| winget::search(j, out));
         }
-        Cmd::Upgrade => { let Some(st) = with(|a| a.upgrades.clone()) else { return }; start(APPS, move |j| winget::update(j, st)); }
+        Cmd::Upgrade(one) => { let Some(st) = with(|a| a.upgrades.clone()) else { return }; start(APPS, move |j| winget::update(j, st, one)); }
         Cmd::YtWave(url) => {
             let Some((d, folder, false)) = with(|a| (a.cut.clone(), a.cfg.folder(), a.jobs[CUT].running())) else { return };
             go(h, CUT);

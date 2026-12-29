@@ -2,7 +2,7 @@
 //! lingua: si usano solo le colonne e i codici dei programmi, e una riga che non torna si lascia fuori.
 use crate::job::{self, Job};
 use crate::win;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -13,9 +13,18 @@ use std::sync::{Arc, Mutex};
 pub struct Found { pub name: String, pub id: String, pub have: String, pub new: String }
 
 #[derive(Clone, PartialEq)]
-pub enum Status { Idle, Waiting, Working, Done, Failed(String) }
+pub enum Status {
+    Idle, Waiting,
+    /// Cosa sta facendo, e a che punto è lo scaricamento (negativo se non lo si sa)
+    Working(String, f32),
+    Done, Failed(String),
+}
 
-pub struct Row { pub app: Found, pub on: bool, pub status: Status }
+pub struct Row { pub app: Found, pub on: bool, pub status: Status, pub icon: isize }
+
+impl Drop for Row {
+    fn drop(&mut self) { crate::startup::drop_icon(self.icon); }
+}
 
 #[derive(Default)]
 pub struct State {
@@ -84,28 +93,78 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
         let why = lines.iter().map(|l| shown(l).trim()).filter(|l| l.len() > 8).last().unwrap_or_else(|| err.trim()).to_string();
         return Err(format!("winget non ha risposto: {why}"));
     }
-    let list = found.into_iter().map(|app| Row { app, on: true, status: Status::Idle }).collect();
+    let installed = installed();
+    let list = found.into_iter().map(|app| {
+        let icon = picture(&installed, &app.name).map_or(0, |f| crate::startup::icon(&f));
+        Row { app, on: true, status: Status::Idle, icon }
+    }).collect();
     *out.lock().unwrap() = State { list: Some(list), hidden, missing: false };
     Ok((String::new(), vec![]))
 }
 
+/// I programmi installati con la loro icona, come li conosce Windows.
+fn installed() -> Vec<(String, PathBuf)> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    const AT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    const AT32: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    let mut out = vec![];
+    for (root, path) in [(HKEY_LOCAL_MACHINE, AT), (HKEY_LOCAL_MACHINE, AT32), (HKEY_CURRENT_USER, AT)] {
+        for (name, icon) in crate::startup::uninstall(root, path) {
+            // "C:\x\y.exe,0", con o senza virgolette
+            let icon = icon.rsplit_once(',').filter(|x| x.1.trim().parse::<i32>().is_ok()).map_or(icon.as_str(), |x| x.0).trim().trim_matches('"').to_string();
+            let file = PathBuf::from(icon);
+            if file.is_file() { out.push((name.to_lowercase(), file)); }
+        }
+    }
+    out
+}
+
+/// winget taglia i nomi lunghi con "…": allora basta che cominci allo stesso modo.
+fn picture(installed: &[(String, PathBuf)], name: &str) -> Option<PathBuf> {
+    let name = name.to_lowercase();
+    let cut = name.strip_suffix('…');
+    installed.iter().find(|i| match cut { Some(c) => i.0.starts_with(c), None => i.0 == name }).map(|i| i.1.clone())
+}
+
+/// "12.0 MB / 45.0 MB" dentro una riga di winget: il testo e a che punto è.
+fn downloaded(line: &str) -> Option<(String, f32)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let slash = words.iter().position(|w| *w == "/")?;
+    if slash < 2 || words.len() < slash + 3 { return None; }
+    let amount = |n: &str, unit: &str| -> Option<f64> {
+        let k = match unit { "B" => 1.0, "KB" => 1e3, "MB" => 1e6, "GB" => 1e9, _ => return None };
+        n.replace(',', ".").parse::<f64>().ok().map(|v| v * k)
+    };
+    let (got, all) = (amount(words[slash - 2], words[slash - 1])?, amount(words[slash + 1], words[slash + 2])?);
+    let text = format!("{} {} di {} {}", words[slash - 2].replace('.', ","), words[slash - 1], words[slash + 1].replace('.', ","), words[slash + 2]);
+    Some((text, if all > 0.0 { (got / all).clamp(0.0, 1.0) as f32 } else { -1.0 }))
+}
+
 /// Un programma alla volta. L'installatore resta libero di riaprire il programma: non si chiude insieme a noi.
-fn upgrade(winget: &PathBuf, id: &str) -> Result<(), String> {
+fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32)) -> Result<(), String> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(winget)
         .args(["upgrade", "--id", id, "--exact", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW)
         .spawn().map_err(|_| "winget non parte".to_string())?;
     let mut last = String::new();
-    if let Some(o) = child.stdout.take() {
-        let mut r = BufReader::new(o);
-        let mut b = vec![];
-        while matches!(r.read_until(b'\n', &mut b), Ok(n) if n > 0) {
-            let t = String::from_utf8_lossy(&b);
-            let l = shown(&t).trim();
-            // Le ultime parole che ha detto, saltando barre e rotelline
-            if l.chars().filter(|c| c.is_alphabetic()).count() > 6 { last = l.to_string(); }
-            b.clear();
+    let mut fetched = false;
+    if let Some(mut o) = child.stdout.take() {
+        // La barra si riscrive con un ritorno a capo senza andare a capo: si legge a pezzi
+        let (mut b, mut line) = ([0u8; 512], Vec::new());
+        while let Ok(n @ 1..) = o.read(&mut b) {
+            for &c in &b[..n] {
+                if c != b'\r' && c != b'\n' { line.push(c); continue; }
+                let t = String::from_utf8_lossy(&line).trim().to_string();
+                line.clear();
+                if let Some((text, k)) = downloaded(&t) {
+                    fetched = true;
+                    at(format!("Scarico {text}"), k);
+                } else if t.chars().filter(|c| c.is_alphabetic()).count() > 6 {
+                    if fetched { at("Installo...".into(), -1.0); }
+                    last = t;
+                }
+            }
         }
     }
     match child.wait() {
@@ -114,18 +173,23 @@ fn upgrade(winget: &PathBuf, id: &str) -> Result<(), String> {
     }
 }
 
-pub fn update(job: &Job, st: Shared) -> job::Res {
+/// `only`: un programma solo; se manca, tutti quelli scelti.
+pub fn update(job: &Job, st: Shared, only: Option<String>) -> job::Res {
     let winget = exe().ok_or("winget non c'è su questo PC.")?;
     STOP.store(false, Relaxed);
-    let ids: Vec<String> = st.lock().unwrap().list.iter_mut().flatten().filter(|r| r.on && r.status != Status::Done)
+    let ids: Vec<String> = st.lock().unwrap().list.iter_mut().flatten().filter(|r| r.status != Status::Done && only.as_ref().map_or(r.on, |o| *o == r.app.id))
         .map(|r| { r.status = Status::Waiting; r.app.id.clone() }).collect();
     let set = |id: &str, s: Status| if let Some(r) = st.lock().unwrap().list.iter_mut().flatten().find(|r| r.app.id == id) { r.status = s; };
     let (mut done, mut failed) = (0, 0);
     for (n, id) in ids.iter().enumerate() {
         if STOP.load(Relaxed) { set(id, Status::Idle); continue; }
-        set(id, Status::Working);
-        job.set(n as f32 / ids.len() as f32, format!("Aggiorno {} di {}...", n + 1, ids.len()));
-        match upgrade(&winget, id) {
+        set(id, Status::Working("Preparo...".into(), -1.0));
+        let step = format!("Aggiorno {} di {}", n + 1, ids.len());
+        job.set(n as f32 / ids.len() as f32, step.clone());
+        match upgrade(&winget, id, |text, k| {
+            set(id, Status::Working(text.clone(), k));
+            job.set((n as f32 + k.max(0.0)) / ids.len() as f32, format!("{step}: {text}"));
+        }) {
             Ok(()) => { done += 1; set(id, Status::Done); }
             Err(e) => { failed += 1; set(id, Status::Failed(e)); }
         }
@@ -159,6 +223,13 @@ mod tests {
         assert_eq!(v.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["7zip.7zip", "Git.Git"]);
         assert_eq!(v[0], Found { name: "7-Zip 23.01 (x64)".into(), id: "7zip.7zip".into(), have: "23.01".into(), new: "24.08".into() });
         assert_eq!(v[1].have, "< 2.40");
+    }
+    #[test]
+    fn avanzamento_di_winget() {
+        let (t, k) = downloaded("  ██████▒▒▒▒  12.0 MB / 48.0 MB").unwrap();
+        assert_eq!(t, "12,0 MB di 48,0 MB");
+        assert!((k - 0.25).abs() < 0.001);
+        assert!(downloaded("Successfully installed").is_none() && downloaded("a / b").is_none());
     }
     #[test]
     fn senza_niente_da_fare() {
