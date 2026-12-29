@@ -600,6 +600,7 @@ fn close_video() {
 
 /// Il lettore non ha aperto il video di YouTube in diretta: se ne scarica una copia leggera e si apre quella.
 fn video_failed() {
+    ytview::STREAM_BAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(Some((url, out, again))) = with(|a| a.yt.as_mut().map(|v| {
         v.lost();
         v.found.lock().unwrap().take();
@@ -627,7 +628,7 @@ fn go(h: HWND, page: usize) {
         // Ogni volta si riguarda da capo; uscendo si libera quello che si teneva
         a.startup = Default::default();
         if page == AVVIO { startup::scan(a.startup.clone(), || job::wake(false, AVVIO)); }
-        if page != APPS && !a.jobs[APPS].running() { *a.upgrades.lock().unwrap() = Default::default(); a.jobs[APPS].clear(); }
+        if page != APPS && !a.jobs[APPS].running() && !winget::PAUSE.load(std::sync::atomic::Ordering::Relaxed) { *a.upgrades.lock().unwrap() = Default::default(); a.jobs[APPS].clear(); }
         if page == SETTINGS { a.autostart = win::autostart(); let d = [a.cfg.folder(), win::downloads()]; a.places = places::all(&d); }
     });
     refresh(h);
@@ -917,7 +918,17 @@ fn exec(h: HWND, c: Cmd) {
             let Some(out) = with(|a| { *a.upgrades.lock().unwrap() = Default::default(); a.upgrades.clone() }) else { return };
             start(APPS, move |j| winget::search(j, out));
         }
-        Cmd::Upgrade(one) => { let Some(st) = with(|a| a.upgrades.clone()) else { return }; start(APPS, move |j| winget::update(j, st, one)); }
+        Cmd::Upgrade(one) => {
+            let Some(st) = with(|a| a.upgrades.clone()) else { return };
+            // Premuto qualcosa: la pausa è finita
+            winget::PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
+            // In coda subito: se sta già andando, li prende quando tocca a loro
+            for r in st.lock().unwrap().list.iter_mut().flatten() {
+                let take = one.as_ref().map_or(r.on, |o| *o == r.app.id);
+                if take && !matches!(r.status, winget::Status::Done | winget::Status::Working(..)) { r.status = winget::Status::Waiting; }
+            }
+            start(APPS, move |j| winget::update(j, st));
+        }
         Cmd::YtWave(url) => {
             let Some((d, folder, false)) = with(|a| (a.cut.clone(), a.cfg.folder(), a.jobs[CUT].running())) else { return };
             go(h, CUT);
@@ -936,10 +947,13 @@ fn exec(h: HWND, c: Cmd) {
         }
         Cmd::YtWatch(url) => {
             if with(|a| a.jobs[YOUTUBE].running()) == Some(true) { return; }
-            let v = ytview::View::new(url.clone());
+            let mut v = ytview::View::new(url.clone());
+            // Se in diretta non è già andata una volta, non si fa aspettare due volte
+            let copy = ytview::STREAM_BAD.load(std::sync::atomic::Ordering::Relaxed);
+            v.retried = copy;
             let out = v.found.clone();
             with(|a| { a.jobs[YOUTUBE].clear(); a.yt = Some(Box::new(v)); });
-            start(YOUTUBE, move |j| ytview::fetch(j, url, out, false));
+            start(YOUTUBE, move |j| ytview::fetch(j, url, out, copy));
         }
         Cmd::YtClose => close_video(),
         Cmd::YtPiece(from, to) => {

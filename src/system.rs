@@ -74,7 +74,10 @@ impl App {
             self.ui.icon(ic::PACKAGE_CHECK, a.x + a.w / 2.0 - 16.0, a.y + 40.0, 32.0, th.muted);
             let text = if running || job.error { job.text.as_str() } else { "Vedi quali programmi hanno una versione nuova" };
             self.ui.text(r(a.x + 16.0, a.y + 90.0, a.w - 32.0, 26.0), text, 15.0, 600, th.text, Align::Center);
-            if running { self.spin = true; }
+            if running {
+                self.spin = true;
+                if self.ui.button(id("up-cancel", 0), r(a.x + a.w / 2.0 - 60.0, a.y + 142.0, 120.0, 36.0), "Annulla", None) { self.jobs[page].cancel(); }
+            }
             else if self.ui.primary(id("up-go", 0), r(a.x + a.w / 2.0 - 110.0, a.y + 140.0, 220.0, 42.0), "Cerca aggiornamenti", Some(ic::SEARCH), true) { self.cmds.push(Cmd::UpgradeSearch); }
             return;
         };
@@ -92,6 +95,10 @@ impl App {
         let a = r(b.x, b.y + 40.0, b.w, b.h - 40.0 - 84.0);
         let mut flip = None;
         let mut one = None;
+        let mut out = None;
+        let stopping = winget::STOP.load(std::sync::atomic::Ordering::Relaxed);
+        let pausing = winget::PAUSE.load(std::sync::atomic::Ordering::Relaxed);
+        let queued = list.iter().filter(|r| r.status == Status::Waiting).count();
         self.ui.list("aggiorna", a, list.len(), ROW + 4.0, |ui, n, q| {
             let row = &list[n];
             let q = r(q.x, q.y, q.w, ROW - 2.0);
@@ -108,26 +115,41 @@ impl App {
             let under = r(x, q.y + 29.0, w, 18.0);
             match &row.status {
                 Status::Failed(e) => ui.text(under, e, 12.5, 400, th.err, Align::Left),
-                Status::Working(t, k) => {
+                Status::Working(t, k, locked) => {
+                    let t = if *locked && (stopping || pausing) { "Installo: ormai lo lascio finire, poi mi fermo" } else { t.as_str() };
                     ui.text(under, t, 12.5, 400, th.acc_text, Align::Left);
                     if *k >= 0.0 { ui.progress(r(x, q.bottom() - 6.0, w, 3.0), *k); }
                 }
-                _ => {
+                s => {
+                    let under = if *s == Status::Waiting && (running || pausing) {
+                        let t = if pausing && !running { "In pausa · " } else { "In coda · " };
+                        let tw = ui.width(t, 12.5, 600).ceil();
+                        ui.text(under, t, 12.5, 600, th.acc_text, Align::Left);
+                        r(under.x + tw, under.y, under.w - tw, under.h)
+                    } else { under };
                     let have = format!("{}  →  ", row.app.have);
                     let hw = ui.width(&have, 12.5, 400).ceil();
                     ui.text(under, &have, 12.5, 400, th.muted, Align::Left);
-                    ui.text(r(x + hw, under.y, (w - hw).max(0.0), under.h), &row.app.new, 12.5, 600, th.text, Align::Left);
+                    ui.text(r(under.x + hw, under.y, (under.w - hw).max(0.0), under.h), &row.app.new, 12.5, 600, th.text, Align::Left);
+                    // Cambia il primo numero: può cambiare parecchio, meglio saperlo prima di spuntarlo
+                    let major = |v: &str| v.trim_start_matches(['<', ' ']).split('.').next().unwrap_or("").to_string();
+                    if major(&row.app.have) != major(&row.app.new) {
+                        let at = under.x + hw + ui.width(&row.app.new, 12.5, 600).ceil() + 10.0;
+                        ui.text(r(at, under.y, (x + w - at).max(0.0), under.h), "versione nuova grossa", 12.5, 400, th.err, Align::Left);
+                    }
                 }
             }
             let side = r(q.right() - 112.0, q.y + 11.0, 100.0, 32.0);
             match &row.status {
                 Status::Done => { ui.icon(ic::CHECK, side.x + 14.0, side.y + 8.0, 16.0, th.ok); ui.text(r(side.x + 36.0, side.y, 60.0, side.h), "Fatto", 13.0, 600, th.ok, Align::Left); }
-                Status::Waiting => ui.text(side, "In attesa", 13.0, 400, th.muted, Align::Center),
-                Status::Working(..) => ui.text(side, "In corso", 13.0, 600, th.acc_text, Align::Center),
-                s => if !running && ui.button(id("up-one", n), side, if matches!(s, Status::Failed(_)) { "Riprova" } else { "Aggiorna" }, None) { one = Some(row.app.id.clone()); },
+                Status::Waiting if running || pausing => if ui.button(id("up-out", n), side, "Togli", None) { out = Some(n); },
+                Status::Working(_, _, false) => if ui.button(id("up-skip", n), side, "Annulla", None) { winget::SKIP.store(true, std::sync::atomic::Ordering::Relaxed); },
+                Status::Working(..) => ui.text(side, "Installa", 13.0, 600, th.acc_text, Align::Center),
+                s => if ui.button(id("up-one", n), side, if matches!(s, Status::Failed(_)) { "Riprova" } else { "Aggiorna" }, None) { one = Some(row.app.id.clone()); },
             }
         });
         if let Some(n) = flip { list[n].on ^= true; }
+        if let Some(n) = out { list[n].status = Status::Idle; }
         if let Some(id) = one { self.cmds.push(Cmd::Upgrade(Some(id))); }
         let y = b.bottom() - 74.0;
         let mut note = "Un programma aperto può chiudersi. Aggiornando accetti le sue licenze.".to_string();
@@ -136,10 +158,17 @@ impl App {
         let y = y + 28.0;
         if running {
             self.spin = true;
-            self.ui.text(r(b.x, y, b.w - 130.0, 22.0), &job.text, 14.0, 400, th.text, Align::Left);
-            let bar = r(b.x, y + 28.0, b.w - 130.0, 6.0);
-            self.ui.progress(bar, job.progress.max(0.0));
-            if self.ui.button(id("up-stop", 0), r(b.right() - 116.0, y + 2.0, 116.0, 36.0), "Ferma", None) { winget::STOP.store(true, std::sync::atomic::Ordering::Relaxed); }
+            self.ui.text(r(b.x, y, b.w - 260.0, 22.0), &job.text, 14.0, 400, th.text, Align::Left);
+            self.ui.progress(r(b.x, y + 28.0, b.w - 260.0, 6.0), job.progress.max(0.0));
+            if self.ui.button(id("up-pause", 0), r(b.right() - 246.0, y + 2.0, 116.0, 36.0), if pausing { "Aspetta..." } else { "Pausa" }, None) { winget::PAUSE.store(true, std::sync::atomic::Ordering::Relaxed); }
+            if self.ui.button(id("up-stop", 0), r(b.right() - 122.0, y + 2.0, 122.0, 36.0), if stopping { "Mi fermo..." } else { "Ferma tutto" }, None) { winget::STOP.store(true, std::sync::atomic::Ordering::Relaxed); }
+        } else if pausing && queued > 0 {
+            let label = format!("Riprendi ({})", count(queued, "programma", "programmi"));
+            if self.ui.primary(id("up-resume", 0), r(b.x, y, b.w - 134.0, 42.0), &label, Some(ic::PLAY), true) { self.cmds.push(Cmd::Upgrade(Some(String::new()))); }
+            if self.ui.button(id("up-drop", 0), r(b.right() - 122.0, y + 2.0, 122.0, 38.0), "Ferma tutto", None) {
+                for r in list.iter_mut().filter(|r| r.status == Status::Waiting) { r.status = Status::Idle; }
+                winget::PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         } else if left > 0 {
             let label = if chosen == 0 { "Scegli cosa aggiornare".to_string() } else { format!("Aggiorna {}", count(chosen, "programma", "programmi")) };
             if self.ui.primary(id("up-do", 0), r(b.x, y, b.w, 42.0), &label, Some(ic::DOWNLOAD), chosen > 0) { self.cmds.push(Cmd::Upgrade(None)); }

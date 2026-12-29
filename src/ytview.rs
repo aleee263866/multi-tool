@@ -38,6 +38,9 @@ impl View {
 
 const FORMAT: &str = "18/b[height<=480][acodec!=none][vcodec^=avc1][protocol^=http]";
 
+/// Il lettore non ha aperto un video in diretta: fino alla chiusura si scarica subito la copia
+pub static STREAM_BAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Dove sta la copia scaricata quando il lettore non apre il video in diretta
 pub fn copy_dir() -> PathBuf { job::tools_dir().join("appunti").join("video") }
 pub fn drop_copy() { let _ = std::fs::remove_dir_all(copy_dir()); }

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found { pub name: String, pub id: String, pub have: String, pub new: String }
@@ -15,8 +17,8 @@ pub struct Found { pub name: String, pub id: String, pub have: String, pub new: 
 #[derive(Clone, PartialEq)]
 pub enum Status {
     Idle, Waiting,
-    /// Cosa sta facendo, e a che punto è lo scaricamento (negativo se non lo si sa)
-    Working(String, f32),
+    /// Cosa sta facendo, a che punto è lo scaricamento (negativo se non lo si sa), e se sta già installando
+    Working(String, f32, bool),
     Done, Failed(String),
 }
 
@@ -37,8 +39,12 @@ pub struct State {
 }
 pub type Shared = Arc<Mutex<State>>;
 
-/// "Ferma": quello in corso finisce, gli altri non partono.
+/// "Ferma": si interrompe subito quello che sta scaricando e gli altri non partono.
 pub static STOP: AtomicBool = AtomicBool::new(false);
+/// "Pausa": come Ferma, ma la coda resta. winget non riprende a metà: quello interrotto si riscarica.
+pub static PAUSE: AtomicBool = AtomicBool::new(false);
+/// "Annulla" sul programma in corso: si passa al prossimo
+pub static SKIP: AtomicBool = AtomicBool::new(false);
 
 fn exe() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\WindowsApps\\winget.exe");
@@ -83,6 +89,7 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
         *out.lock().unwrap() = State { list: Some(vec![]), missing: true, hidden: 0 };
         return Ok((String::new(), vec![]));
     };
+    PAUSE.store(false, Relaxed);
     job.set(-1.0, "Cerco gli aggiornamenti...");
     let mut c = Command::new(winget);
     c.args(["upgrade", "--source", "winget", "--accept-source-agreements", "--disable-interactivity"]);
@@ -96,7 +103,7 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
     let installed = installed();
     let list = found.into_iter().map(|app| {
         let icon = picture(&installed, &app.name).map_or(0, |f| crate::startup::icon(&f));
-        Row { app, on: true, status: Status::Idle, icon }
+        Row { app, on: false, status: Status::Idle, icon }
     }).collect();
     *out.lock().unwrap() = State { list: Some(list), hidden, missing: false };
     Ok((String::new(), vec![]))
@@ -140,31 +147,71 @@ fn downloaded(line: &str) -> Option<(String, f32)> {
     Some((text, if all > 0.0 { (got / all).clamp(0.0, 1.0) as f32 } else { -1.0 }))
 }
 
+/// winget ha già lanciato l'installatore: da lì in poi interromperlo può lasciare il programma a metà.
+fn installing(pid: u32) -> bool {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return true };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more && !found {
+            // La finestra nascosta di console non è un installatore
+            found = e.th32ParentProcessID == pid && !win::from_wide(&e.szExeFile).eq_ignore_ascii_case("conhost.exe");
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
 /// Un programma alla volta. L'installatore resta libero di riaprire il programma: non si chiude insieme a noi.
-fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32)) -> Result<(), String> {
+/// `at` riceve cosa sta succedendo e se ormai sta installando.
+fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32, bool)) -> Result<(), String> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(winget)
         .args(["upgrade", "--id", id, "--exact", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW)
         .spawn().map_err(|_| "winget non parte".to_string())?;
-    let mut last = String::new();
-    let mut fetched = false;
+    // Si legge da un altro thread: "Ferma" non deve aspettare che winget dica qualcosa
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
     if let Some(mut o) = child.stdout.take() {
-        // La barra si riscrive con un ritorno a capo senza andare a capo: si legge a pezzi
-        let (mut b, mut line) = ([0u8; 512], Vec::new());
-        while let Ok(n @ 1..) = o.read(&mut b) {
-            for &c in &b[..n] {
-                if c != b'\r' && c != b'\n' { line.push(c); continue; }
-                let t = String::from_utf8_lossy(&line).trim().to_string();
-                line.clear();
-                if let Some((text, k)) = downloaded(&t) {
-                    fetched = true;
-                    at(format!("Scarico {text}"), k);
-                } else if t.chars().filter(|c| c.is_alphabetic()).count() > 6 {
-                    if fetched { at("Installo...".into(), -1.0); }
-                    last = t;
+        std::thread::spawn(move || {
+            // La barra si riscrive con un ritorno a capo senza andare a capo: si legge a pezzi
+            let (mut b, mut line) = ([0u8; 512], Vec::new());
+            while let Ok(n @ 1..) = o.read(&mut b) {
+                for &c in &b[..n] {
+                    if c != b'\r' && c != b'\n' { line.push(c); continue; }
+                    if tx.send(String::from_utf8_lossy(&line).trim().to_string()).is_err() { return; }
+                    line.clear();
                 }
             }
+        });
+    }
+    let mut last = String::new();
+    let (mut fetched, mut locked) = (false, false);
+    loop {
+        let line = rx.recv_timeout(std::time::Duration::from_millis(120));
+        if !locked && installing(child.id()) {
+            locked = true;
+            at("Installo...".into(), -1.0, true);
+        }
+        match line {
+            Ok(t) => if let Some((text, k)) = downloaded(&t) {
+                fetched = true;
+                // Arrivato in fondo: parte l'installazione
+                locked |= k >= 0.999;
+                at(format!("Scarico {text}"), k, locked);
+            } else if t.chars().filter(|c| c.is_alphabetic()).count() > 6 {
+                if fetched { locked = true; at("Installo...".into(), -1.0, true); }
+                last = t;
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+        if !locked && (STOP.load(Relaxed) || PAUSE.load(Relaxed) || SKIP.load(Relaxed)) && !installing(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(job::CANCELLED.into());
         }
     }
     match child.wait() {
@@ -173,25 +220,36 @@ fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32)) -> Resul
     }
 }
 
-/// `only`: un programma solo; se manca, tutti quelli scelti.
-pub fn update(job: &Job, st: Shared, only: Option<String>) -> job::Res {
+/// La coda sono le righe in attesa: se ne possono aggiungere e togliere mentre va.
+pub fn update(job: &Job, st: Shared) -> job::Res {
     let winget = exe().ok_or("winget non c'è su questo PC.")?;
     STOP.store(false, Relaxed);
-    let ids: Vec<String> = st.lock().unwrap().list.iter_mut().flatten().filter(|r| r.status != Status::Done && only.as_ref().map_or(r.on, |o| *o == r.app.id))
-        .map(|r| { r.status = Status::Waiting; r.app.id.clone() }).collect();
+    PAUSE.store(false, Relaxed);
     let set = |id: &str, s: Status| if let Some(r) = st.lock().unwrap().list.iter_mut().flatten().find(|r| r.app.id == id) { r.status = s; };
-    let (mut done, mut failed) = (0, 0);
-    for (n, id) in ids.iter().enumerate() {
-        if STOP.load(Relaxed) { set(id, Status::Idle); continue; }
-        set(id, Status::Working("Preparo...".into(), -1.0));
-        let step = format!("Aggiorno {} di {}", n + 1, ids.len());
-        job.set(n as f32 / ids.len() as f32, step.clone());
-        match upgrade(&winget, id, |text, k| {
-            set(id, Status::Working(text.clone(), k));
-            job.set((n as f32 + k.max(0.0)) / ids.len() as f32, format!("{step}: {text}"));
+    let (mut done, mut failed, mut n) = (0, 0, 0);
+    loop {
+        let (next, waiting) = {
+            let l = st.lock().unwrap();
+            let mut q = l.list.iter().flatten().filter(|r| r.status == Status::Waiting);
+            (q.next().map(|r| (r.app.id.clone(), r.app.name.clone())), q.count())
+        };
+        let Some((id, name)) = next else { break };
+        if STOP.load(Relaxed) { set(&id, Status::Idle); continue; }
+        if PAUSE.load(Relaxed) { break; }
+        SKIP.store(false, Relaxed);
+        n += 1;
+        set(&id, Status::Working("Preparo...".into(), -1.0, false));
+        let all = n + waiting;
+        let step = format!("{n} di {all}: {name}");
+        job.set((n - 1) as f32 / all as f32, step.clone());
+        match upgrade(&winget, &id, |text, k, locked| {
+            set(&id, Status::Working(text, k, locked));
+            job.set((n as f32 - 1.0 + k.max(0.0)) / all as f32, step.clone());
         }) {
-            Ok(()) => { done += 1; set(id, Status::Done); }
-            Err(e) => { failed += 1; set(id, Status::Failed(e)); }
+            Ok(()) => { done += 1; set(&id, Status::Done); }
+            // In pausa resta in coda; annullato o fermato no
+            Err(e) if e == job::CANCELLED => set(&id, if PAUSE.load(Relaxed) && !STOP.load(Relaxed) && !SKIP.load(Relaxed) { Status::Waiting } else { Status::Idle }),
+            Err(e) => { failed += 1; set(&id, Status::Failed(e)); }
         }
     }
     let mut t = match done { 1 => "1 programma aggiornato".to_string(), n => format!("{n} programmi aggiornati") };
@@ -223,6 +281,37 @@ mod tests {
         assert_eq!(v.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["7zip.7zip", "Git.Git"]);
         assert_eq!(v[0], Found { name: "7-Zip 23.01 (x64)".into(), id: "7zip.7zip".into(), have: "23.01".into(), new: "24.08".into() });
         assert_eq!(v[1].have, "< 2.40");
+    }
+    /// Con winget vero, da lanciare solo su una macchina usa e getta: aggiorna programmi.
+    /// STOP: l'identificativo di un programma grande; AGGIORNA: di uno piccolo.
+    #[test]
+    #[ignore]
+    fn winget_vero() {
+        let winget = exe().expect("winget non c'è");
+        let big = std::env::var("STOP_ID").unwrap();
+        let small = std::env::var("AGGIORNA_ID").unwrap();
+        let version = |id: &str| {
+            let o = Command::new(&winget).args(["list", "--id", id, "--exact", "--disable-interactivity"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").trim().to_string()
+        };
+        // Fermato mentre scarica: smette subito e il programma resta com'era
+        let before = version(&big);
+        let mut pressed = None;
+        let r = upgrade(&winget, &big, |t, _, locked| {
+            println!("{t} {locked}");
+            if pressed.is_none() && t.starts_with("Scarico") && !locked { STOP.store(true, Relaxed); pressed = Some(std::time::Instant::now()); }
+        });
+        let took = pressed.expect("nessuno scaricamento visto").elapsed();
+        println!("fermato in {took:?}: {r:?}");
+        assert_eq!(r, Err(job::CANCELLED.to_string()));
+        assert!(took.as_secs_f32() < 2.0);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert_eq!(version(&big), before);
+        // Lasciato andare: si aggiorna
+        STOP.store(false, Relaxed);
+        let before = version(&small);
+        upgrade(&winget, &small, |t, _, locked| println!("{t} {locked}")).unwrap();
+        assert_ne!(version(&small), before);
     }
     #[test]
     fn avanzamento_di_winget() {
