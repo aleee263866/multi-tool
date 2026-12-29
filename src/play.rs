@@ -214,6 +214,14 @@ mod tests {
             let t = say(40.0, 100.0, false); pump(2.5);
             check("play e fermo alla rinfusa", last(t).is_some_and(|x| x > 40.5) && (seen() - 42.0).abs() < 3.5, format!("{:.1}, {:?}", seen(), last(t)));
             let _ = c.kill();
+            // La prima volta Windows carica i decodificatori: conta quanto ci mette dalla seconda
+            GOT.with(|g| g.borrow_mut().clear());
+            let mut c = Command::new(std::env::var("LETTORE_APP").unwrap()).arg(ARG).arg((home.0 as isize).to_string()).arg(std::env::var("LETTORE_VIDEO").unwrap()).stdin(Stdio::piped()).spawn().unwrap();
+            c.stdin.as_mut().unwrap().write_all(b"999 5 100 20 20 640 360 1\n").unwrap();
+            let began = Instant::now();
+            while last(999).is_none() && began.elapsed().as_secs() < 20 { pump(0.05); }
+            println!("riaperto in {:.1} s", began.elapsed().as_secs_f32());
+            let _ = c.kill();
             assert!(wrong.is_empty(), "{wrong:?}");
         }
     }
@@ -424,7 +432,7 @@ unsafe fn put(main: HWND, view: HWND, [x, y, w, h]: [i32; 4]) {
 unsafe fn watch(main: HWND, view: HWND) {
     let step = STEP.with(|s| s.get());
     // Aprire il file può voler dire aspettare il disco: lì si ha più pazienza
-    let wait = if OPEN.with(|o| o.get()) { 3.0 } else { 15.0 };
+    let wait = if OPEN.with(|o| o.get()) { 3.0 } else { 40.0 };
     if BROKEN.with(|b| b.replace(false)) || SINCE.with(|s| s.get()).is_some_and(|t| t.elapsed().as_secs_f32() > wait) { return rebuild(); }
     if step != Step::Playing && step != Step::Shown { return; }
     let (Some(p), Some(o)) = (player(), TODO.with(|t| t.get())) else { return };

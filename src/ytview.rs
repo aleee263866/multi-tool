@@ -41,7 +41,6 @@ impl View {
     pub fn new() -> View {
         View { found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, peek: None, toggle: false, shown: false, asked: None }
     }
-    /// Il lettore è stato fermato o chiuso da fuori: la prossima volta si riparte da qui.
     /// Avanti o indietro con le frecce: se andava, va avanti da lì.
     pub fn step(&mut self, by: f64) {
         let secs = self.found.lock().unwrap().as_ref().map_or(0.0, |s| s.secs);
@@ -50,6 +49,7 @@ impl View {
     }
     /// Il posto o il punto sono cambiati: si rifà, e se andava riparte.
     pub fn again(&mut self) { self.resume |= self.playing; (self.playing, self.placed) = (false, false); }
+    /// Il lettore è stato fermato o chiuso da fuori: la prossima volta si riparte da qui.
     pub fn lost(&mut self) { self.placed = false; self.playing = false; self.resume = false; }
 }
 
