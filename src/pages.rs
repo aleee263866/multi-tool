@@ -2133,7 +2133,7 @@ impl App {
         let y = y + 52.0;
         if self.action(r(b.x, y, b.w, 146.0), "Taglia", ic::SCISSORS, true) { self.cmds.push(Cmd::Cut); }
         if self.jobs[CUT].state().text.is_empty() {
-            let t = if hint { "Veloce: istantaneo e senza perdere qualità, ma può iniziare qualche secondo prima." } else { "Trascina le maniglie o scrivi i tempi. Il pezzo tagliato è un file nuovo." };
+            let t = if hint { "Veloce: istantaneo e senza perdere qualità, ma può iniziare qualche secondo prima." } else { if d.video { "Trascina i bordi o il pezzo, o scrivi i tempi. Il pezzo tagliato è un file nuovo." } else { "Rotella per ingrandire, spazio per ascoltare, clic sull'onda per partire da lì." } };
             self.ui.text(r(b.x, y + 54.0, b.w, 22.0), t, 13.0, 400, th.muted, Align::Left);
         }
     }

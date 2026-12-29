@@ -53,7 +53,7 @@ impl App {
                 if ui.icon_button(id("av-set", n), r(q.right() - 52.0, q.y + 10.0, 30.0, 30.0), ic::EXTERNAL_LINK, true) { settings = true; }
             } else if !e.fixed && ui.switch(id("av-on", n), q.right() - 58.0, q.y + 13.0, e.on) { flip = Some((e.place, e.name.clone(), !e.on)); }
         });
-        self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), "Il peso è il lavoro che fanno all'accensione, secondo Windows. Servizi, driver e operazioni pianificate non compaiono.", 12.5, 400, th.muted, Align::Left);
+        self.ui.text(r(b.x, b.bottom() - 30.0, b.w, 30.0), "Il peso all'accensione lo misura Windows. Servizi e attività pianificate non compaiono.", 12.5, 400, th.muted, Align::Left);
         if let Some((p, n, v)) = flip { self.cmds.push(Cmd::Startup(p, n, v)); }
         if let Some(f) = open { self.cmds.push(Cmd::Reveal(f)); }
         if settings { self.cmds.push(Cmd::StartupSettings); }

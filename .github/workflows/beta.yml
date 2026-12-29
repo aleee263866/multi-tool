@@ -1,0 +1,49 @@
+# Sul ramo della 1.6: se il commit dice [beta], compila la versione di prova e la pubblica come pre-release.
+# Le pre-release non sono "latest": il programma pubblicato non la vede e non si aggiorna a questa.
+name: Beta
+on:
+  push:
+    branches: [claude/project-thread-4wmmkg]
+permissions:
+  contents: write
+env:
+  RUSTFLAGS: -C target-feature=+crt-static
+jobs:
+  windows:
+    if: contains(github.event.head_commit.message, '[beta]')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-beta-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked --features beta
+      - name: Parte accanto a quella pubblicata
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern Multi-Tool.exe --dir $env:RUNNER_TEMP
+          New-Item -ItemType Directory -Force esce | Out-Null
+          Copy-Item target/release/multi-tool.exe esce/Multi-Tool-Beta.exe
+          ./prove/beta.ps1 esce/Multi-Tool-Beta.exe "$env:RUNNER_TEMP/Multi-Tool.exe"
+      - name: Pubblica la pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $testo = @(
+            'Versione di prova della 1.6. Scarica **Multi-Tool-Beta.exe** e aprilo: sta accanto a Multi-Tool, non lo sostituisce e non si installa.',
+            '', (Get-Content prova\consumi.md -Encoding utf8),
+            '', '<details><summary>winget su questa macchina</summary>', '', '```',
+            (winget upgrade --source winget --accept-source-agreements --disable-interactivity 2>&1 | Select-Object -Last 25),
+            '```', '</details>'
+          ) | ForEach-Object { $_ }
+          $testo | Set-Content nota.md -Encoding utf8
+          gh release create "v1.6.0-beta.$env:GITHUB_RUN_NUMBER" esce/Multi-Tool-Beta.exe prova/avvio.png prova/aggiorna.png --prerelease --latest=false --target $env:GITHUB_SHA --title "Multi-Tool 1.6 beta $env:GITHUB_RUN_NUMBER" --notes-file nota.md
+          exit 0
