@@ -24,7 +24,7 @@ pub struct View {
     pub playing: bool,
     /// Fin dove va quello che sta andando
     until: f64,
-    /// L'indirizzo è scaduto e se n'è già chiesto uno nuovo
+    /// Il lettore non l'ha aperto in diretta: se ne sta usando una copia scaricata
     pub retried: bool,
 }
 
@@ -36,14 +36,32 @@ impl View {
     pub fn lost(&mut self) { self.placed = false; self.playing = false; }
 }
 
-/// Chiede a yt-dlp l'indirizzo della copia a 360p con l'audio dentro.
-pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>) -> job::Res {
+const FORMAT: &str = "18/b[height<=480][acodec!=none][vcodec^=avc1][protocol^=http]";
+
+/// Dove sta la copia scaricata quando il lettore non apre il video in diretta
+pub fn copy_dir() -> PathBuf { job::tools_dir().join("appunti").join("video") }
+pub fn drop_copy() { let _ = std::fs::remove_dir_all(copy_dir()); }
+
+/// Chiede a yt-dlp l'indirizzo della copia a 360p con l'audio dentro. Con `copy` la scarica: più lento, ma il lettore
+/// apre sempre un file e dentro ci si sposta subito.
+pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>, copy: bool) -> job::Res {
     job::need_youtube(job)?;
     job.set(-1.0, "Apro il video...");
     let mut c = job::tool("yt-dlp.exe");
-    c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "-f", "18/b[height<=480][acodec!=none][vcodec^=avc1][protocol^=http]", "--print", "%(duration)s", "--print", "%(title)s", "--print", "urls", "--"]).arg(&url);
+    c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "-f", FORMAT, "--print", "%(duration)s", "--print", "%(title)s"]);
+    if copy {
+        drop_copy();
+        std::fs::create_dir_all(copy_dir()).map_err(|e| format!("Non riesco a scrivere sul disco: {e}"))?;
+        c.args(["--print", "after_move:filepath", "--newline", "--progress", "--progress-template", "download:@P|%(progress._percent_str)s", "-o", "%(id)s.%(ext)s", "-P"]).arg(copy_dir());
+    } else {
+        c.args(["--print", "urls"]);
+    }
+    c.arg("--").arg(&url);
     let mut lines = vec![];
-    let (ok, err) = job::run(job, &mut c, |l| lines.push(l.to_string()))?;
+    let (ok, err) = job::run(job, &mut c, |l| match l.strip_prefix("@P|") {
+        Some(p) => if let Ok(p) = p.trim().trim_end_matches('%').parse::<f32>() { job.set(p / 100.0, format!("Scarico una copia leggera da guardare: {p:.0}%")) },
+        None => lines.push(l.to_string()),
+    })?;
     match parse(&lines) {
         Some(s) if ok => { *out.lock().unwrap() = Some(s); Ok((String::new(), vec![])) }
         _ if err.contains("Requested format is not available") => Err("YouTube non mi dà la copia da guardare per questo video. Scrivi i tempi a mano: il download funziona lo stesso.".into()),
@@ -55,7 +73,7 @@ pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>) -> job::Re
 fn parse(l: &[String]) -> Option<Stream> {
     let [secs, title, address] = l else { return None };
     let secs: f64 = secs.parse().ok().filter(|s| *s > 0.5)?;
-    address.starts_with("https://").then(|| Stream { address: address.clone(), title: title.clone(), secs })
+    (address.starts_with("https://") || PathBuf::from(address).is_file()).then(|| Stream { address: address.clone(), title: title.clone(), secs })
 }
 
 impl App {
@@ -106,10 +124,9 @@ impl App {
                 // Si vede il fotogramma del bordo che si sta muovendo
                 v.pos = if f != v.from { f } else { t };
                 (v.from, v.to) = (f, t);
-                if v.playing { play::stop(); }
                 v.lost();
             }
-            Waved::Cursor(t) => { v.pos = t; if v.playing { play::stop(); } v.lost(); }
+            Waved::Cursor(t) => { v.pos = t; v.lost(); }
             Waved::None => {}
         }
         self.ui.fill(r(bar.x + bar.w * (v.pos / s.secs) as f32 - 1.0, bar.y - 4.0, 2.0, bar.h + 8.0), th.text);

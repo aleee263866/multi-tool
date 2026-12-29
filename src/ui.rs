@@ -1177,7 +1177,10 @@ impl Ui {
             let (at, f0, t0, _) = self.grab;
             if (self.mouse.0 - at).abs() > 3.0 { self.grab.3 = true; }
             let inside = time(at) > f0 && time(at) < t0;
-            if self.grab.3 && inside {
+            // Se il pezzo è tutto il file non c'è dove spostarlo: trascinando si scorre
+            if self.grab.3 && t0 - f0 >= secs - 0.05 {
+                out = Waved::Cursor(snap(time(self.mouse.0)).clamp(0.0, secs));
+            } else if self.grab.3 && inside {
                 let f = snap(f0 + ((self.mouse.0 - at) / a.w) as f64 * v.1).clamp(0.0, secs - (t0 - f0));
                 out = Waved::Range(f, f + (t0 - f0));
             }

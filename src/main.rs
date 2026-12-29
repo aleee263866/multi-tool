@@ -148,6 +148,7 @@ fn main() {
         phone::tidy();
         // Resti di una chiusura improvvisa
         cut::drop_fetched();
+        ytview::drop_copy();
         if !fresh { update::tidy(settled); }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         overlay::register();
@@ -594,9 +595,10 @@ fn forget(h: HWND) {
 fn close_video() {
     play::close();
     with(|a| if a.yt.take().is_some() { if a.jobs[YOUTUBE].running() { a.jobs[YOUTUBE].cancel(); } else { a.jobs[YOUTUBE].clear(); } });
+    ytview::drop_copy();
 }
 
-/// Il lettore non ha aperto il video di YouTube: di solito l'indirizzo è scaduto, quindi se ne chiede uno nuovo, una volta.
+/// Il lettore non ha aperto il video di YouTube in diretta: se ne scarica una copia leggera e si apre quella.
 fn video_failed() {
     let Some(Some((url, out, again))) = with(|a| a.yt.as_mut().map(|v| {
         v.lost();
@@ -604,7 +606,7 @@ fn video_failed() {
         let again = !std::mem::replace(&mut v.retried, true);
         (v.url.clone(), v.found.clone(), again)
     })) else { return };
-    if again { return start(YOUTUBE, move |j| ytview::fetch(j, url, out)); }
+    if again { return start(YOUTUBE, move |j| ytview::fetch(j, url, out, true)); }
     with(|a| a.jobs[YOUTUBE].fail("Windows non riesce ad aprire questo video. Scrivi i tempi a mano: il download funziona lo stesso."));
 }
 
@@ -937,7 +939,7 @@ fn exec(h: HWND, c: Cmd) {
             let v = ytview::View::new(url.clone());
             let out = v.found.clone();
             with(|a| { a.jobs[YOUTUBE].clear(); a.yt = Some(Box::new(v)); });
-            start(YOUTUBE, move |j| ytview::fetch(j, url, out));
+            start(YOUTUBE, move |j| ytview::fetch(j, url, out, false));
         }
         Cmd::YtClose => close_video(),
         Cmd::YtPiece(from, to) => {

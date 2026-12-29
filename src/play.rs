@@ -92,7 +92,8 @@ pub fn prepare(file: &Path) { if wanted(file) { open_for(file); if NOW.with(|n| 
 
 /// `at`: dove far vedere il video, in pixel della finestra. Vuoto per i soli audio.
 pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>, still: bool) -> bool {
-    stop();
+    // Da fermo a fermo il riquadro resta: si vede il fotogramma di prima finché non c'è quello nuovo
+    if still { AT.with(|a| a.set(None)); } else { stop(); }
     END.with(|e| e.set(to));
     open_for(file);
     let turn = NOW.with(|n| n.borrow_mut().as_mut().map_or(0, |r| { r.turn += 1; r.going = true; r.turn }));
@@ -158,6 +159,7 @@ impl IMFPMediaPlayerCallback_Impl for Events_Impl {
             MFP_EVENT_TYPE_POSITION_SET if STEP.with(|s| s.get()) == Step::Seeking => {
                 if TODO.with(|t| t.get()).is_some_and(|o| o.still) {
                     STEP.with(|s| s.set(Step::Still));
+                    if let Some(p) = player() { unsafe { pause(&p); } }
                     unsafe { let _ = PostThreadMessageW(GetCurrentThreadId(), SHOW_STILL, WPARAM(0), LPARAM(0)); }
                 } else {
                     STEP.with(|s| s.set(Step::Playing));
@@ -203,7 +205,7 @@ pub fn serve() {
             if m.hwnd.is_invalid() && m.message == ORDER {
                 let o = (m.lParam.0 != 0).then(|| *Box::from_raw(m.lParam.0 as *mut Order));
                 TODO.with(|t| t.set(o));
-                let _ = ShowWindow(view, SW_HIDE);
+                if o.is_none_or(|o| !o.still) { let _ = ShowWindow(view, SW_HIDE); }
                 if o.is_some() { if OPEN.with(|o| o.get()) { seek(); } } else {
                     STEP.with(|s| s.set(Step::Still));
                     if let Some(p) = player() { pause(&p); }
