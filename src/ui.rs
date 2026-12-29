@@ -1174,7 +1174,9 @@ impl Ui {
             self.fill(r(l, a.y, rr - l, 3.0), th.acc); self.fill(r(l, a.bottom() - 3.0, rr - l, 3.0), th.acc);
         }
         if rr - l > 190.0 {
-            for (at, t) in [(l, "Inizio"), (rr - 46.0, "Fine")] {
+            for (at, t, time) in [(l, "Inizio", from), (rr - 46.0, "Fine", to)] {
+                // Ingrandendo, un bordo può restare fuori: lì non c'è niente da indicare
+                if time < v.0 - 0.001 || time > v.0 + v.1 + 0.001 { continue; }
                 self.fill(r(at, a.bottom() - 18.0, 46.0, 18.0), th.acc);
                 self.text(r(at, a.bottom() - 18.0, 46.0, 18.0), t, 12.0, 600, th.on_acc, Align::Center);
             }

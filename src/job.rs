@@ -397,7 +397,14 @@ pub fn parse_time(s: &str) -> Result<Option<f64>, String> {
 pub fn youtube(job: &Job, urls: Vec<String>, v: Video) -> Res {
     need_youtube(job)?;
     let mut last = String::new();
-    let (files, errors) = each_link(job, &urls, |tag, u| ytdlp(job, u, &v, tag).map(|(t, f)| { last = t; f }))?;
+    let mut before = String::new();
+    let (files, errors) = each_link(job, &urls, |tag, u| {
+        let again = std::mem::replace(&mut before, u.to_string()) == u;
+        let mut r = ytdlp(job, u, &v, tag, false);
+        // YouTube a volte nega l'audio da solo ma non il video leggero, che dentro ce l'ha
+        if again && v.audio && matches!(&r, Err(e) if e == DENIED) { r = ytdlp(job, u, &v, tag, true); }
+        r.map(|(t, f)| { last = t; f })
+    })?;
     let mut t = match files.len() { 0 => String::new(), 1 => last, k => format!("Fatto: {k} file") };
     if !errors.is_empty() {
         if !t.is_empty() { t += ". "; }
@@ -421,6 +428,11 @@ pub fn each_link<T>(job: &Job, urls: &[String], mut one: impl FnMut(&str, &str) 
             let mut new = false;
             run(job, tool("yt-dlp.exe").arg("-U"), |l| new |= l.contains("Updated yt-dlp"))?;
             if new { r = one(&tag, u); }
+        }
+        // Un rifiuto spesso è passeggero: ci si riprova una volta
+        if matches!(&r, Err(e) if e == DENIED) {
+            job.set(-1.0, "YouTube ha detto di no: riprovo...");
+            r = one(&tag, u);
         }
         match r {
             Ok(f) => out.extend(f),
@@ -451,7 +463,11 @@ impl Drop for Work {
     }
 }
 
-fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
+/// Errore 403
+const DENIED: &str = "YouTube ha rifiutato il download (errore 403). Riprova tra qualche minuto.";
+
+/// `light`: l'audio si prende dal video leggero.
+fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str, light: bool) -> Res {
     let (audio, height, folder) = (v.audio, v.height, v.folder.as_path());
     let work = Work::new(folder, ".multi-tool-")?;
     job.set(-1.0, format!("{tag}Leggo il video..."));
@@ -461,7 +477,7 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
         .args(["--print", "before_dl:@T|%(playlist_index|0)s|%(n_entries|0)s|%(title)s", "--print", "after_move:@F|%(filepath)s", "--ffmpeg-location"])
         .arg(tools_dir()).args(["-o", "%(title)s.%(ext)s", "-P"]).arg(&work.0);
     if audio {
-        c.args(["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0", "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"]);
+        c.args(["-f", if light { "18/b" } else { "ba/b" }, "-x", "--audio-format", "mp3", "--audio-quality", "0", "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"]);
     } else {
         // H.264 + AAC si aprono ovunque; oltre i 1080p YouTube offre solo altri formati
         let sort = if height == 0 { "res,vcodec:h264,acodec:m4a".to_string() } else { format!("res:{height},vcodec:h264,acodec:m4a") };
@@ -555,5 +571,7 @@ pub fn explain(err: &str) -> String {
     else if has("unavailable") || has("not available") { "Il video non è disponibile.".into() }
     else if has("unsupported url") || has("not a valid url") { "Questo link non porta a un video che so scaricare.".into() }
     else if has("getaddrinfo") || has("timed out") || has("unable to connect") || has("failed to resolve") { "Connessione assente o troppo lenta. Riprova.".into() }
+    // Col pezzo lo dice ffmpeg, più su dell'ultima riga
+    else if err.contains("403") && err.contains("Forbidden") { DENIED.into() }
     else { l.trim_start_matches("ERROR:").trim().chars().take(220).collect() }
 }

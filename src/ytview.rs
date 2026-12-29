@@ -13,7 +13,6 @@ use windows::Win32::Foundation::RECT;
 pub struct Stream { pub address: String, pub title: String, pub secs: f64 }
 
 pub struct View {
-    pub url: String,
     pub found: Arc<Mutex<Option<Stream>>>,
     pub from: f64,
     pub to: f64,
@@ -39,8 +38,8 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(url: String) -> View {
-        View { url, found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, peek: None, toggle: false, shown: false, asked: None }
+    pub fn new() -> View {
+        View { found: Default::default(), from: 0.0, to: 0.0, pos: 0.0, placed: false, playing: false, until: 0.0, view: (0.0, 0.0), resume: false, peek: None, toggle: false, shown: false, asked: None }
     }
     /// Il lettore è stato fermato o chiuso da fuori: la prossima volta si riparte da qui.
     /// Avanti o indietro con le frecce: se andava, va avanti da lì.
@@ -64,13 +63,21 @@ pub fn drop_copy() { let _ = std::fs::remove_dir_all(copy_dir()); }
 /// file invece va sempre, e ci si sposta subito.
 pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>) -> job::Res {
     job::need_youtube(job)?;
+    // Se non va, si guarda se è uscito un yt-dlp nuovo e si riprova
+    let (found, errors) = job::each_link(job, &[url], |_, u| copy(job, u).map(|s| vec![s]))?;
+    let Some(s) = found.into_iter().next() else { return Err(errors.into_iter().next().unwrap_or_default()) };
+    *out.lock().unwrap() = Some(s);
+    Ok((String::new(), vec![]))
+}
+
+fn copy(job: &Job, url: &str) -> Result<Stream, String> {
     job.set(-1.0, "Cerco il video su YouTube...");
     drop_copy();
     std::fs::create_dir_all(copy_dir()).map_err(|e| format!("Non riesco a scrivere sul disco: {e}"))?;
     let mut c = job::tool("yt-dlp.exe");
     c.args(["--ignore-config", "--no-playlist", "--encoding", "utf-8", "-f", FORMAT, "--print", "%(duration)s", "--print", "%(title)s", "--print", "after_move:filepath"]);
     c.args(["--newline", "--progress", "--progress-template", "download:@P|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s", "-o", "%(id)s.%(ext)s", "-P"]).arg(copy_dir());
-    c.arg("--").arg(&url);
+    c.arg("--").arg(url);
     let mut lines = vec![];
     let (ok, err) = job::run(job, &mut c, |l| match l.strip_prefix("@P|") {
         Some(p) => {
@@ -83,7 +90,7 @@ pub fn fetch(job: &Job, url: String, out: Arc<Mutex<Option<Stream>>>) -> job::Re
         None => lines.push(l.to_string()),
     })?;
     match parse(&lines) {
-        Some(s) if ok => { *out.lock().unwrap() = Some(s); Ok((String::new(), vec![])) }
+        Some(s) if ok => Ok(s),
         _ if err.contains("Requested format is not available") => Err("YouTube non mi dà la copia da guardare per questo video. Scrivi i tempi a mano: il download funziona lo stesso.".into()),
         _ if ok => Err("Questo video non si può guardare qui (è una diretta?). Scrivi i tempi a mano.".into()),
         _ => Err(job::explain(&err)),
@@ -192,6 +199,7 @@ impl App {
         self.ui.round(bar, 6.0, Some(th.card), Some((th.line, 1.0)));
         for k in 1..20 { self.ui.fill(r(bar.x + bar.w * k as f32 / 20.0, bar.y + if k % 5 == 0 { 18.0 } else { 24.0 }, 1.0, if k % 5 == 0 { 24.0 } else { 12.0 }), th.line); }
         let mut view = v.view;
+        if v.playing && !self.ui.dragging() { play::follow(&mut view, v.pos, s.secs); }
         match self.ui.wave("yv", bar, s.secs, &mut view, v.from, v.to, true, v.pos) {
             // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
             Waved::Range(f, t) => if (f, t) != (v.from, v.to) {
@@ -227,6 +235,7 @@ impl App {
         if t.skip != 0.0 {
             v.pos = (v.pos + t.skip).clamp(0.0, s.secs);
             v.again();
+            play::follow(&mut v.view, v.pos, s.secs);
             self.spin = true;
         }
         if t.set_in { v.from = v.pos; if v.to <= v.from + 0.1 { v.to = s.secs; } }

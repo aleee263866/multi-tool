@@ -60,6 +60,11 @@ pub fn span(pos: f64, from: f64, to: f64, secs: f64) -> (f64, f64) {
     if pos > to + 0.3 && pos < secs - 0.2 { (pos, secs) } else if pos >= to - 0.3 { (from, to) } else { (pos, to) }
 }
 
+/// Ingrandendo la barra, il cursore che va esce dalla parte che si vede: la si sposta con lui.
+pub fn follow(view: &mut (f64, f64), pos: f64, secs: f64) {
+    if view.1 > 0.0 && view.1 < secs && (pos < view.0 || pos > view.0 + view.1) { view.0 = (pos - view.1 * 0.05).clamp(0.0, secs - view.1); }
+}
+
 /// Ferma il video e lo nasconde. Il lettore resta aperto, così la volta dopo parte subito.
 pub fn stop() {
     AT.with(|a| a.set(None));

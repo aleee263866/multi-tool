@@ -944,7 +944,7 @@ fn exec(h: HWND, c: Cmd) {
         }
         Cmd::YtWatch(url) => {
             if with(|a| a.jobs[YOUTUBE].running()) == Some(true) { return; }
-            let v = ytview::View::new(url.clone());
+            let v = ytview::View::new();
             let out = v.found.clone();
             with(|a| { a.jobs[YOUTUBE].clear(); a.yt = Some(Box::new(v)); });
             start(YOUTUBE, move |j| ytview::fetch(j, url, out));

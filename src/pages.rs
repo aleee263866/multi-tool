@@ -2090,6 +2090,7 @@ impl App {
         let mut view = d.view;
         // Dove si è: dove sta suonando, dove si è cliccato, o all'inizio del pezzo
         let pos = if playing { play::at().unwrap_or(d.cursor.unwrap_or(from)) } else { d.cursor.unwrap_or(from) };
+        if playing && !self.ui.dragging() { play::follow(&mut view, pos, secs); }
         match self.ui.wave("cut", a, secs, &mut view, from, to, !video, pos) {
             // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
             Waved::Range(f, t) => if (f, t) != (from, to) { set = Some((f, t)); },
@@ -2115,7 +2116,9 @@ impl App {
         // In pausa si resta dove si era
         if tr.play { if playing { d.cursor = play::at().or(d.cursor); } self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         if tr.skip != 0.0 {
-            d.cursor = Some((pos + tr.skip).clamp(0.0, secs));
+            let c = (pos + tr.skip).clamp(0.0, secs);
+            d.cursor = Some(c);
+            play::follow(&mut d.view, c, secs);
             if playing { d.resume = true; play::stop(); }
         }
         // Qui e non con un comando, che aspetterebbe il prossimo clic
