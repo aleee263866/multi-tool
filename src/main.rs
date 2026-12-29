@@ -307,7 +307,8 @@ unsafe fn run(h: HWND) {
             dispatch(h, &m);
             if t.elapsed().as_millis() >= 8 { more = true; break; }
         }
-        let moved = MOVED.with(|c| c.take());
+        // Se il mouse si sposta senza entrare o uscire da niente si vedrebbe la stessa cosa: non si ridisegna
+        let moved = MOVED.with(|c| c.take()) && with(|a| a.carry.is_some() || a.simba.is_some() || a.ui.mouse_changes()).unwrap_or(false);
         let busy = with(|a| a.ui.busy).unwrap_or(false);
         let drawn = DRAWN.with(|c| c.take());
         if (moved || busy) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
