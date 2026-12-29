@@ -26,7 +26,6 @@ mod recent;
 mod reader;
 mod script;
 mod setup;
-mod simba;
 mod ui;
 mod update;
 mod win;
@@ -177,7 +176,7 @@ fn main() {
             yt_cut: false, yt_seen: String::new(), pdf_mode: 0, ocr_ready: false, wins: vec![], qr_mode: 0, qr_read: None, lock_target: None, holders: Default::default(),
             scan: Default::default(), quick: Default::default(), sure: false, disk_view: 0, disk_at: 0, kids: None, picked: Default::default(), hotkeys,
             recording: None, key_note: String::new(), set_tab: 0, autostart: win::autostart(), send_to: win::send_to(), loose: setup::loose(), places: vec![], born: std::time::Instant::now(), icon: HICON::default(), icon_as: (0, 0), tint: Default::default(), script: Default::default(), dpi: s, carry: None, landed: std::time::Instant::now(), tidy: false, spots: vec![], marked: None, rename: None, before_reset: None, foot_at: ui::r(0.0, 0.0, 0.0, 0.0), tip: None, news: known, ready: None,
-            drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), simba: None, taps: (0, std::time::Instant::now()), parts: vec![], undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
+            drag: None, invite: pages::Invite::none(), scene: pages::Scene::none(), shown: std::time::Instant::now(), part: std::time::Instant::now(), slide: (0.0, 0.0), notice: 0, order_was: Default::default(), whole: false, tip_was: Default::default(), undo: None, peek: Default::default(), typed: (String::new(), std::time::Instant::now()),
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -342,7 +341,7 @@ fn adopt_old_components() {
 }
 
 fn theme(c: &Config) -> Theme {
-    ui::theme(match c.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, c.accent, c.tinted)
+    ui::theme(match c.theme { 1 => false, 2 => true, _ => win::system_is_dark() }, c.accent)
 }
 
 /// Barra del titolo dello stesso colore della finestra (Windows 11) o almeno chiara/scura (Windows 10).
@@ -615,12 +614,9 @@ fn draw(h: HWND, i: Input) {
         let _ = GetClientRect(h, &mut r);
         if r.right < 1 || r.bottom < 1 { return vec![]; }
         hand.0 = a.ui.hand;
-        let t0 = std::time::Instant::now();
         a.frame(r.right, r.bottom, i);
-        let t1 = t0.elapsed();
         let dc = GetDC(Some(h));
         a.ui.blit(dc);
-        bench(t1, t0.elapsed() - t1, r.right, r.bottom);
         ReleaseDC(Some(h), dc);
         let _ = ValidateRect(Some(h), None);
         hand.1 = a.ui.hand;
@@ -656,7 +652,7 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
         VK_TAB if !ctrl => i.key = if shift { Key::BackTab } else { Key::Tab },
         VK_ESCAPE if with(|a| a.rename.is_some()) == Some(true) => { end_rename(false); refresh(h); return true; }
         VK_RETURN if in_edit && with(|a| a.rename.is_some() && a.ui.edit_handle(rename_edit()) == Some(m.hwnd)) == Some(true) => { end_rename(true); refresh(h); return true; }
-        VK_ESCAPE => { if with(|a| a.put_back() || a.simba.take().is_some() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
+        VK_ESCAPE => { if with(|a| a.put_back() || a.ask.take().is_some() || std::mem::take(&mut a.tidy)) == Some(true) { refresh(h); } else { hide(h); } return true; }
         // Tasto tenuto premuto: vale una volta sola
         VK_SPACE | VK_RETURN if !in_edit && m.lParam.0 >> 30 & 1 == 1 => return true,
         VK_SPACE | VK_RETURN if !in_edit => i.key = Key::Activate,
@@ -718,13 +714,12 @@ fn above_foot(h: HWND) -> Option<(f32, Theme, POINT)> {
 
 fn show_look(h: HWND) {
     let Some((s, _, p)) = above_foot(h) else { return };
-    let now = || with(|a| float::Look { theme: a.cfg.theme, accent: a.cfg.accent, tinted: a.cfg.tinted, th: a.ui.th }).unwrap_or(float::Look { theme: 0, accent: ui::ACCENTS[0].1, tinted: false, th: ui::theme(false, ui::ACCENTS[0].1, false) });
+    let now = || with(|a| float::Look { theme: a.cfg.theme, accent: a.cfg.accent, th: a.ui.th }).unwrap_or(float::Look { theme: 0, accent: ui::ACCENTS[0].1, th: ui::theme(false, ui::ACCENTS[0].1) });
     float::look(h, s, p, now, |h, c| {
         let v = c & 0xFF_FFFF;
         match c & !0xFF_FFFF {
             float::THEME => { with(|a| a.cfg.theme = v as usize); exec(h, Cmd::Theme); }
             float::ACCENT => { with(|a| a.cfg.accent = v); exec(h, Cmd::Theme); }
-            float::TINTED => { with(|a| a.cfg.tinted = v == 1); exec(h, Cmd::Theme); }
             float::TINT => exec(h, Cmd::Tint(v)),
             float::TINT_DONE => { exec(h, Cmd::Tint(v)); exec(h, Cmd::TintDone); }
             _ => {}
@@ -865,11 +860,7 @@ fn exec(h: HWND, c: Cmd) {
             }
         }
         // Tutta l'app segue la tavolozza senza dissolvenze; icone fuori dalla finestra e file aspettano che si lasci
-        Cmd::Tint(c) => {
-            let new = with(|a| { a.cfg.accent = c; let t = theme(&a.cfg); let was = a.ui.th.side; a.ui.set_theme(t); a.look_is(t); (t.side != was).then_some(t) }).flatten();
-            // Con lo sfondo colorato anche la barra del titolo va dietro alla mano
-            if let Some(t) = new { paint_frame(h, t); }
-        }
+        Cmd::Tint(c) => { with(|a| { a.cfg.accent = c; let t = theme(&a.cfg); a.ui.set_theme(t); a.look_is(t); }); }
         Cmd::TintDone => { with(|a| a.cfg.save()); redress(h); }
         Cmd::Convert => {
             let Some((v, f, side)) = with(|a| { let (f, k) = a.formats(); (a.files[CONVERT].v.clone(), f[a.fmt[k].min(f.len() - 1)], SIDES[a.side]) }) else { return };
@@ -1327,7 +1318,6 @@ unsafe fn tray_menu(h: HWND) {
 /// Tasto destro su uno strumento, sul titolo di una sezione o su un punto vuoto della barra.
 /// `keys`: chiesto da tastiera, vale per lo strumento scelto con Tab.
 unsafe fn tool_menu(h: HWND, keys: bool) {
-    if with(|a| a.simba.is_some()) == Some(true) { return; }
     if with(|a| a.rename.is_some()) == Some(true) { end_rename(true); }
     let mut p = POINT::default();
     let _ = GetCursorPos(&mut p);
@@ -1386,7 +1376,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
             if r.right > 0 && r.bottom > 0 {
-                with(|a| { let t0 = std::time::Instant::now(); a.frame(r.right, r.bottom, Input::default()); let t1 = t0.elapsed(); a.ui.blit(dc); bench(t1, t0.elapsed() - t1, r.right, r.bottom); });
+                with(|a| { a.frame(r.right, r.bottom, Input::default()); a.ui.blit(dc); });
                 animate(h);
                 DRAWN.with(|c| c.set(true));
             }
@@ -1581,11 +1571,4 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     LRESULT(0)
-}
-
-// Solo per la misura: non va su main
-fn bench(frame: std::time::Duration, blit: std::time::Duration, w: i32, h: i32) {
-    use std::io::Write;
-    let Ok(p) = std::env::var("MT_BENCH") else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{} {} {w} {h}", frame.as_micros(), blit.as_micros()); }
 }
