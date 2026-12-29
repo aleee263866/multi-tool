@@ -47,6 +47,18 @@ pub fn at() -> Option<f64> { AT.with(|a| a.get()) }
 pub fn current(turn: usize) -> bool { NOW.with(|n| n.borrow().as_ref().is_some_and(|r| r.going && r.turn == turn)) }
 pub fn moved(turn: usize, ms: isize) { if current(turn) { AT.with(|a| a.set(Some(ms as f64 / 1000.0))); } }
 
+/// Arrivato in fondo da solo: il lettore si è già messo in pausa, e l'ultimo fotogramma resta lì.
+pub fn done() {
+    AT.with(|a| a.set(None));
+    NOW.with(|n| if let Some(r) = n.borrow_mut().as_mut() { r.going = false; });
+}
+
+/// Da dove a dove va il play premuto stando in `pos`: fino alla fine del pezzo; se si è già lì si riguarda il pezzo,
+/// e se si è più in là si va avanti fino in fondo.
+pub fn span(pos: f64, from: f64, to: f64, secs: f64) -> (f64, f64) {
+    if pos > to + 0.3 && pos < secs - 0.2 { (pos, secs) } else if pos >= to - 0.3 { (from, to) } else { (pos, to) }
+}
+
 /// Ferma il video e lo nasconde. Il lettore resta aperto, così la volta dopo parte subito.
 pub fn stop() {
     AT.with(|a| a.set(None));
@@ -92,8 +104,8 @@ pub fn prepare(file: &Path) { if wanted(file) { open_for(file); if NOW.with(|n| 
 
 /// `at`: dove far vedere il video, in pixel della finestra. Vuoto per i soli audio.
 pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>, still: bool) -> bool {
-    // Da fermo a fermo il riquadro resta: si vede il fotogramma di prima finché non c'è quello nuovo
-    if still { AT.with(|a| a.set(None)); } else { stop(); }
+    // Col video il riquadro resta: si vede il fotogramma di prima finché non c'è quello nuovo, senza lampi neri
+    if still || at.is_some() { AT.with(|a| a.set(None)); } else { stop(); }
     END.with(|e| e.set(to));
     open_for(file);
     let turn = NOW.with(|n| n.borrow_mut().as_mut().map_or(0, |r| { r.turn += 1; r.going = true; r.turn }));
@@ -102,6 +114,20 @@ pub fn start(file: &Path, from: f64, to: f64, at: Option<RECT>, still: bool) -> 
     let ok = say(&format!("{turn} {from} {to} {} {} {} {} {}\n", r.left, r.top, r.right - r.left, r.bottom - r.top, still as u8));
     if !ok { close(); }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn il_play_si_ferma_alla_fine_del_pezzo() {
+        let s = |pos| super::span(pos, 10.0, 20.0, 100.0);
+        assert_eq!(s(12.0), (12.0, 20.0));
+        assert_eq!(s(0.0), (0.0, 20.0));
+        // Fermi sulla fine: si riguarda il pezzo
+        assert_eq!(s(20.02), (10.0, 20.0));
+        assert_eq!(s(50.0), (50.0, 100.0));
+        assert_eq!(super::span(100.0, 0.0, 100.0, 100.0), (0.0, 100.0));
+    }
 }
 
 // ---------- La copia usa e getta ----------
@@ -205,7 +231,7 @@ pub fn serve() {
             if m.hwnd.is_invalid() && m.message == ORDER {
                 let o = (m.lParam.0 != 0).then(|| *Box::from_raw(m.lParam.0 as *mut Order));
                 TODO.with(|t| t.set(o));
-                if o.is_none_or(|o| !o.still) { let _ = ShowWindow(view, SW_HIDE); }
+                if o.is_none() { let _ = ShowWindow(view, SW_HIDE); }
                 if o.is_some() { if OPEN.with(|o| o.get()) { seek(); } } else {
                     STEP.with(|s| s.set(Step::Still));
                     if let Some(p) = player() { pause(&p); }

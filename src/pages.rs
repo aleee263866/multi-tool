@@ -2065,7 +2065,7 @@ impl App {
         }
         // Striscia dei fotogrammi o onda, con il pezzo scelto
         y += 14.0;
-        let a = r(b.x + 14.0, y, b.w - 28.0, if d.video { 48.0 } else { (b.h - 330.0).clamp(80.0, 160.0) });
+        let a = r(b.x + 22.0, y, b.w - 44.0, if d.video { 48.0 } else { (b.h - 330.0).clamp(80.0, 160.0) });
         self.ui.fill(a, th.card);
         if d.video {
             for (k, i) in d.strip.iter().enumerate() {
@@ -2105,7 +2105,8 @@ impl App {
         let tr = self.transport(b, y, playing);
         let ta = self.ui.edit(id("cut-a", 0), tr.start, "0:00", false);
         let tb = self.ui.edit(id("cut-b", 0), tr.end, "1:30", false);
-        if tr.play { self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
+        // In pausa si resta dove si era
+        if tr.play { if playing { d.cursor = play::at().or(d.cursor); } self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         if tr.skip != 0.0 {
             d.cursor = Some((pos + tr.skip).clamp(0.0, secs));
             if playing { self.cmds.push(Cmd::StopPlay); self.cmds.push(Cmd::PlayCut); }

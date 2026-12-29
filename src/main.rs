@@ -718,7 +718,6 @@ unsafe fn key(h: HWND, m: &MSG) -> bool {
             with(|a| if let Some(v) = &mut a.yt {
                 let secs = v.found.lock().unwrap().as_ref().map_or(0.0, |s| s.secs);
                 v.pos = (v.pos + by).clamp(0.0, secs);
-                play::stop();
                 v.lost();
             });
             refresh(h);
@@ -1076,7 +1075,7 @@ fn exec(h: HWND, c: Cmd) {
         Cmd::PlayCut => {
             let Some(Some((f, from, to, video, v, s))) = with(|a| { let d = a.cut.lock().unwrap(); d.file.clone().map(|f| {
                 // Dal punto cliccato, se ce n'è uno: fino alla fine del pezzo, o del file se è più in là
-                let (from, to) = match d.cursor { Some(c) if c < d.secs - 0.1 => (c, if c < d.to - 0.05 { d.to } else { d.secs }), _ => (d.from, d.to) };
+                let (from, to) = d.cursor.map_or((d.from, d.to), |c| play::span(c, d.from, d.to, d.secs));
                 (f, from, to, d.video, a.view, a.ui.s)
             }) }) else { return };
             let px = |v: f32| (v * s).round() as i32;
@@ -1586,7 +1585,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_SETTINGCHANGE => { with(|a| a.ui.motion = ui::motion()); retheme(h); }
         play::WM_PLAY_AT => play::moved(wp.0, lp.0),
         play::WM_PLAY_END => {
-            if lp.0 == 1 { if with(|a| a.yt.is_some()) == Some(true) { play::failed(); video_failed(); } else if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { play::stop(); }
+            if lp.0 == 1 { if with(|a| a.yt.is_some()) == Some(true) { play::failed(); video_failed(); } else if play::failed() { overlay::toast("Windows non sa riprodurre questo file, ma puoi tagliarlo lo stesso", None); } } else if play::current(wp.0) { if with(|a| a.yt.is_some()) == Some(true) { play::done(); } else { play::stop(); } }
             refresh(h);
         }
         WM_ACTIVATE => {
