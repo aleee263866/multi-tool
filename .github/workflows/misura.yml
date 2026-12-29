@@ -1,0 +1,30 @@
+name: Misura
+on:
+  push:
+    branches: [claude/project-thread-5c5ad1]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -C target-feature=+crt-static
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - shell: pwsh
+        run: |
+          Copy-Item target/release/multi-tool.exe $env:RUNNER_TEMP/dopo.exe
+          python prove/spia.py
+          cargo build --release --locked
+          Copy-Item target/release/multi-tool.exe $env:RUNNER_TEMP/spia.exe
+          git checkout src
+          git checkout ed2e3f7 -- src
+          cargo build --release --locked
+          ./prove/misura.ps1 target/release/multi-tool.exe $env:RUNNER_TEMP/dopo.exe $env:RUNNER_TEMP/spia.exe
+      - run: ./prove/parte.ps1 $env:RUNNER_TEMP/dopo.exe
+        shell: pwsh
