@@ -52,7 +52,7 @@ pub fn tidy() {
     for p in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
         let n = win::file_name(&p);
         let ours = n.strip_prefix("multi-tool-").and_then(|n| n.strip_suffix(ROOM)).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if ours { let _ = std::fs::remove_dir_all(p); }
+        if ours && p != waiting_room() { let _ = std::fs::remove_dir_all(p); }
     }
 }
 

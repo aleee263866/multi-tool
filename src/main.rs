@@ -145,10 +145,8 @@ fn main() {
             return;
         }
         if ident::BETA { ident::borrow_parts(); } else { adopt_old_components(); }
-        phone::tidy();
-        // Resti di una chiusura improvvisa
-        cut::drop_fetched();
-        ytview::drop_copy();
+        // Resti di una chiusura improvvisa. Da parte: la cartella dei file temporanei può averne migliaia, e la finestra non aspetta
+        std::thread::spawn(|| { cut::drop_fetched(); ytview::drop_copy(); phone::tidy(); });
         if !fresh { update::tidy(settled); }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         overlay::register();
