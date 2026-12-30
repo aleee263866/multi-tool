@@ -117,9 +117,10 @@ impl App {
             let q = r(b.x, b.y + 40.0, b.w, 48.0);
             self.ui.round(q, 8.0, Some(th.acc_soft), None);
             self.ui.icon(ic::TRIANGLE_ALERT, q.x + 14.0, q.y + 15.0, 18.0, th.acc_text);
-            let (t, w) = (winget::cant_text(&st.cant), q.w - 58.0);
+            let (t, w) = (winget::cant_text(&st.cant), q.w - 98.0);
             let h = self.ui.para_height(w, &t, 13.0).min(38.0);
             self.ui.para(r(q.x + 44.0, q.y + (q.h - h) / 2.0, w, h), &t, 13.0, th.text);
+            if self.ui.icon_button(id("up-ok", 0), r(q.right() - 42.0, q.y + 7.0, 34.0, 34.0), ic::X, true) { winget::close_notice(&mut st.cant); }
         }
         let a = r(b.x, b.y + 40.0 + warn, b.w, b.h - 40.0 - 84.0 - warn);
         let mut flip = None;

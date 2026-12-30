@@ -22,7 +22,7 @@ pub enum Status {
     Done, Failed(String),
 }
 
-pub struct Row { pub app: Found, pub on: bool, pub status: Status, pub icon: isize }
+pub struct Row { pub app: Found, /** L'installatore si è già fermato una volta: riprovando si apre la sua finestra, che dice il perché */ pub by_hand: bool, pub on: bool, pub status: Status, pub icon: isize }
 
 impl Drop for Row {
     fn drop(&mut self) { crate::startup::drop_icon(self.icon); }
@@ -119,10 +119,13 @@ pub fn search(job: &Job, out: Shared) -> job::Res {
         return Err(format!("winget non ha risposto: {why}"));
     }
     cant.extend(without(&mut found, &std::fs::read_to_string(cant_file()).unwrap_or_default()));
+    // Avviso già chiuso: non torna, a meno che non ci si riprovi con una versione nuova
+    let closed = std::fs::read_to_string(closed_file()).unwrap_or_default();
+    cant.retain(|n| !closed.lines().any(|l| l == n));
     let installed = installed();
     let list = found.into_iter().map(|app| {
         let icon = picture(&installed, &app.name).map_or(0, |f| crate::startup::icon(&f));
-        Row { app, on: false, status: Status::Idle, icon }
+        Row { app, by_hand: false, on: false, status: Status::Idle, icon }
     }).collect();
     *out.lock().unwrap() = State { list: Some(list), cant, missing: false };
     Ok((String::new(), vec![]))
@@ -234,10 +237,11 @@ fn direct(old: &str) -> Option<String> {
 
 /// Un programma alla volta. L'installatore resta libero di riaprire il programma: non si chiude insieme a noi.
 /// `at` riceve cosa sta succedendo e se ormai sta installando.
-fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32, bool)) -> Result<(), String> {
+fn upgrade(winget: &PathBuf, id: &str, by_hand: bool, mut at: impl FnMut(String, f32, bool)) -> Result<(), String> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(winget)
-        .args(["upgrade", "--id", id, "--exact", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
+        .args(["upgrade", "--id", id, "--exact", "--source", "winget", if by_hand { "--interactive" } else { "--silent" }, "--accept-package-agreements", "--accept-source-agreements"])
+        .args((!by_hand).then_some("--disable-interactivity"))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW)
         .spawn().map_err(|_| "winget non parte".to_string())?;
     // Si legge da un altro thread: "Ferma" non deve aspettare che winget dica qualcosa
@@ -290,12 +294,20 @@ fn upgrade(winget: &PathBuf, id: &str, mut at: impl FnMut(String, f32, bool)) ->
         Ok(s) if s.success() => Ok(()),
         s => Err(match s.ok().and_then(|s| s.code()).and_then(|c| why(c as u32)) {
             Some(t) => t.into(),
+            None if stopped(&last).is_some() => format!("{HALTED} (codice {}). Riprova: si apre la sua finestra e vedi il perché.", stopped(&last).unwrap_or_default()),
             None if last.is_empty() => "Non riuscito".into(),
             None => last,
         }),
     }
 }
 
+/// "Programma di installazione non riuscito con codice di uscita: '131'": il numero è di quell'installatore, non di winget.
+fn stopped(line: &str) -> Option<&str> {
+    let l = line.to_lowercase();
+    if !l.contains("codice di uscita") && !l.contains("exit code") { return None; }
+    line.rsplit(|c: char| !c.is_ascii_digit()).find(|w| !w.is_empty())
+}
+const HALTED: &str = "Il suo installatore si è fermato";
 const CANT: &str = "winget non può aggiornarlo";
 
 /// I codici di winget (doc/windows/package-manager/winget/returnCodes.md) detti corti: le sue frasi non stanno nella riga.
@@ -326,9 +338,9 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
         let (next, waiting) = {
             let l = st.lock().unwrap();
             let mut q = l.list.iter().flatten().filter(|r| r.status == Status::Waiting);
-            (q.next().map(|r| (r.app.id.clone(), r.app.name.clone())), q.count())
+            (q.next().map(|r| (r.app.id.clone(), r.app.name.clone(), r.by_hand)), q.count())
         };
-        let Some((id, name)) = next else { break };
+        let Some((id, name, by_hand)) = next else { break };
         if STOP.load(Relaxed) { set(&id, Status::Idle); continue; }
         if PAUSE.load(Relaxed) { break; }
         SKIP.store(false, Relaxed);
@@ -337,7 +349,7 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
         let all = n + waiting;
         let step = format!("{n} di {all}: {name}");
         job.set((n - 1) as f32 / all as f32, step.clone());
-        match upgrade(&winget, &id, |text, k, locked| {
+        match upgrade(&winget, &id, by_hand, |text, k, locked| {
             // In basso c'è lo stesso che nella riga, che scorrendo l'elenco può non vedersi
             let now = format!("{step}. {text}");
             set(&id, Status::Working(text, k, locked));
@@ -355,13 +367,25 @@ pub fn update(job: &Job, st: Shared) -> job::Res {
                     if let Some(at) = list.iter().position(|r| r.app.id == id) { let r = list.remove(at); remember(&id, &r.app.new); l.cant.push(r.app.name.clone()); }
                 }
             }
-            Err(e) => { failed += 1; set(&id, Status::Failed(e)); }
+            Err(e) => {
+                failed += 1;
+                if e.starts_with(HALTED) { if let Some(r) = st.lock().unwrap().list.iter_mut().flatten().find(|r| r.app.id == id) { r.by_hand = true; } }
+                set(&id, Status::Failed(e));
+            }
         }
     }
     let mut t = match done { 1 => "1 programma aggiornato".to_string(), n => format!("{n} programmi aggiornati") };
     if failed > 0 { t += &if failed == 1 { ", 1 non riuscito".to_string() } else { format!(", {failed} non riusciti") }; }
     if gone > 0 { t += &if gone == 1 { ", 1 non si può aggiornare da qui".to_string() } else { format!(", {gone} non si possono aggiornare da qui") }; }
     Ok((t, vec![]))
+}
+
+fn closed_file() -> PathBuf { win::local_data().join("avvisi-chiusi.txt") }
+/// Chiuso con la X: di questi non si avvisa più.
+pub fn close_notice(names: &mut Vec<String>) {
+    let mut all = std::fs::read_to_string(closed_file()).unwrap_or_default();
+    for n in names.drain(..) { if !all.lines().any(|l| l == n) { all += &n; all.push('\n'); } }
+    let _ = std::fs::write(closed_file(), all);
 }
 
 /// L'avviso per quelli che da qui non si possono aggiornare.
@@ -423,7 +447,7 @@ mod tests {
         let quick = Direct::new().expect("impostazioni di winget");
         let start = std::time::Instant::now();
         let mut pressed = None;
-        let r = upgrade(&winget, &big, |t, k, locked| {
+        let r = upgrade(&winget, &big, false, |t, k, locked| {
             println!("{:.1} s: {t} {locked}", start.elapsed().as_secs_f32());
             if pressed.is_none() && k > 0.02 && !locked { STOP.store(true, Relaxed); pressed = Some(std::time::Instant::now()); }
         });
@@ -437,7 +461,7 @@ mod tests {
         // Lasciato andare: si aggiorna
         STOP.store(false, Relaxed);
         let before = version(&small);
-        upgrade(&winget, &small, |t, _, locked| println!("{t} {locked}")).unwrap();
+        upgrade(&winget, &small, false, |t, _, locked| println!("{t} {locked}")).unwrap();
         assert_ne!(version(&small), before);
         // I MB arrivano subito, e le impostazioni tornano com'erano
         assert!(first < 20.0, "primo MB dopo {first} s");
@@ -477,6 +501,9 @@ mod tests {
         // -1978335189, come lo dà il processo
         assert_eq!(why(-1978335189i32 as u32), Some(CANT));
         assert!(why(1).is_none());
+        assert_eq!(stopped("Programma di installazione non riuscito con codice di uscita: '131'"), Some("131"));
+        assert_eq!(stopped("Installer failed with exit code: 1603"), Some("1603"));
+        assert_eq!(stopped("Errore 404"), None);
     }
     #[test]
     fn quelli_che_winget_non_puo_stanno_a_parte() {
