@@ -47,7 +47,7 @@ impl Photo {
 pub fn waiting_room() -> PathBuf { std::env::temp_dir().join(format!("multi-tool-{}{ROOM}", std::process::id())) }
 const ROOM: &str = "-foto";
 
-/// Le foto rimaste da una volta in cui il programma non si è chiuso bene. Va chiamata prima che ne arrivino altre.
+/// Le foto rimaste da una volta in cui il programma non si è chiuso bene. Quelle di adesso non le tocca.
 pub fn tidy() {
     for p in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().map(|e| e.path()) {
         let n = win::file_name(&p);
@@ -493,9 +493,13 @@ mod tests {
         drop(q);
         assert!(!d.exists());
         // Rimasta da una volta chiusa male
+        let old = std::env::temp_dir().join(format!("multi-tool-0{ROOM}"));
+        std::fs::create_dir_all(old.join("prova")).unwrap();
+        // La pulizia gira mentre l'app è già aperta: le foto di adesso restano
         std::fs::create_dir_all(&d).unwrap();
         tidy();
-        assert!(!waiting_room().exists());
+        assert!(!old.exists() && d.exists());
+        std::fs::remove_dir_all(waiting_room()).unwrap();
     }
 
     fn ask(s: &Server, path: &str) -> String {
