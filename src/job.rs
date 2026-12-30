@@ -120,7 +120,10 @@ const FFMPEG_SUM: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/lates
 const DENO_SUM: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum";
 
 /// Scarica in memoria qualcosa di piccolo. None se non arriva entro pochi secondi.
-pub fn http_small(url: &str, max: usize) -> Option<Vec<u8>> {
+pub fn http_small(url: &str, max: usize) -> Option<Vec<u8>> { http_ask(url, max, None) }
+
+/// Lo stesso, mandando prima `json` se c'è.
+pub fn http_ask(url: &str, max: usize, json: Option<&str>) -> Option<Vec<u8>> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
     let (whost, wpath) = (wide(host), wide(format!("/{path}")));
     unsafe {
@@ -128,8 +131,10 @@ pub fn http_small(url: &str, max: usize) -> Option<Vec<u8>> {
         let s = open(WinHttpOpen(w!("Multi-Tool/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         let _ = WinHttpSetTimeouts(s.0, 4000, 4000, 6000, 6000);
         let c = open(WinHttpConnect(s.0, PCWSTR(whost.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0))?;
-        let q = open(WinHttpOpenRequest(c.0, w!("GET"), PCWSTR(wpath.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(q.0, None, None, 0, 0, 0).ok()?;
+        let q = open(WinHttpOpenRequest(c.0, if json.is_some() { w!("POST") } else { w!("GET") }, PCWSTR(wpath.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        let kind: Vec<u16> = "Content-Type: application/json".encode_utf16().collect();
+        let n = json.map_or(0, |j| j.len() as u32);
+        WinHttpSendRequest(q.0, json.map(|_| &kind[..]), json.map(|j| j.as_ptr() as *const c_void), n, n, 0).ok()?;
         WinHttpReceiveResponse(q.0, std::ptr::null_mut()).ok()?;
         let (mut b, mut n) = ([0u16; 32], 64u32);
         WinHttpQueryHeaders(q.0, WINHTTP_QUERY_STATUS_CODE, PCWSTR::null(), Some(b.as_mut_ptr() as *mut c_void), &mut n, std::ptr::null_mut()).ok()?;
@@ -397,7 +402,14 @@ pub fn parse_time(s: &str) -> Result<Option<f64>, String> {
 pub fn youtube(job: &Job, urls: Vec<String>, v: Video) -> Res {
     need_youtube(job)?;
     let mut last = String::new();
-    let (files, errors) = each_link(job, &urls, |tag, u| ytdlp(job, u, &v, tag).map(|(t, f)| { last = t; f }))?;
+    let mut before = String::new();
+    let (files, errors) = each_link(job, &urls, |tag, u| {
+        let again = std::mem::replace(&mut before, u.to_string()) == u;
+        let mut r = ytdlp(job, u, &v, tag, false);
+        // YouTube a volte nega l'audio da solo ma non il video leggero, che dentro ce l'ha
+        if again && v.audio && matches!(&r, Err(e) if e == DENIED) { r = ytdlp(job, u, &v, tag, true); }
+        r.map(|(t, f)| { last = t; f })
+    })?;
     let mut t = match files.len() { 0 => String::new(), 1 => last, k => format!("Fatto: {k} file") };
     if !errors.is_empty() {
         if !t.is_empty() { t += ". "; }
@@ -421,6 +433,11 @@ pub fn each_link<T>(job: &Job, urls: &[String], mut one: impl FnMut(&str, &str) 
             let mut new = false;
             run(job, tool("yt-dlp.exe").arg("-U"), |l| new |= l.contains("Updated yt-dlp"))?;
             if new { r = one(&tag, u); }
+        }
+        // Un rifiuto spesso è passeggero: ci si riprova una volta
+        if matches!(&r, Err(e) if e == DENIED) {
+            job.set(-1.0, "YouTube ha detto di no: riprovo...");
+            r = one(&tag, u);
         }
         match r {
             Ok(f) => out.extend(f),
@@ -451,17 +468,21 @@ impl Drop for Work {
     }
 }
 
-fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
+/// Errore 403
+const DENIED: &str = "YouTube ha rifiutato il download (errore 403). Riprova tra qualche minuto.";
+
+/// `light`: l'audio si prende dal video leggero.
+fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str, light: bool) -> Res {
     let (audio, height, folder) = (v.audio, v.height, v.folder.as_path());
     let work = Work::new(folder, ".multi-tool-")?;
     job.set(-1.0, format!("{tag}Leggo il video..."));
     let mut c = tool("yt-dlp.exe");
     c.args(["--ignore-config", "--no-playlist", "--windows-filenames", "--trim-filenames", "150", "--encoding", "utf-8", "--newline", "--progress"])
-        .args(["--progress-template", "download:@P|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"])
+        .args(["--progress-template", "download:@P|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s"])
         .args(["--print", "before_dl:@T|%(playlist_index|0)s|%(n_entries|0)s|%(title)s", "--print", "after_move:@F|%(filepath)s", "--ffmpeg-location"])
         .arg(tools_dir()).args(["-o", "%(title)s.%(ext)s", "-P"]).arg(&work.0);
     if audio {
-        c.args(["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0", "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"]);
+        c.args(["-f", if light { "18/b" } else { "ba/b" }, "-x", "--audio-format", "mp3", "--audio-quality", "0", "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"]);
     } else {
         // H.264 + AAC si aprono ovunque; oltre i 1080p YouTube offre solo altri formati
         let sort = if height == 0 { "res,vcodec:h264,acodec:m4a".to_string() } else { format!("res:{height},vcodec:h264,acodec:m4a") };
@@ -476,6 +497,8 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     let (mut title, mut list, mut done) = (String::new(), String::new(), Vec::<PathBuf>::new());
     let mut part = 0;
     let mut last = 0.0f32;
+    // Di un pezzo yt-dlp non dice niente mentre scarica: si guarda quanto crescono i file
+    let _watch = cut.then(|| Grow::new(job.clone(), work.0.clone(), format!("{tag}Scarico il pezzo scelto")));
     let (ok, err) = run(job, &mut c, |l| {
         if let Some(t) = l.strip_prefix("@T|") {
             let p: Vec<&str> = t.splitn(3, '|').collect();
@@ -495,6 +518,12 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
             last = pc;
             let what = if audio || part > 0 { "audio" } else { "video" };
             let mut t = format!("{tag}{list}Scarico {what}: {:.0}%", pc * 100.0);
+            let byte = |n: usize| v.get(n).and_then(|s| s.parse::<f64>().ok()).filter(|b| *b > 0.0);
+            match (byte(3), byte(4)) {
+                (Some(d), Some(all)) => t += &format!(", {} di {}", megabytes(d), megabytes(all)),
+                (Some(d), None) => t += &format!(", {}", megabytes(d)),
+                _ => {}
+            }
             if let Some(s) = v.get(1).filter(|s| !s.contains("Unknown") && !s.contains("N/A")) { t += &format!(", {}", s.replace("iB/s", "B/s").replace('.', ",")); }
             if let Some(s) = v.get(2).filter(|s| s.contains(':') && !s.contains("Unknown")) { t += &format!(", mancano {s}"); }
             if cut { } else if pc >= 0.999 { job.set(-1.0, format!("{tag}{list}Quasi pronto: sistemo il file...")); } else { job.set(pc, t); }
@@ -515,6 +544,26 @@ fn ytdlp(job: &Job, url: &str, v: &Video, tag: &str) -> Res {
     Err(explain(&err))
 }
 
+pub fn megabytes(b: f64) -> String { format!("{:.1} MB", b / 1_000_000.0).replace('.', ",") }
+
+/// Mentre vive, scrive quanti MB ci sono nella cartella.
+struct Grow(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Grow {
+    fn new(job: Job, dir: PathBuf, what: String) -> Grow {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let size: u64 = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| std::fs::metadata(e.path()).ok()).map(|m| m.len()).sum();
+                if size > 0 { job.set(-1.0, format!("{what}: {}", megabytes(size as f64))); }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        });
+        Grow(stop)
+    }
+}
+impl Drop for Grow { fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); } }
+
 pub fn explain(err: &str) -> String {
     let l = err.lines().rev().find(|l| l.starts_with("ERROR"))
         .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("WARNING"))).unwrap_or("Download non riuscito, senza spiegazioni da yt-dlp.");
@@ -527,5 +576,7 @@ pub fn explain(err: &str) -> String {
     else if has("unavailable") || has("not available") { "Il video non è disponibile.".into() }
     else if has("unsupported url") || has("not a valid url") { "Questo link non porta a un video che so scaricare.".into() }
     else if has("getaddrinfo") || has("timed out") || has("unable to connect") || has("failed to resolve") { "Connessione assente o troppo lenta. Riprova.".into() }
+    // Col pezzo lo dice ffmpeg, più su dell'ultima riga
+    else if err.contains("403") && err.contains("Forbidden") { DENIED.into() }
     else { l.trim_start_matches("ERROR:").trim().chars().take(220).collect() }
 }

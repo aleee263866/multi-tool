@@ -1,1 +1,5 @@
-Miglioramenti e correzioni di bug.
+Taglia, tutto nuovo: vedi il video o l'onda dell'audio, trascini i due bordi, ascolti il pezzo e lo salvi.
+YouTube, "Solo un pezzo": con Anteprima guardi il video dentro l'app e scegli il punto esatto.
+Avvio pulito: vedi cosa parte con Windows e lo spegni con un clic. Si riaccende quando vuoi.
+Aggiorna app: trova i programmi del PC con una versione nuova e aggiorna quelli che scegli.
+Stesso peso di prima e meno memoria.

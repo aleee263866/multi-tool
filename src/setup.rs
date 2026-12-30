@@ -73,10 +73,10 @@ pub fn settled() -> bool {
 }
 
 /// Gira da un file qualsiasi, e su questo PC non è installato.
-pub fn loose() -> bool { !target().exists() }
+pub fn loose() -> bool { !crate::ident::BETA && !target().exists() }
 
 /// All'avvio la copia installata rimette in pari la voce in App installate: dopo un aggiornamento cambiano numero e peso.
-pub fn keep_entry() { if settled() { std::thread::spawn(|| { entry(); }); } }
+pub fn keep_entry() { if !crate::ident::BETA && settled() { std::thread::spawn(|| { entry(); }); } }
 
 fn entry() -> bool {
     let exe = target();

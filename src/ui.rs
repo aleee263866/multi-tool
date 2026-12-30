@@ -151,6 +151,12 @@ pub struct Input {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align { Left, Center, Right }
 
+/// Cosa si è fatto sull'onda
+static BORN: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Waved { None, Range(f64, f64), Cursor(f64) }
+
 struct Edit { hwnd: HWND, seen: bool, placed: RECT }
 
 /// Le caselle di testo sono di Windows e non sanno sfumare: durante un passaggio le disegniamo noi.
@@ -177,6 +183,10 @@ pub struct Ui {
     watched: Vec<R>,
     drawn_at: (f32, f32),
     active: u32,
+    /// Dove è cominciato un trascinamento sull'onda: x, inizio e fine di allora, se si è già mosso
+    grab: (f32, f64, f64, bool),
+    /// Prendendo un bordo, dov'era il cursore: passandoci vicino ci si aggancia
+    magnet: Option<f64>,
     pub focus: u32,
     pub show_focus: bool,
     order: Vec<u32>,
@@ -281,7 +291,7 @@ impl Ui {
     /// Senza caselle di testo: per i riquadri che si aprono e si chiudono in fretta.
     pub fn bare(hwnd: HWND, s: f32, th: Theme) -> Ui {
         Ui {
-            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), watched: vec![], drawn_at: (-1.0, -1.0), active: 0, focus: 0, show_focus: false, order: vec![], hand: false,
+            hwnd, th, s, input: Input::default(), mouse: (-1.0, -1.0), watched: vec![], drawn_at: (-1.0, -1.0), active: 0, grab: (0.0, 0.0, 0.0, false), magnet: None, focus: 0, show_focus: false, order: vec![], hand: false,
             dc: HDC::default(), bmp: HBITMAP::default(), px: (0, 0), paint: Paint::new(), short: HashMap::new(), #[cfg(feature = "controllo")] seen: vec![], gdi: false, clip: None, fonts: HashMap::new(),
             edits: HashMap::new(), scroll: HashMap::new(), brush: HBRUSH::default(),
             anims: HashMap::new(), glides: HashMap::new(), last: std::time::Instant::now(), dt: 0.0, now: std::time::Instant::now(), busy: false, motion: motion(), dy: 0.0, dx: 0.0, old: vec![], melting: None, live: vec![], was_live: vec![], rows: HashMap::new(), hold: Hold::No, follow: false, chase: None,
@@ -454,6 +464,8 @@ impl Ui {
     /// Questo comando si muove già da solo: se era qui anche prima, la dissolvenza non lo tocca.
     fn alive(&mut self, i: u32, a: R) { let q = self.sides(a); self.live.push((i, q)); }
 
+    /// Lo spazio non ha un pulsante da premere: nessun contorno da tastiera, o è su una maniglia dell'onda.
+    pub fn spare_focus(&self) -> bool { !self.show_focus || self.focus == id("cut", 0) || self.focus == id("cut", 1) }
     pub fn set_focus(&mut self, i: u32) {
         self.focus = i;
         unsafe {
@@ -855,6 +867,19 @@ impl Ui {
         click
     }
 
+    /// Avanti o indietro di qualche secondo: la freccia che gira con il numero in mezzo.
+    pub fn skip_button(&mut self, i: u32, a: R, ic: &'static [P], secs: &str) -> bool {
+        let th = self.th;
+        let (over, down, click) = self.hit(i, a);
+        let (h, p) = (self.hover(i, over), self.press(i, down));
+        if h > 0.01 { let c = mix(mix(th.bg, th.hover, h), th.line, p * 0.6); self.round(a.inset(p, p), 8.0, Some(c), None); }
+        let c = mix(th.muted, th.text, 0.5 + h * 0.5);
+        self.icon(ic, a.x + (a.w - 28.0) / 2.0, a.y + (a.h - 28.0) / 2.0, 28.0, c);
+        self.text(r(a.x, a.y + 1.0, a.w, a.h), secs, 11.0, 600, c, Align::Center);
+        self.ring(i, a, 8.0);
+        click
+    }
+
     /// Scelta tra poche opzioni, in un'unica striscia. Il testo non cambia mai peso né posto.
     pub fn choice(&mut self, name: &str, x: f32, y: f32, items: &[&str], sel: &mut usize) -> bool { self.choice_in(name, x, y, 0.0, items, sel) }
 
@@ -924,6 +949,12 @@ impl Ui {
     pub fn progress(&mut self, a: R, v: f32) {
         let th = self.th;
         self.round(a, a.h / 2.0, Some(th.line), None);
+        // Non si sa a che punto è: un pezzetto va avanti e indietro. Chi la usa deve continuare a ridisegnare
+        if v < 0.0 {
+            let w = (a.w * 0.3).min(90.0);
+            let k = 0.5 - 0.5 * ((self.now.duration_since(*BORN).as_secs_f32()) * 0.55 * std::f32::consts::TAU).cos();
+            return self.round(r(a.x + (a.w - w) * k, a.y, w, a.h), a.h / 2.0, Some(th.acc), None);
+        }
         let i = id("avanzamento", (a.x * 7.0 + a.y * 131.0) as usize);
         // Avanza liscio; se torna indietro è un lavoro nuovo e riparte da capo
         if self.anims.get(&i).is_some_and(|o| v < *o - 0.02) { self.anims.insert(i, v); }
@@ -1113,37 +1144,132 @@ impl Ui {
         }
     }
 
-    /// Due maniglie su una striscia, valori da 0 a 1. Ritorna i nuovi valori mentre si trascina.
-    pub fn range(&mut self, name: &str, a: R, from: f32, to: f32, min: f32) -> Option<(f32, f32)> {
+    /// L'onda (o la striscia dei fotogrammi) con il pezzo scelto: due bordi da trascinare, il pezzo che si sposta
+    /// intero, un clic per mettere il cursore. Con `zoom` la rotella ingrandisce. Il contenuto lo disegna chi chiama,
+    /// prima, secondo `view` (inizio e durata di quello che si vede).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wave(&mut self, name: &str, a: R, secs: f64, view: &mut (f64, f64), from: f64, to: f64, zoom: bool, pos: f64) -> Waved {
         let th = self.th;
-        let mut out = None;
-        let at = |v: f32| a.x + v * a.w;
-        // Fuori dal pezzo scelto si vede spento
-        for (x, w) in [(a.x, at(from) - a.x), (at(to), a.right() - at(to))] {
-            if w > 0.5 { self.shade(r(x, a.y, w, a.h), if th.dark { 0x000000 } else { 0xFFFFFF }, 175); }
+        let mut out = Waved::None;
+        if view.1 <= 0.0 || view.1 > secs { *view = (0.0, secs); }
+        let fine = crate::cut::fine(view.1);
+        let step = if view.1 < 30.0 { 0.01 } else if fine { 0.1 } else { 1.0 };
+        let min = 0.1f64.min(secs);
+        if zoom && a.has(self.mouse) && self.input.wheel != 0.0 {
+            let k = ((self.mouse.0 - a.x) / a.w).clamp(0.0, 1.0) as f64;
+            let at = view.0 + k * view.1;
+            let len = (view.1 * 0.75f64.powf(self.input.wheel as f64)).clamp(2.0f64.min(secs), secs);
+            *view = ((at - k * len).clamp(0.0, secs - len), len);
+            self.busy = true;
         }
-        let (l, rr) = (at(from), at(to));
-        self.fill(r(l, a.y, rr - l, 3.0), th.acc);
-        self.fill(r(l, a.bottom() - 3.0, rr - l, 3.0), th.acc);
-        for (n, x) in [(0usize, l - 12.0), (1, rr)] {
-            let h = r(x, a.y, 12.0, a.h);
-            let i = id(name, n);
+        let v = *view;
+        let x = |t: f64| a.x + ((t - v.0) / v.1) as f32 * a.w;
+        let time = |px: f32| v.0 + ((px - a.x) / a.w) as f64 * v.1;
+        let snap = |t: f64| (t / step).round() * step;
+        // Fuori dal pezzo scelto si vede spento
+        for (l, rr) in [(a.x, x(from).clamp(a.x, a.right())), (x(to).clamp(a.x, a.right()), a.right())] {
+            if rr - l > 0.5 { self.shade(r(l, a.y, rr - l, a.h), if th.dark { 0x000000 } else { 0xFFFFFF }, 175); }
+        }
+        let (l, rr) = (x(from).clamp(a.x, a.right()), x(to).clamp(a.x, a.right()));
+        // Il pezzo scelto è colorato e dice dove inizia e dove finisce
+        if rr > l {
+            self.shade(r(l, a.y, rr - l, a.h), th.acc, 55);
+            self.fill(r(l, a.y, rr - l, 3.0), th.acc); self.fill(r(l, a.bottom() - 3.0, rr - l, 3.0), th.acc);
+        }
+        let (body, grip, ids) = (id(name, 2), id(name, 4), [id(name, 0), id(name, 1)]);
+        for (n, (i, t)) in ids.into_iter().zip([from, to]).enumerate() {
+            let hx = if n == 0 { x(t) - 20.0 } else { x(t) };
+            let shown = hx > a.x - 21.0 && hx < a.right() + 1.0;
+            let h = r(hx, a.y - 4.0, 20.0, a.h + 8.0);
             self.order.push(i);
-            let zone = h.inset(-7.0, 0.0);
-            let over = self.under(zone);
+            let over = shown && self.under(h.inset(-6.0, -4.0));
             if over || self.active == i { self.hand = true; }
-            if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); }
-            let lit = self.hover(i, over || self.active == i);
-            self.round(h.inset(-lit, -lit), 4.0, Some(mix(th.acc, th.acc_hover, lit)), None);
-            self.fill(r(h.x + 5.0, h.y + h.h / 2.0 - 8.0, 2.0, 16.0), th.on_acc);
-            self.ring(i, h, 4.0);
-            let drag = self.active == i && self.input.mouse.is_some();
-            // Da tastiera: frecce su e giù
-            let keys = if self.focus == i && self.input.key_scroll != 0.0 { self.input.key_scroll * min } else { 0.0 };
-            if drag || keys != 0.0 {
-                let v = if drag { (self.mouse.0 - a.x + if n == 0 { 6.0 } else { -6.0 }) / a.w } else if n == 0 { from + keys } else { to + keys };
-                out = Some(if n == 0 { (v.clamp(0.0, (to - min).max(0.0)), to) } else { (from, v.clamp((from + min).min(1.0), 1.0)) });
+            if over && self.input.press && self.active == 0 { self.active = i; self.show_focus = false; self.set_focus(i); self.grab = (self.mouse.0, from, to, false); self.magnet = Some(pos).filter(|p| x(*p) - x(t) > 8.0 || x(t) - x(*p) > 8.0); }
+            if shown {
+                let lit = self.hover(i, over || self.active == i);
+                self.round(h.inset(-lit, -lit), 5.0, Some(mix(th.acc, th.acc_hover, lit)), None);
+                for d in [-2.5, 1.0] { self.fill(r(h.x + h.w / 2.0 + d, h.y + h.h / 2.0 - 8.0, 1.5, 16.0), th.on_acc); }
+                self.ring(i, h, 5.0);
             }
+            // Da tastiera: frecce su e giù
+            let keys = if self.focus == i { self.input.key_scroll as f64 * step } else { 0.0 };
+            let drag = self.active == i && self.input.mouse.is_some() && (self.mouse.0 - self.grab.0).abs() > 0.5;
+            if drag { self.grab.3 = true; }
+            // Un clic sul bordo, senza spostarlo, porta lì il cursore
+            if self.active == i && self.input.release && !self.grab.3 { out = Waved::Cursor(t); }
+            if drag || keys != 0.0 {
+                // Il bordo segue la mano da dove l'ha preso, senza saltare
+                let (at, f0, t0, _) = self.grab;
+                let t = if drag {
+                    let t = if n == 0 { f0 } else { t0 } + ((self.mouse.0 - at) / a.w) as f64 * v.1;
+                    self.magnet.filter(|p| (x(*p) - x(t)).abs() < 7.0).unwrap_or_else(|| snap(t))
+                } else { snap(t + keys) };
+                out = if n == 0 { Waved::Range(t.clamp(0.0, (to - min).max(0.0)), to) } else { Waved::Range(from, t.clamp((from + min).min(secs), secs)) };
+            }
+        }
+        // La linguetta sotto sposta il pezzo intero: c'è solo se c'è dove spostarlo
+        if to - from < secs - 0.05 && rr - l >= 24.0 {
+            let tab = r((l + rr) / 2.0 - 34.0, a.bottom() - 9.0, 68.0, 20.0);
+            let over = self.under(tab.inset(-4.0, -4.0));
+            if over || self.active == grip { self.hand = true; }
+            if over && self.input.press && self.active == 0 { self.active = grip; self.set_focus(0); self.grab = (self.mouse.0, from, to, false); }
+            let lit = self.hover(grip, over || self.active == grip);
+            self.round(tab.inset(-lit, -lit), 10.0, Some(mix(th.acc, th.acc_hover, lit)), None);
+            for d in [-6.0, 0.0, 6.0] { self.fill(r(tab.x + tab.w / 2.0 + d - 1.0, tab.y + 7.0, 3.0, 6.0), th.on_acc); }
+        }
+        if self.active == grip && (self.mouse.0 - self.grab.0).abs() > 0.5 {
+            let (at, f0, t0, _) = self.grab;
+            let f = snap(f0 + ((self.mouse.0 - at) / a.w) as f64 * v.1).clamp(0.0, (secs - (t0 - f0)).max(0.0));
+            out = Waved::Range(f, f + (t0 - f0));
+        }
+        // Ovunque altro: si va lì, e tenendo premuto si scorre
+        let touch = r(a.x - 20.0, a.y - 18.0, a.w + 40.0, a.h + 18.0);
+        if self.under(touch) && self.input.press && self.active == 0 { self.active = body; self.set_focus(0); }
+        if self.under(touch) || self.active == body { self.hand = true; }
+        if self.active == body {
+            // Vicino a un bordo ci si aggancia, da fuori per tutta la maniglia: a mano il punto esatto non si prende
+            let m = self.mouse.0;
+            let near = |t: f64, out: f32, inn: f32| { let d = m - x(t); (d >= -out && d <= inn).then_some((d.abs(), t)) };
+            let edge = [near(from, 22.0, 10.0), near(to, 10.0, 22.0)].into_iter().flatten().min_by(|p, q| p.0.total_cmp(&q.0));
+            out = Waved::Cursor(edge.map_or_else(|| snap(time(m)).clamp(0.0, secs), |e| e.1));
+        }
+        // Il punto in cui si è: una riga con un pomello sopra, da prendere
+        let pos = match out { Waved::Cursor(t) => t, _ => pos };
+        if pos >= v.0 && pos <= v.0 + v.1 {
+            let px = x(pos);
+            self.fill(r(px - 1.5, a.y - 8.0, 3.0, a.h + 11.0), th.text);
+            let big = if self.active == body { 2.0 } else { 0.0 };
+            self.round(r(px - 9.0 - big, a.y - 19.0 - big, 18.0 + big * 2.0, 18.0 + big * 2.0), 9.0 + big, Some(th.text), None);
+            // Il tempo accanto al pomello; vicino al bordo destro passa dall'altra parte
+            let (tx, al) = if px > a.right() - 80.0 { (px - 84.0, Align::Right) } else { (px + 12.0, Align::Left) };
+            self.text(r(tx, a.y - 18.0, 72.0, 16.0), &crate::cut::read(pos, fine), 12.5, 600, th.text, al);
+        }
+        // Trascinando fino al limite della vista, l'onda scorre da sola
+        if v.1 < secs && (self.active == body || self.active == grip || ids.contains(&self.active)) {
+            let push = if self.mouse.0 > a.right() - 6.0 { 1.0 } else if self.mouse.0 < a.x + 6.0 { -1.0 } else { 0.0 };
+            if push != 0.0 {
+                let by = push * v.1 * self.dt as f64 * 0.8;
+                let start = (v.0 + by).clamp(0.0, secs - v.1);
+                if start != v.0 { view.0 = start; self.grab.0 -= ((start - v.0) / v.1) as f32 * a.w; self.busy = true; }
+            }
+        }
+        // La barretta per scorrere, solo da ingrandita
+        if v.1 < secs {
+            let i = id(name, 3);
+            let track = r(a.x, a.bottom() + 28.0, a.w, 6.0);
+            let w = (a.w * (v.1 / secs) as f32).max(24.0);
+            let thumb = r(track.x + (track.w - w) * (v.0 / (secs - v.1)) as f32, track.y, w, track.h);
+            if self.under(track.inset(0.0, -4.0)) && self.input.press && self.active == 0 {
+                self.active = i;
+                self.grab = (if thumb.inset(0.0, -4.0).has(self.mouse) { self.mouse.0 - thumb.x } else { w / 2.0 }, 0.0, 0.0, false);
+            }
+            if self.active == i {
+                let k = ((self.mouse.0 - self.grab.0 - track.x) / (track.w - w).max(1.0)).clamp(0.0, 1.0) as f64;
+                view.0 = k * (secs - v.1);
+                self.busy = true;
+            }
+            self.round(track, 3.0, Some(th.line), None);
+            self.round(thumb, 3.0, Some(th.muted), None);
         }
         out
     }

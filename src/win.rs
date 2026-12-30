@@ -28,7 +28,7 @@ pub fn from_wide(b: &[u16]) -> String {
 
 pub fn local_data() -> PathBuf {
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
-    base.join("Multi-Tool")
+    base.join(crate::ident::NAME)
 }
 
 pub fn home() -> PathBuf {
@@ -388,8 +388,8 @@ pub fn empty_bin(owner: HWND) { unsafe { let _ = SHEmptyRecycleBinW(Some(owner),
 
 // ---------- Collegamenti: menu "Invia a" e menu Start ----------
 
-pub fn send_to_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_SendTo)?.join("Multi-Tool.lnk")) }
-pub fn start_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_Programs)?.join("Multi-Tool.lnk")) }
+pub fn send_to_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_SendTo)?.join(format!("{}.lnk", crate::ident::NAME))) }
+pub fn start_link() -> Option<PathBuf> { Some(shell_folder(&FOLDERID_Programs)?.join(format!("{}.lnk", crate::ident::NAME))) }
 
 pub fn send_to() -> bool { send_to_link().is_some_and(|p| p.exists()) }
 
@@ -420,14 +420,18 @@ fn set_link(link: Option<PathBuf>, exe: Option<&Path>, about: &str) -> bool {
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+    // Spenta da Gestione attività o da Avvio vuol dire spenta anche qui
+    crate::startup::enabled(crate::startup::Place::RunUser, crate::ident::NAME) && unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, PCWSTR(wide(crate::ident::NAME).as_ptr()), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
 /// Fa partire `exe` insieme a Windows, o niente.
 pub fn set_autostart(exe: Option<&Path>) {
     match exe {
-        Some(exe) => { set_text(RUN, "Multi-Tool", &format!("\"{}\" --tray", exe.display())); }
-        None => unsafe { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Multi-Tool")); },
+        Some(exe) => {
+            set_text(RUN, crate::ident::NAME, &format!("\"{}\" --tray", exe.display()));
+            crate::startup::set(crate::startup::Place::RunUser, crate::ident::NAME, true);
+        }
+        None => unsafe { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, PCWSTR(wide(crate::ident::NAME).as_ptr())); },
     }
 }
 

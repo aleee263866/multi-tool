@@ -1,0 +1,4 @@
+[package]
+name = "g2p"
+version = "1.2.2"
+edition = "2021"

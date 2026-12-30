@@ -40,16 +40,18 @@ pub const SETTINGS: usize = 10;
 pub const CUT: usize = 11;
 pub const HOME: usize = 12;
 pub const PHONE: usize = 13;
-pub const PAGES: usize = 14;
+pub const AVVIO: usize = 14;
+pub const APPS: usize = 15;
+pub const PAGES: usize = 16;
 /// Non è una pagina: è il lavoro che aggiorna il programma
-pub const UPDATE: usize = 14;
+pub const UPDATE: usize = 16;
 /// Le sezioni iniziali della barra laterale. Poi decide l'utente: nomi, ordine, quante e cosa ci sta dentro.
 const GROUPS: [&str; 3] = ["File e video", "Schermo", "Computer"];
 /// Quante sezioni al massimo, e quanto può essere lungo un nome
 const MOST: usize = 12;
 pub const NAME: usize = 24;
 /// Ordine iniziale degli strumenti, con la loro sezione
-const ORDER: [(usize, usize); 12] = [(YOUTUBE, 0), (CONVERT, 0), (COMPRESS, 0), (CUT, 0), (PDF, 0), (COLOR, 1), (OCR, 1), (PIN, 1), (QR, 1), (PHONE, 2), (LOCK, 2), (DISK, 2)];
+const ORDER: [(usize, usize); 14] = [(YOUTUBE, 0), (CONVERT, 0), (COMPRESS, 0), (CUT, 0), (PDF, 0), (COLOR, 1), (OCR, 1), (PIN, 1), (QR, 1), (PHONE, 2), (LOCK, 2), (DISK, 2), (AVVIO, 2), (APPS, 2)];
 /// Le immagini da mettere in un PDF hanno un elenco loro
 pub const PICS: usize = 4;
 /// Il terzo formato di YouTube: la trascrizione
@@ -73,6 +75,8 @@ fn tools() -> [Tool; PAGES] {
         t("Taglia", ic::SCISSORS, "Taglia", "Tieni solo il pezzo che ti serve. L'originale resta com'è."),
         t("Home", ic::HOUSE, "Cosa facciamo?", "Parti da un file oppure scegli uno strumento."),
         t("Telefono", ic::SMARTPHONE, "PC e telefono", "File e testi da una parte all'altra, sulla stessa rete Wi-Fi."),
+        t("Avvio", ic::POWER, "Avvio pulito", "Cosa parte insieme a Windows. Quello che spegni resta al suo posto e si riaccende quando vuoi."),
+        t("Aggiorna app", ic::PACKAGE_CHECK, "Aggiorna app", "I programmi del PC, non Multi-Tool. Scegli tu quali."),
     ]
 }
 
@@ -86,6 +90,8 @@ pub enum Cmd {
     Do(usize, usize), DropAsk, CopyPrivate(String), PickCut, DropCut, Cut, PlayCut, StopPlay, OpenFile(PathBuf), ToPhone(Vec<PathBuf>), PickAny, PasteAny, OpenBin, GetParts, CheckUpdate, Update, StopUpdate, PhoneOn, PhoneOff, PhoneAdd, ClearPhone, NextNet, ShowNews, Install, NoInstall,
     /// Colore scelto dalla tavolozza, mentre si trascina; `TintDone` quando si lascia
     Tint(Color), TintDone, Minutes, SaveText(String), ClearYt, Langs(R),
+    Startup(crate::startup::Place, String, bool), UpgradeSearch, Upgrade(Option<String>),
+    YtWave(String), YtWatch(String), YtClose, YtPiece(f64, f64),
     ShowLook, ShowFiles, CopyPhoto(Arc<phone::Photo>), SavePhotos(Vec<Arc<phone::Photo>>), DropPhoto(Arc<phone::Photo>),
 }
 
@@ -394,6 +400,14 @@ pub struct App {
     pub key_note: String,
     pub set_tab: usize,
     pub autostart: bool,
+    pub startup: crate::startup::Shared,
+    /// 0 gli accesi, 1 gli spenti
+    pub startup_tab: usize,
+    pub upgrades: crate::winget::Shared,
+    /// Il video che si sta guardando per scegliere il pezzo
+    pub yt: Option<Box<crate::ytview::View>>,
+    /// Il bottone principale prende tutta la riga
+    pub wide: f32,
     pub send_to: bool,
     /// Gira da un file qualsiasi, e su questo PC non è installato
     pub loose: bool,
@@ -876,6 +890,8 @@ impl App {
                 DISK => self.disk(body),
                 CUT => self.cutter(body),
                 PHONE => self.phone(body),
+                AVVIO => self.startup_page(body),
+                APPS => self.upgrades_page(body),
                 _ => self.settings(set),
             }
         }
@@ -926,7 +942,8 @@ impl App {
         if what > 0 { self.notice = what; }
         let open = self.ui.anim(id("avviso", 0), (what > 0) as u32 as f32, 190.0);
         let link = 68.0 * open;
-        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0));
+        // Il riquadro cede spazio se no le righe di strumenti, con l'avviso aperto, finiscono fuori dalla finestra
+        let zh = (b.h - link - 38.0 - rows * 90.0).clamp(130.0, 190.0).max((b.h * 0.38).min(300.0)).min(b.h - link - 50.0 - rows * 66.0).max(116.0);
         let z = r(b.x, b.y, b.w, zh);
         self.ui.round(z, 14.0, Some(th.card), None);
         self.ui.dashed(z, 14.0, mix(th.line, th.muted, 0.5), 2.0, 0.0);
@@ -1294,7 +1311,7 @@ impl App {
         let (_, v, _, home) = touch(self, HOME, LOGO, false);
         let keys: Vec<_> = FOOTERS.iter().enumerate().map(|(k, &n)| touch(self, n, foot(k), false)).collect();
         self.ui.app_icon(LOGO.x + 6.0, LOGO.y + 8.0, 30.0, self.icon);
-        self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), "Multi-Tool", 15.0, 600, th.text, Align::Left);
+        self.ui.text(r(LOGO.x + 42.0, LOGO.y + 4.0, LOGO.w - 50.0, 21.0), if crate::ident::BETA { "Multi-Tool β" } else { "Multi-Tool" }, 15.0, 600, th.text, Align::Left);
         self.ui.text(r(LOGO.x + 42.0, LOGO.y + 24.0, LOGO.w - 50.0, 17.0), all[HOME].name, 12.0, 400, mix(th.muted, th.acc_text, v), Align::Left);
         self.ui.outline(id("nav", HOME), LOGO, 8.0);
         if home {
@@ -1399,10 +1416,10 @@ impl App {
     }
 
     /// Titoletto sopra un controllo.
-    fn head(&mut self, x: f32, y: f32, t: &str) { let c = self.ui.th.text; self.ui.text(r(x, y, 300.0, 20.0), t, 14.0, 600, c, Align::Left); }
+    pub(crate) fn head(&mut self, x: f32, y: f32, t: &str) { let c = self.ui.th.text; self.ui.text(r(x, y, 300.0, 20.0), t, 14.0, 600, c, Align::Left); }
 
     /// Bottone largo quanto serve. Ritorna (cliccato, dove finisce).
-    fn btn(&mut self, i: u32, x: f32, y: f32, h: f32, t: &str, icon: Option<&'static [P]>) -> (bool, f32) {
+    pub(crate) fn btn(&mut self, i: u32, x: f32, y: f32, h: f32, t: &str, icon: Option<&'static [P]>) -> (bool, f32) {
         let w = self.ui.width(t, 14.0, 400).ceil() + if icon.is_some() { 57.0 } else { 32.0 };
         (self.ui.button(i, r(x, y, w, h), t, icon), x + w)
     }
@@ -1424,7 +1441,7 @@ impl App {
             if self.ui.button(id("cancel", self.page), r(a.right() - 94.0, a.y + 3.0, 94.0, 36.0), "Annulla", None) { job.cancel(); }
             return false;
         }
-        let bw = self.ui.width(label, 14.0, 600).ceil() + 64.0;
+        let bw = if self.wide > 0.0 { self.wide } else { self.ui.width(label, 14.0, 600).ceil() + 64.0 };
         let go = !label.is_empty() && self.ui.primary(id("go", self.page), r(a.x, a.y, bw, 42.0), label, Some(icon), enabled);
         // La spunta si disegna quando arriva l'esito
         let e = self.ui.appear(id("esito", self.page), !st.text.is_empty(), 420.0);
@@ -1460,6 +1477,7 @@ impl App {
     }
 
     fn youtube(&mut self, b: R) {
+        if self.yt.is_some() { return self.viewer(b); }
         let th = self.ui.th;
         let text = self.cfg.yt_audio == TEXT;
         self.head(b.x, b.y, "Link del video");
@@ -1509,7 +1527,13 @@ impl App {
             self.ui.edit(id("yt-from", 0), r(b.x + 200.0, y, 80.0, 36.0), "0:00", false);
             self.ui.text(r(b.x + 292.0, y, 20.0, 36.0), "a", 14.0, 400, th.muted, Align::Left);
             self.ui.edit(id("yt-to", 0), r(b.x + 310.0, y, 80.0, 36.0), "1:30", false);
-            self.ui.text(r(b.x + 404.0, y, b.w - 404.0, 36.0), "Vuoto: dall'inizio o fino alla fine", 13.0, 400, th.muted, Align::Left);
+            // Con un video solo il pezzo si può anche scegliere a occhio, o a orecchio
+            if links.len() == 1 && peek::is_youtube(links[0]) && !self.jobs[YOUTUBE].running() {
+                let audio = self.cfg.yt_audio == 1;
+                if self.ui.button(id("cut-look", 0), r(b.x + 404.0, y, 140.0, 36.0), "Anteprima", Some(ic::PLAY)) { self.cmds.push(if audio { Cmd::YtWave(links[0].to_string()) } else { Cmd::YtWatch(links[0].to_string()) }); }
+            } else {
+                self.ui.text(r(b.x + 404.0, y, b.w - 404.0, 36.0), "Vuoto: dall'inizio o fino alla fine", 13.0, 400, th.muted, Align::Left);
+            }
         }
         let y = b.y + 276.0;
         let f = self.cfg.folder();
@@ -2013,17 +2037,16 @@ impl App {
         }
         let secs = d.secs;
         let name = d.file.as_deref().map(win::file_name).unwrap_or_default();
-        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 334.0, 34.0), &format!("{name}, {}", cut::time(secs)), 14.0, th.text);
-        if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 286.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
-        if !running && self.ui.icon_button(id("cut-drop", 0), r(b.right() - 324.0, b.y - 4.0, 34.0, 34.0), ic::X, true) { self.cmds.push(Cmd::DropCut); }
+        self.ui.path_text(r(b.x, b.y - 4.0, b.w - 170.0, 34.0), &format!("{name}, {}", cut::whole(secs)), 14.0, th.text);
+        if !running && self.ui.button(id("cut-pick", 1), r(b.right() - 116.0, b.y - 4.0, 116.0, 34.0), "Cambia file", None) { self.cmds.push(Cmd::PickCut); }
+        if !running && self.ui.icon_button(id("cut-drop", 0), r(b.right() - 154.0, b.y - 4.0, 34.0, 34.0), ic::X, true) { self.cmds.push(Cmd::DropCut); }
         let playing = play::on();
         // Qui e non con un comando: quelli nati ridisegnando la finestra aspettano il prossimo clic
         if !running { if let Some(f) = &d.file { play::prepare(f); } }
-        if self.ui.button(id("cut-play", 0), r(b.right() - 160.0, b.y - 4.0, 160.0, 34.0), if playing { "Ferma" } else if d.video { "Guarda il pezzo" } else { "Ascolta il pezzo" }, Some(if playing { ic::SQUARE } else { ic::PLAY })) { self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
         let mut y = b.y + 42.0;
         if d.video {
             let w = (b.w - 16.0) / 2.0;
-            let h = (w * 9.0 / 16.0).min(b.h - 322.0).max(110.0);
+            let h = (w * 9.0 / 16.0).min(b.h - 430.0).max(110.0);
             self.view = r(b.x, y, w, h);
             for (n, (f, t)) in [(&d.first, d.from), (&d.last, d.to)].into_iter().enumerate() {
                 let a = r(b.x + n as f32 * (w + 16.0), y, w, h);
@@ -2034,76 +2057,106 @@ impl App {
                     let (iw, ih) = (i.w as f32 * k, i.h as f32 * k);
                     self.ui.image(r(a.x + (a.w - iw) / 2.0, a.y + (a.h - ih) / 2.0, iw, ih), i.w, i.h, &i.px);
                 }
-                let t = format!("{} {}", ["Inizio", "Fine"][n], cut::time(t));
+                let t = format!("{} {}", ["Inizio", "Fine"][n], cut::read(t, cut::fine(d.view.1)));
                 let tw = self.ui.width(&t, 13.0, 400) + 16.0;
                 self.ui.fill(r(a.x, a.bottom() - 24.0, tw, 24.0), 0x1C1B1E);
                 self.ui.text(r(a.x + 8.0, a.bottom() - 24.0, tw, 24.0), &t, 13.0, 400, 0xF3F1F4, Align::Left);
             }
-            y += h + 14.0;
+            y += h + 12.0;
         }
-        // Striscia con le due maniglie
-        let a = r(b.x + 12.0, y, b.w - 24.0, 52.0);
+        // Striscia dei fotogrammi o onda, con il pezzo scelto
+        y += 14.0;
+        let a = r(b.x + 22.0, y, b.w - 44.0, if d.video { 48.0 } else { (b.h - 356.0).clamp(80.0, 180.0) });
         self.ui.fill(a, th.card);
-        let n = if d.video { cut::N } else { 1 };
-        for (k, i) in d.strip.iter().enumerate() {
-            if !d.video {
-                // L'onda arriva grigia su nero: si ricolora con il tema
-                let (c, bg) = (th.acc_text, th.card);
-                let px: Vec<u8> = i.px.chunks_exact(4).flat_map(|p| { let v = (p[1] as u32 * 255 / 0x85).min(255); let m = |s: u32| (((c >> s & 255) * v + (bg >> s & 255) * (255 - v)) / 255) as u8; [m(0), m(8), m(16), 0] }).collect();
-                self.ui.image(a, i.w, i.h, &px);
-                continue;
+        if d.video {
+            for (k, i) in d.strip.iter().enumerate() {
+                self.ui.image(r(a.x + a.w * k as f32 / cut::N as f32, a.y, a.w / cut::N as f32, a.h), i.w, i.h, &i.px);
             }
-            self.ui.image(r(a.x + a.w * k as f32 / n as f32, a.y, a.w / n as f32, a.h), i.w, i.h, &i.px); }
+        } else if !d.peaks.is_empty() && d.view.1 > 0.0 {
+            // Una barretta ogni 2 punti, alta quanto il picco più alto di quel tratto
+            let n = (a.w / 2.0) as usize;
+            let per = d.view.1 * d.rate / n as f64;
+            for k in 0..n {
+                let from = ((d.view.0 * d.rate + k as f64 * per) as usize).min(d.peaks.len() - 1);
+                let to = ((d.view.0 * d.rate + (k + 1) as f64 * per).ceil() as usize).clamp(from + 1, d.peaks.len());
+                let top = d.peaks[from..to].iter().copied().max().unwrap_or(0) as f32 / 255.0;
+                let h = (top * (a.h - 10.0)).max(1.0);
+                self.ui.fill(r(a.x + k as f32 * 2.0, a.y + (a.h - h) / 2.0, 1.4, h), th.acc_text);
+            }
+        }
         let mut set = None;
-        if let Some((f, t)) = self.ui.range("cut", a, (d.from / secs) as f32, (d.to / secs) as f32, (0.1 / secs) as f32) {
-            // Decimi di secondo, senza spostare la maniglia ferma
-            let snap = |v: f32, old: f64| if (v as f64 * secs - old).abs() < 0.0005 * secs.max(1.0) { old } else { (v as f64 * secs * 10.0).round() / 10.0 };
-            set = Some((snap(f, d.from).min(d.to), snap(t, d.to).min(secs)));
+        let (from, to, video) = (d.from, d.to, d.video);
+        let mut view = d.view;
+        // Dove si è: dove sta suonando, dove si è cliccato, o all'inizio del pezzo
+        let pos = if playing { play::at().unwrap_or(d.cursor.unwrap_or(from)) } else { d.cursor.unwrap_or(from) };
+        if playing && !self.ui.dragging() { play::follow(&mut view, pos, secs); }
+        match self.ui.wave("cut", a, secs, &mut view, from, to, !video, pos) {
+            // Tenendo fermo il bordo arriva lo stesso tempo di prima: non è cambiato niente
+            Waved::Range(f, t) => if (f, t) != (from, to) { set = Some((f, t)); },
+            Waved::Cursor(t) => { d.cursor = Some(t); if playing { d.resume = true; play::stop(); } }
+            Waved::None => {}
         }
+        d.view = view;
         if playing {
-            // Il cursore segue il video; alla fine del pezzo ci si ferma
+            // Alla fine del pezzo ci si ferma, e ci si resta
             self.spin = true;
-            if let Some(t) = play::at() {
-                if t >= d.from && t < d.to { self.ui.fill(r(a.x + a.w * (t / secs) as f32 - 1.0, a.y - 3.0, 2.0, a.h + 6.0), th.text); }
-                if t >= d.to { self.cmds.push(Cmd::StopPlay); }
+            if play::at().is_some_and(|t| t >= play::end() - 0.01) { d.cursor = Some(play::end()); self.cmds.push(Cmd::StopPlay); }
+        }
+        y += a.h + 12.0;
+        self.ruler(r(a.x, y, a.w, 18.0), view);
+        y += if view.1 < secs { 36.0 } else { 28.0 };
+        let tr = self.transport(b, y, playing || d.resume, from <= 0.0 && to >= secs);
+        y += 50.0;
+        // In pausa si resta dove si era
+        if tr.play { if playing { d.cursor = play::at().or(d.cursor); } self.cmds.push(if playing { Cmd::StopPlay } else { Cmd::PlayCut }); }
+        if tr.skip != 0.0 || tr.home {
+            let c = if tr.home { from } else { (pos + tr.skip).clamp(0.0, secs) };
+            d.cursor = Some(c);
+            play::follow(&mut d.view, c, secs);
+            if playing { d.resume = true; play::stop(); }
+        }
+        // Qui e non con un comando, che aspetterebbe il prossimo clic
+        if d.resume {
+            self.spin = true;
+            if !self.ui.dragging() {
+                d.resume = false;
+                let (f, t) = play::span(d.cursor.unwrap_or(d.from), d.from, d.to, secs);
+                let (k, v) = (self.ui.s, self.view);
+                let px = |v: f32| (v * k).round() as i32;
+                let at = video.then(|| windows::Win32::Foundation::RECT { left: px(v.x), top: px(v.y), right: px(v.right()), bottom: px(v.bottom()) });
+                if let Some(p) = &d.file { play::start(p, f, t, at, false); }
             }
         }
-        y += 66.0;
-        self.ui.text(r(b.x, y, 26.0, 36.0), "Da", 14.0, 400, th.muted, Align::Left);
-        let ta = self.ui.edit(id("cut-a", 0), r(b.x + 28.0, y, 92.0, 36.0), "0:00", false);
-        self.ui.text(r(b.x + 134.0, y, 16.0, 36.0), "a", 14.0, 400, th.muted, Align::Left);
-        let tb = self.ui.edit(id("cut-b", 0), r(b.x + 152.0, y, 92.0, 36.0), "1:30", false);
+        // Il pezzo scelto: i tempi si possono anche scrivere
+        let mut shown = std::mem::take(&mut d.shown);
+        set = self.trim(b, y, "cut", set.unwrap_or((from, to)), secs, cut::fine(view.1), &mut shown).or(set);
+        d.shown = shown;
+        // Cambiando un bordo mentre suona ci si ferma: il cursore resta dove si era
+        if playing && set.is_some() { d.cursor = Some(pos); }
         // Se cambia il pezzo, l'esito di prima non vale più
         let before = (d.from, d.to);
         if let Some((f, t)) = set { (d.from, d.to) = (f, t); }
-        else if (ta.as_str(), tb.as_str()) != (d.shown.0.as_str(), d.shown.1.as_str()) && !d.shown.0.is_empty() {
-            // Scritto a mano: vale appena ha senso
-            if let (Ok(f), Ok(t)) = (job::parse_time(&ta), job::parse_time(&tb)) {
-                let (f, t) = (f.unwrap_or(0.0).min(secs), t.unwrap_or(secs).min(secs));
-                if t - f >= 0.1 { (d.from, d.to) = (f, t); }
-            }
-            d.shown = (ta.clone(), tb.clone());
-        }
-        if before != (d.from, d.to) { self.jobs[CUT].clear(); if play::on() { self.cmds.push(Cmd::StopPlay); } }
-        let want = (cut::time(d.from), cut::time(d.to));
-        if set.is_some() || d.shown.0.is_empty() {
-            for (i, t, old) in [("cut-a", &want.0, &ta), ("cut-b", &want.1, &tb)] { if t != old { if let Some(h) = self.ui.edit_handle(id(i, 0)) { set_edit_text(h, t); } } }
-            d.shown = want;
-        }
-        self.ui.text(r(b.x + 260.0, y, 130.0, 36.0), &format!("Restano {}", cut::time(d.to - d.from)), 13.0, 400, th.muted, Align::Left);
+        if before != (d.from, d.to) {
+            // Il cursore si muove solo se il bordo lo raggiunge: non resta fuori dal pezzo
+            d.cursor = d.cursor.map(|c| c.clamp(d.from, d.to));
+            self.jobs[CUT].clear(); if play::on() { self.cmds.push(Cmd::StopPlay); } }
+        y += 24.0;
+        let mut wide = b.w;
         if d.video {
             let f = ["Preciso", "Veloce"];
             let w = self.ui.choice_width(&f);
-            if self.ui.choice("cut-how", b.right() - w, y, &f, &mut self.cfg.fast_cut) { self.cmds.push(Cmd::SaveConfig); }
+            wide -= w + 12.0;
+            if !running && self.ui.choice("cut-how", b.right() - w, y + 49.0, &f, &mut self.cfg.fast_cut) { self.cmds.push(Cmd::SaveConfig); }
         }
         let hint = d.video && self.cfg.fast_cut == 1;
         drop(d);
         if !self.ui.dragging() { cut::preview(&shared); }
-        let y = y + 52.0;
-        if self.action(r(b.x, y, b.w, 146.0), "Taglia", ic::SCISSORS, true) { self.cmds.push(Cmd::Cut); }
-        if self.jobs[CUT].state().text.is_empty() {
-            let t = if hint { "Veloce: istantaneo e senza perdere qualità, ma può iniziare qualche secondo prima." } else { "Trascina le maniglie o scrivi i tempi. Il pezzo tagliato è un file nuovo." };
-            self.ui.text(r(b.x, y + 54.0, b.w, 22.0), t, 13.0, 400, th.muted, Align::Left);
+        let y = y + 46.0;
+        self.wide = wide;
+        if self.action(r(b.x, y, b.w, 146.0), "Salva questo pezzo", ic::SCISSORS, true) { self.cmds.push(Cmd::Cut); }
+        self.wide = 0.0;
+        if hint && self.jobs[CUT].state().text.is_empty() {
+            self.ui.text(r(b.x, y + 50.0, b.w, 22.0), "Veloce: istantaneo e senza perdere qualità, ma può iniziare qualche secondo prima.", 13.0, 400, th.muted, Align::Left);
         }
     }
 
@@ -2464,10 +2517,14 @@ impl App {
             if click { self.cmds.push(Cmd::Install); }
         }
 
-        let (q, y) = self.group(b, y, "Aggiornamenti", 2, RH);
-        let on = self.cfg.auto_check;
-        if self.toggle(q[0], "Controllo automatico", "All'avvio del PC, quando apri la finestra e ogni 3 ore", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
-        self.updates(q[1]);
+        let (q, y) = self.group(b, y, "Aggiornamenti", if crate::ident::BETA { 1 } else { 2 }, RH);
+        if crate::ident::BETA {
+            self.label(q[0], &format!("Versione {} beta", update::MINE), "La beta non si aggiorna da sola e non tocca il Multi-Tool installato", 0.0);
+        } else {
+            let on = self.cfg.auto_check;
+            if self.toggle(q[0], "Controllo automatico", "All'avvio del PC, quando apri la finestra e ogni 3 ore", "autoupd", on) { self.cfg.auto_check = !on; self.cmds.push(Cmd::SaveConfig); }
+            self.updates(q[1]);
+        }
 
         let (c, x) = self.btn(id("quit", 0), b.x, y, 38.0, "Chiudi Multi-Tool", Some(ic::LOG_OUT));
         if c { self.cmds.push(Cmd::Quit); }
@@ -2699,7 +2756,7 @@ mod tests {
 
     fn tools_of(o: &Order) -> String { write_order(o).0 }
     fn names_of(o: &Order) -> String { write_order(o).1 }
-    const NEW: &str = "0,1,2,11,3|4,5,6,7|13,8,9";
+    const NEW: &str = "0,1,2,11,3|4,5,6,7|13,8,9,14,15";
     const THREE: &str = "File e video|Schermo|Computer";
 
     #[test]
@@ -2717,26 +2774,26 @@ mod tests {
         let new = read_order("", None);
         assert_eq!(write_order(&new), (NEW.into(), THREE.into()));
         // Dalla 1.4.1: ordine e strumenti nascosti restano, ognuno nel suo gruppo
-        assert_eq!(tools_of(&read_order("9,x1,0,2,11,3,13,4,5,x6,7,8", None)), "x1,0,2,11,3|4,5,x6,7|9,13,8");
+        assert_eq!(tools_of(&read_order("9,x1,0,2,11,3,13,4,5,x6,7,8", None)), "x1,0,2,11,3|4,5,x6,7|9,14,15,13,8");
         // Dalla 1.4.3: gruppi scelti a mano, e roba che non esiste
-        let v = "9,0,1,2,11,3|x4,5,6,7|13,8";
+        let v = "9,14,15,0,1,2,11,3|x4,5,6,7|13,8";
         assert_eq!(write_order(&read_order(v, None)), (v.into(), THREE.into()));
         assert_eq!(tools_of(&read_order("99,x,0,0|4||", None)), NEW);
         // Un gruppo svuotato nella 1.4.3 non si vedeva, e non torna
-        assert_eq!(write_order(&read_order("0,1,2,11,3,4,5,6,7||13,8,9", None)), ("0,1,2,11,3,4,5,6,7|13,8,9".into(), "File e video|Computer".into()));
+        assert_eq!(write_order(&read_order("0,1,2,11,3,4,5,6,7||13,8,9,14,15", None)), ("0,1,2,11,3,4,5,6,7|13,8,9,14,15".into(), "File e video|Computer".into()));
     }
 
     #[test]
     fn sezioni_salvate() {
         // Quelle scelte dall'utente restano come sono, anche vuote o una sola
-        for (t, n) in [("0,1,2,11,3|4,5,6,7||13,8,9", "Uno|Due|Vuota|Tre"), ("0,1,2,11,3,4,5,6,7,13,8,x9", "Tutto")] {
+        for (t, n) in [("0,1,2,11,3|4,5,6,7||13,8,9,14,15", "Uno|Due|Vuota|Tre"), ("0,1,2,11,3,4,5,6,7,13,8,x9,14,15", "Tutto")] {
             assert_eq!(write_order(&read_order(t, Some(n))), (t.into(), n.into()));
         }
         // File rovinato: niente si perde
-        assert_eq!(write_order(&read_order(NEW, Some("Una"))), ("0,1,2,11,3,4,5,6,7,13,8,9".into(), "Una".into()));
+        assert_eq!(write_order(&read_order(NEW, Some("Una"))), ("0,1,2,11,3,4,5,6,7,13,8,9,14,15".into(), "Una".into()));
         assert_eq!(names_of(&read_order(NEW, Some("||"))), THREE);
         // Uno strumento nuovo va accanto al suo vicino, ovunque sia finito
-        assert_eq!(tools_of(&read_order("4,5,6,7|13,8,9,0,1,11,3", Some("A|B"))), "4,5,6,7|13,8,9,0,1,2,11,3");
+        assert_eq!(tools_of(&read_order("4,5,6,7|13,8,9,0,1,11,3", Some("A|B"))), "4,5,6,7|13,8,9,14,15,0,1,2,11,3");
         assert_eq!(clean("  Le mie|cose\n belle  "), "Le mie cose belle");
         assert_eq!(clean(&"à".repeat(40)).chars().count(), NAME);
     }
@@ -2745,43 +2802,43 @@ mod tests {
     fn strumenti_spostati() {
         let mut t = read_order("", None);
         move_tool(&mut t.0, YOUTUBE, COLOR);
-        assert_eq!(tools_of(&t), "1,2,11,3|4,0,5,6,7|13,8,9");
+        assert_eq!(tools_of(&t), "1,2,11,3|4,0,5,6,7|13,8,9,14,15");
         move_tool(&mut t.0, DISK, CONVERT);
-        assert_eq!(tools_of(&t), "9,1,2,11,3|4,0,5,6,7|13,8");
-        let mut t = read_order("0|4,5,6,7,1,2,11,3|13,8,9", None);
+        assert_eq!(tools_of(&t), "9,1,2,11,3|4,0,5,6,7|13,8,14,15");
+        let mut t = read_order("0|4,5,6,7,1,2,11,3|13,8,9,14,15", None);
         step_tool(&mut t.0, 0, true, 3);
-        assert_eq!(tools_of(&t), "|0,4,5,6,7,1,2,11,3|13,8,9");
+        assert_eq!(tools_of(&t), "|0,4,5,6,7,1,2,11,3|13,8,9,14,15");
         step_tool(&mut t.0, 0, false, 3);
         step_tool(&mut t.0, 0, false, 3);
-        assert_eq!(tools_of(&t), "0|4,5,6,7,1,2,11,3|13,8,9");
+        assert_eq!(tools_of(&t), "0|4,5,6,7,1,2,11,3|13,8,9,14,15");
         // Al posto esatto, contando solo quelli che si vedono
-        let mut t = read_order("0,x1,2,11,3|4,5,6,7||13,8,9", Some("A|B|C|D"));
+        let mut t = read_order("0,x1,2,11,3|4,5,6,7||13,8,9,14,15", Some("A|B|C|D"));
         place_tool(&mut t.0, COLOR, 0, 1);
-        assert_eq!(tools_of(&t), "0,x1,4,2,11,3|5,6,7||13,8,9");
+        assert_eq!(tools_of(&t), "0,x1,4,2,11,3|5,6,7||13,8,9,14,15");
         place_tool(&mut t.0, COLOR, 2, 0);
-        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7|4|13,8,9");
+        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7|4|13,8,9,14,15");
         place_tool(&mut t.0, COLOR, 3, 9);
-        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7||13,8,9,4");
+        assert_eq!(tools_of(&t), "0,x1,2,11,3|5,6,7||13,8,9,14,15,4");
     }
 
     #[test]
     fn sezioni_cambiate() {
         let mut t = read_order("", None);
         move_section(&mut t, 0, 2);
-        assert_eq!(write_order(&t), ("4,5,6,7|13,8,9|0,1,2,11,3".into(), "Schermo|Computer|File e video".into()));
+        assert_eq!(write_order(&t), ("4,5,6,7|13,8,9,14,15|0,1,2,11,3".into(), "Schermo|Computer|File e video".into()));
         move_section(&mut t, 2, 0);
         assert_eq!(write_order(&t), (NEW.into(), THREE.into()));
         let key = add_section(&mut t, 0, "Mia");
-        assert_eq!(write_order(&t), ("0,1,2,11,3||4,5,6,7|13,8,9".into(), "File e video|Mia|Schermo|Computer".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3||4,5,6,7|13,8,9,14,15".into(), "File e video|Mia|Schermo|Computer".into()));
         assert!(t.1.iter().filter(|s| s.key == key).count() == 1);
         // Gli strumenti di una sezione eliminata passano a quella accanto
         drop_section(&mut t, 2);
-        assert_eq!(write_order(&t), ("0,1,2,11,3|4,5,6,7|13,8,9".into(), "File e video|Mia|Computer".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3|4,5,6,7|13,8,9,14,15".into(), "File e video|Mia|Computer".into()));
         drop_section(&mut t, 0);
-        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7|13,8,9".into(), "Mia|Computer".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7|13,8,9,14,15".into(), "Mia|Computer".into()));
         drop_section(&mut t, 1);
         drop_section(&mut t, 0);
-        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7,13,8,9".into(), "Mia".into()));
+        assert_eq!(write_order(&t), ("0,1,2,11,3,4,5,6,7,13,8,9,14,15".into(), "Mia".into()));
     }
 
     #[test]

@@ -37,21 +37,49 @@ pub fn unquote(rest: &str) -> Option<String> {
 pub fn start(url: String, d: Shared) {
     *d.lock().unwrap() = Peek { url: url.clone(), ..Default::default() };
     std::thread::spawn(move || {
-        let esc: String = url.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-        let j = job::http_small(&format!("{OEMBED}{esc}"), 64 * 1024).map(|b| String::from_utf8_lossy(&b).into_owned());
-        let (mut p, mut thumb) = (Peek { url: url.clone(), done: true, ..Default::default() }, None);
-        if let Some(j) = &j {
-            p.title = field(j, "title").unwrap_or_default();
-            p.author = field(j, "author_name").unwrap_or_default();
-            thumb = field(j, "thumbnail_url");
-        }
-        if let Some(b) = thumb.and_then(|t| job::http_small(&t, 2 << 20)) { p.pic = std::panic::catch_unwind(|| picture(&b)).ok().flatten(); }
+        let mut p = look(&url);
+        p.url = url.clone();
+        p.done = true;
         let mut x = d.lock().unwrap();
         // Nel frattempo il link può essere cambiato
         if x.url == url { *x = p; drop(x); job::wake(false, crate::pages::YOUTUBE); }
     });
 }
 
+fn look(url: &str) -> Peek {
+    let esc: String = url.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let j = job::http_small(&format!("{OEMBED}{esc}"), 64 * 1024).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let (mut p, mut thumb) = (Peek::default(), None);
+    if let Some(j) = &j {
+        p.title = field(j, "title").unwrap_or_default();
+        p.author = field(j, "author_name").unwrap_or_default();
+        thumb = field(j, "thumbnail_url");
+    }
+    // Chi vieta il video fuori da YouTube (Sky, per esempio) lo nega anche qui: allora si chiede al lettore di YouTube
+    if let (true, Some(v)) = (p.title.is_empty(), video(url)) {
+        let ask = format!(r#"{{"context":{{"client":{{"clientName":"WEB","clientVersion":"2.20261201.00.00","hl":"it"}}}},"videoId":"{v}"}}"#);
+        let j = job::http_ask(PLAYER, 512 * 1024, Some(&ask)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        (p.title, p.author) = details(&j).unwrap_or_default();
+        thumb = Some(format!("https://i.ytimg.com/vi/{v}/mqdefault.jpg"));
+    }
+    if let Some(b) = thumb.and_then(|t| job::http_small(&t, 2 << 20)) { p.pic = std::panic::catch_unwind(|| picture(&b)).ok().flatten(); }
+    p
+}
+
+/// Il codice del video dentro il link.
+fn video(url: &str) -> Option<&str> {
+    let at = ["?v=", "&v=", "youtu.be/", "/shorts/", "/live/", "/embed/"].iter().find_map(|k| url.find(k).map(|i| i + k.len()))?;
+    let v = url.get(at..at + 11)?;
+    v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_').then_some(v)
+}
+
+/// Titolo e canale dalla risposta del lettore.
+fn details(j: &str) -> Option<(String, String)> {
+    let j = &j[j.find("\"videoDetails\"")?..];
+    Some((field(j, "title")?, field(j, "author").unwrap_or_default()))
+}
+
+const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const OEMBED: &str = "https://www.youtube.com/oembed?format=json&url=";
 
 /// JPEG in BGRA, senza le bande nere delle copertine 4:3.
@@ -64,4 +92,33 @@ fn picture(b: &[u8]) -> Option<Img> {
     let top = (h - vis) / 2;
     let out = px[top * w * 3..(top + vis) * w * 3].chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 0]).collect();
     Some(Img { w: w as i32, h: vis as i32, px: out })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trova_il_codice_del_video() {
+        for u in ["https://youtu.be/KJmSahXa76A", "https://youtu.be/KJmSahXa76A?si=abc", "https://www.youtube.com/watch?v=KJmSahXa76A&t=3s", "https://m.youtube.com/watch?app=desktop&v=KJmSahXa76A", "https://www.youtube.com/shorts/KJmSahXa76A"] { assert_eq!(video(u), Some("KJmSahXa76A"), "{u}"); }
+        for u in ["https://www.youtube.com/@SkySport", "https://youtu.be/corto", "https://youtu.be/KJmSahXa7\"A", "https://youtu.be/àèìòùàèìòùà"] { assert_eq!(video(u), None, "{u}"); }
+    }
+
+    #[test]
+    fn legge_titolo_e_canale() {
+        let j = r#"{"title":"no","videoDetails":{"videoId":"x","title":"Caressa e il \"bushido\"","keywords":["calcio"],"author":"Sky Sport"}}"#;
+        assert_eq!(details(j), Some(("Caressa e il \"bushido\"".into(), "Sky Sport".into())));
+        assert_eq!(details(r#"{"playabilityStatus":{"status":"ERROR"}}"#), None);
+    }
+
+    /// Il primo non si può mostrare fuori da YouTube, il secondo sì.
+    #[test]
+    #[ignore]
+    fn titolo_vero() {
+        for v in ["KJmSahXa76A", "dQw4w9WgXcQ"] {
+            let p = look(&format!("https://youtu.be/{v}"));
+            println!("{v}: {} | {} | copertina {:?}", p.title, p.author, p.pic.as_ref().map(|i| (i.w, i.h)));
+            assert!(!p.title.is_empty() && !p.author.is_empty() && p.pic.is_some());
+        }
+    }
 }
