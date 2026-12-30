@@ -47,3 +47,31 @@ pub fn read(px: &[u8], w: usize, h: usize) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    /// Il codice disegnato in BGRA, con `bad` quadratini scambiati a partire dal centro.
+    fn drawn(t: &str, bad: usize) -> (Vec<u8>, usize) {
+        let q = qrcodegen::QrCode::encode_text(t, qrcodegen::QrCodeEcc::Medium).unwrap();
+        let (n, k) = (q.size(), 6);
+        let side = ((n + 8) * k) as usize;
+        let px = (0..side * side).flat_map(|i| {
+            let (x, y) = ((i % side) as i32 / k - 4, (i / side) as i32 / k - 4);
+            let at = (y - n / 2) * n + x;
+            let hit = (0..n).contains(&x) && at >= 0 && (at as usize) < bad;
+            let v = if q.get_module(x, y) != hit { 0 } else { 255 };
+            [v, v, v, 255]
+        }).collect();
+        (px, side)
+    }
+
+    #[test]
+    fn legge_i_codici_anche_rovinati() {
+        for t in ["https://github.com/aleee263866/multi-tool", "WIFI:T:WPA;S:Casa;P:perché no?;;", &"lungo ".repeat(120)] {
+            let (px, w) = drawn(t, 0);
+            assert_eq!(super::read(&px, w, w).as_deref(), Some(t));
+            let (px, w) = drawn(t, 20);
+            assert_eq!(super::read(&px, w, w).as_deref(), Some(t), "rovinato");
+        }
+    }
+}
