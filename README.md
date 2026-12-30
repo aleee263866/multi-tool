@@ -15,6 +15,8 @@ Un coltellino svizzero per Windows: si installa con un clic e usa circa 2 MB di 
 - Prende i colori dallo schermo, crea e legge codici QR
 - Tiene una finestra sempre in primo piano
 - Trova chi blocca un file e mostra cosa occupa il disco
+- Mostra cosa parte con Windows e lo spegne con un clic
+- Aggiorna i programmi del PC, solo quelli che scegli
 
 Trascina un file sulla finestra e vedi subito cosa ci puoi fare. I dettagli sono in [LEGGIMI.txt](LEGGIMI.txt).
 

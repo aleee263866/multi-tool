@@ -35,6 +35,19 @@ di YouTube, ripuliti da ripetizioni e righe spezzate. "Segna i minuti" mette l'o
 Il testo esce nella lingua parlata nel video. Se ci sono anche altre lingue, "Lingua" in basso a destra la cambia.
 Se un video non ha sottotitoli te lo dice: senza quelli non può trascriverlo.
 
+TAGLIARE VIDEO E AUDIO
+In Taglia trascini i due bordi, oppure scrivi Inizio e Fine. Il pulsante sotto l'onda sposta il pezzo intero, la rotella
+ingrandisce. Play fa sentire solo il pezzo scelto. L'originale resta com'è.
+Con YouTube accendi "Solo un pezzo" e premi "Anteprima": il video si apre dentro l'app e scegli allo stesso modo.
+
+AVVIO PULITO
+Mostra cosa parte insieme a Windows. Quello che spegni non viene cancellato: lo ritrovi in "Spenti" e lo riaccendi.
+Quelli col lucchetto li decide Windows. Per alcuni programmi Windows chiede il permesso.
+
+AGGIORNA APP
+Cerca con winget, lo strumento di Microsoft già presente in Windows, i programmi del PC con una versione nuova. Aggiorna solo
+quelli che scegli. Un programma aperto può chiudersi durante l'aggiornamento: prima salva quello che stai facendo.
+
 TEMA E COLORE
 Il sole in basso a sinistra, o la luna se è scuro: chiaro, scuro o automatico, e il colore. Ce ne sono sei pronti, e l'ultimo pulsante apre
 la tavolozza. In Impostazioni, Generali, puoi anche scrivere il codice.
