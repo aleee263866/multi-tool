@@ -39,6 +39,10 @@ jobs:
           STOP_ID: Google.Chrome
           AGGIORNA_ID: GitHub.cli
         run: cargo test --release --locked -- --ignored winget_vero --nocapture
+      - name: Titoli dei video da YouTube vero
+        # YouTube a volte nega le macchine di GitHub: si legge nel log, ma non ferma la beta
+        continue-on-error: true
+        run: cargo test --release --locked -- --ignored titolo_vero --nocapture
       - name: Pubblica la pre-release
         shell: pwsh
         env:

@@ -120,7 +120,10 @@ const FFMPEG_SUM: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/lates
 const DENO_SUM: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum";
 
 /// Scarica in memoria qualcosa di piccolo. None se non arriva entro pochi secondi.
-pub fn http_small(url: &str, max: usize) -> Option<Vec<u8>> {
+pub fn http_small(url: &str, max: usize) -> Option<Vec<u8>> { http_ask(url, max, None) }
+
+/// Lo stesso, mandando prima `json` se c'è.
+pub fn http_ask(url: &str, max: usize, json: Option<&str>) -> Option<Vec<u8>> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
     let (whost, wpath) = (wide(host), wide(format!("/{path}")));
     unsafe {
@@ -128,8 +131,10 @@ pub fn http_small(url: &str, max: usize) -> Option<Vec<u8>> {
         let s = open(WinHttpOpen(w!("Multi-Tool/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         let _ = WinHttpSetTimeouts(s.0, 4000, 4000, 6000, 6000);
         let c = open(WinHttpConnect(s.0, PCWSTR(whost.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0))?;
-        let q = open(WinHttpOpenRequest(c.0, w!("GET"), PCWSTR(wpath.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(q.0, None, None, 0, 0, 0).ok()?;
+        let q = open(WinHttpOpenRequest(c.0, if json.is_some() { w!("POST") } else { w!("GET") }, PCWSTR(wpath.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        let kind: Vec<u16> = "Content-Type: application/json".encode_utf16().collect();
+        let n = json.map_or(0, |j| j.len() as u32);
+        WinHttpSendRequest(q.0, json.map(|_| &kind[..]), json.map(|j| j.as_ptr() as *const c_void), n, n, 0).ok()?;
         WinHttpReceiveResponse(q.0, std::ptr::null_mut()).ok()?;
         let (mut b, mut n) = ([0u16; 32], 64u32);
         WinHttpQueryHeaders(q.0, WINHTTP_QUERY_STATUS_CODE, PCWSTR::null(), Some(b.as_mut_ptr() as *mut c_void), &mut n, std::ptr::null_mut()).ok()?;
