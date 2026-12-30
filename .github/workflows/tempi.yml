@@ -1,0 +1,28 @@
+name: Tempi
+on:
+  push:
+    branches: [claude/project-thread-4wmmkg]
+jobs:
+  tempi:
+    if: contains(github.event.head_commit.message, '[tempi]')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: tempi-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --release --locked --features beta
+      - shell: pwsh
+        run: |
+          $e = (Resolve-Path target/release/multi-tool.exe).Path; "peso $((Get-Item $e).Length)"
+          foreach ($n in 1..5) { $env:MT_TEMPI = "$env:RUNNER_TEMP\t$n.txt"; $p = Start-Process $e -PassThru; Start-Sleep 4
+            Add-Type -Name W -Namespace N -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr FindWindowW([MarshalAs(UnmanagedType.LPWStr)] string c, IntPtr t); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);' -ErrorAction SilentlyContinue
+            if ($n -eq 5) { $h = [N.W]::FindWindowW('MultiToolBeta', 0); foreach ($y in 130,160,190,220,250,320,350,380,410,480,510,540,562,593) { $l = [IntPtr](($y -shl 16) -bor 68); [N.W]::PostMessageW($h, 0x200, 0, $l) | Out-Null; [N.W]::PostMessageW($h, 0x201, 1, $l) | Out-Null; [N.W]::PostMessageW($h, 0x202, 0, $l) | Out-Null; Start-Sleep 1 } }
+            $p.Refresh(); "== giro $n memoria $([math]::Round($p.PrivateMemorySize64/1MB,1))"; Stop-Process $p; Start-Sleep 1
+            if ($n -lt 5) { Get-Content $env:MT_TEMPI | Select-Object -First 14 } else { Get-Content $env:MT_TEMPI | ForEach-Object { if ($_ -match 'pagina (\d+) in ([\d.]+)') { [pscustomobject]@{ p = [int]$matches[1]; t = [double]$matches[2] } } } | Group-Object p | ForEach-Object { $m = $_.Group.t | Measure-Object -Average -Maximum; "pagina $($_.Name): n $($m.Count) media $([math]::Round($m.Average,1)) max $($m.Maximum)" } } }

@@ -113,7 +113,19 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
 }
 
+fn segna(n: &str) {
+    use std::io::Write;
+    let Some(p) = std::env::var_os("MT_TEMPI") else { return };
+    unsafe {
+        let (mut a, mut b, mut c, mut d) = Default::default();
+        let _ = windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), &mut a, &mut b, &mut c, &mut d);
+        let born = (a.dwHighDateTime as u64) << 32 | a.dwLowDateTime as u64;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{:.1} {n}", (now - born) as f64 / 1e4); }
+    }
+}
 fn main() {
+    segna("main");
     if std::env::args_os().nth(1).is_some_and(|a| a == play::ARG) { return play::serve(); }
     if std::env::args_os().nth(1).is_some_and(|a| a == startup::ARG) { std::process::exit(startup::serve()); }
     if std::env::args_os().nth(1).is_some_and(|a| a == ocr::ARG) { std::process::exit(ocr::serve()); }
@@ -148,11 +160,13 @@ fn main() {
         // Resti di una chiusura improvvisa. Da parte: la cartella dei file temporanei può averne migliaia, e la finestra non aspetta
         std::thread::spawn(|| { cut::drop_fetched(); ytview::drop_copy(); phone::tidy(); });
         if !fresh { update::tidy(settled); }
+        segna("pulizie");
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         overlay::register();
         float::register();
         TASKBAR.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
 
+        segna("com e classi");
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let icon = |z| LoadImageW(Some(inst), windows::core::PCWSTR(1 as _), IMAGE_ICON, z, z, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default();
         let big = icon(64);
@@ -167,15 +181,18 @@ fn main() {
         };
         RegisterClassExW(&wc);
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), ident::WINDOW, ident::TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, None, None, Some(inst), None) else { return };
+        segna("finestra creata");
         job::MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
         let s = crate::ui::scale_of(hwnd);
         let cfg = Config::load();
         let th = theme(&cfg);
+        segna("impostazioni e tema");
         let mut hotkeys = keys::defaults();
         for k in hotkeys.iter_mut() {
             if let Some((_, c)) = cfg.keys.iter().find(|(n, _)| n == k.id) { k.combo = *c; }
         }
         keys::register(hwnd, &mut hotkeys);
+        segna("tasti");
         let busy = hotkeys.iter().find(|k| !k.ok).map(|k| k.combo.label());
         let (page, spot) = (HOME, cfg.place);
         let known = update::known(&cfg.found);
@@ -188,6 +205,7 @@ fn main() {
             clip_link: None, pw_show: false, drives: vec![], disk_sub: 0, spin: false, view: ui::r(0.0, 0.0, 0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
+        segna("app pronta");
         place(hwnd, s, spot);
         DragAcceptFiles(hwnd, true);
         paint_frame(hwnd, th);
@@ -195,6 +213,7 @@ fn main() {
         out_now();
         tray(hwnd, NIM_ADD);
         if !ident::BETA && with(|a| a.cfg.swept != update::MINE) == Some(true) { SetTimer(Some(hwnd), T_SWEEP, 6000, None); }
+        segna("vestita, tray");
         if !files.is_empty() { with(|a| a.route(Load::Files(files), true)); }
         if quiet { SetTimer(Some(hwnd), T_TRIM, 3000, None); } else {
             show(hwnd);
@@ -202,6 +221,7 @@ fn main() {
             else if let Some(k) = busy { overlay::toast(&format!("{k} è già usata: cambiala in Impostazioni"), None); }
         }
 
+        segna("mostrata");
         setup::keep_entry();
         if fresh { SetTimer(Some(hwnd), T_BORN, 700, None); }
         // Partita insieme a Windows: il primo controllo è comunque fra un minuto
@@ -645,7 +665,9 @@ fn draw(h: HWND, i: Input) {
         let _ = GetClientRect(h, &mut r);
         if r.right < 1 || r.bottom < 1 { return vec![]; }
         hand.0 = a.ui.hand;
+        let t0 = std::time::Instant::now();
         a.frame(r.right, r.bottom, i);
+        segna(&format!("disegno pagina {} in {:.1} ms", a.page, t0.elapsed().as_secs_f32() * 1000.0));
         let dc = GetDC(Some(h));
         a.ui.blit(dc);
         ReleaseDC(Some(h), dc);
