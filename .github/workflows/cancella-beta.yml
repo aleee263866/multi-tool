@@ -1,0 +1,19 @@
+# Si avvia a mano: Actions > Cancella le beta > Run workflow. Toglie le versioni di prova (v1.6.0-beta.24 e simili) con i loro tag.
+# Le versioni vere non le tocca.
+name: Cancella le beta
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  cancella:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          beta=$(gh release list --limit 200 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))) | .tagName')
+          for t in $beta; do gh release delete "$t" --cleanup-tag --yes; echo "Tolta $t"; done
+          echo "Fatto."
